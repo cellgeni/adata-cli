@@ -1,0 +1,33 @@
+# Copy to $PROBE/probe.conf and fill in. Sourced by every job.
+#
+# Where the probe lives (scripts, venv, results, logs) and runs its Lustre
+# tier. It must be on Lustre.
+PROBE=/lustre/scratch/you/engine-probe
+# The NFS tier's directory.
+NFS_ROOT=/nfs/your/project/engine-probe
+# LSF group to charge (bsub -G).
+GROUP=yourgroup
+
+# Inputs, by label. Each is read in place for the Lustre tier and copied
+# for the others.
+INPUTS="cells spatial peaks"
+INPUT_cells=/lustre/.../cells.h5ad
+INPUT_spatial=/lustre/.../spatial.h5ad
+INPUT_peaks=/lustre/.../peaks.h5ad
+
+# Inputs cut to 1/4 and 1/16 of their cells (obs) or features (var), for
+# the slopes. Slices are labelled <label>_obs4, <label>_obs16, ...
+OBS_SLICES="cells"
+VAR_SLICES="peaks"
+
+# Full inputs too big for the NFS tier are left out of it; slices always go.
+NFS_FULL="spatial"
+# Inputs profiled with py-spy on Lustre (small enough to be cheap).
+PYSPY_LABELS="cells_obs4 peaks_var4 spatial"
+
+# Job B reads this input's X (its 1/16 obs slice feeds the DuckDB anndata
+# scan); NFS reads the 1/4 slice instead of the full file.
+READ_INPUT=cells
+# Job D: input and matrix for the text-format comparison.
+TEXT_INPUT=spatial
+TEXT_MATRIX=layers/counts
