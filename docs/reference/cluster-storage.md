@@ -28,6 +28,9 @@ In short:
   with direct I/O and many requests in flight, which no format library does.
 - **Compressed and text outputs are bound by one core,** not by the
   filesystem: gzip h5ad, 10x `.h5`, Matrix Market and loom.
+- **Across filesystems,** node-local `/tmp` is the fastest for one stream, and
+  NFS is the one where parallel reads pay: zarr with 32 reads in flight read
+  3.8 times as fast as h5py there ([below](#lustre-local-disk-and-nfs)).
 - **Two fixes came out of it**, in
   [#129](https://github.com/cellgeni/adata-cli/pull/129): sparse reads of at
   least 32 MiB, about 3.7 times faster on a narrow matrix, and no numpy huge
@@ -173,6 +176,78 @@ order.
 - **Direct I/O is the filesystem's fast path for writes too:** 2 to 3 GB/s,
   at a fifth of the CPU one buffered stream costs.
 
+## Lustre, local disk and NFS
+
+The same work on three filesystems: Lustre; the node's local `/tmp`, after a
+copy of the input to it; and NFS (NFSv3, 32 KB a request, on a shared filer,
+which ran the 6.7 GB store and the slices only, to spare it). Each run was a
+job of its own on whichever node LSF chose, so the comparisons carry some
+noise from node to node.
+
+<figure markdown="0">
+{% include charts/tiers-io.svg %}
+</figure>
+
+| Work | Lustre | `/tmp` | NFS |
+|---|---|---|---|
+| Reading with h5py, 32 MiB a read (`adata`) | 446 | 788 | 110 |
+| Reading with zarr over HDF5 chunks, 32 in flight | 401 | 282 | 415 |
+| Reading with DuckDB `h5db`, 8 threads | 481 | 693 | 127 |
+| Writing with h5py, uncompressed (`adata`) | 494 | 517 | 154 |
+| Writing with h5py, gzip (`adata`) | 65 | 76 | 68 |
+| Writing Zarr v3 with zarrs, zstd, 32 threads | 824 | 1,169 | 596 |
+
+MB/s. Lustre's writes here are its first run, on the same node as `/tmp`'s.
+
+- **One stream is fastest on `/tmp`:** h5py read 788 MB/s there, 446 on
+  Lustre and 110 on NFS.
+- **NFS is where parallel reads pay.** It moves 32 KB a request, so one stream
+  waits on every one; with 32 in flight, zarr read 415 MB/s, 3.8 times h5py.
+  zarr's other settings on NFS read 64 to 318 MB/s, so the filer's own load
+  counts for as much.
+- **Uncompressed writes** ran at about the same speed on Lustre and `/tmp`, and
+  a third of it on NFS. **gzip** ran at 65 to 76 MB/s on all three: one core
+  sets its pace, not the filesystem.
+
+Each command on the 6.7 GB store, on all three. Its Lustre and `/tmp` runs
+mostly shared a node (node-13-24).
+
+<figure markdown="0">
+{% include charts/tiers-commands.svg %}
+</figure>
+
+| Command | Lustre | `/tmp` | NFS |
+|---|---|---|---|
+| `subset --obs` to h5ad | 4.9 min | 5.9 min (node) | 59 s |
+| `subset --obs` to Zarr | 9.6 min | 1.6 min | 4.6 min |
+| `export dataframe obs` | 3.3 min | 57 s | 1.0 min |
+| `subset --var` | 37 s | 40 s | 1.1 min |
+| `split --by` | 2.5 min | 2.1 min | 3.2 min |
+| `convert` to Zarr | 1.5 min | 53 s | 2.5 min |
+| `convert` to gzip h5ad | 2.3 min | 1.9 min | 2.6 min |
+| `convert` to 10x `.h5` | 1.1 min | 59 s | 1.4 min |
+| `convert` 10x `.h5` to h5ad | 2.2 min | 1.1 min | 1.6 min |
+| `convert` to a 10x MTX folder | 7.1 min | 6.5 min | 8.1 min |
+| `export sparse` to `.mtx.gz` | 7.5 min | 5.5 min | 6.3 min |
+| `import sparse` from `.mtx.gz` | 7.1 min | 6.8 min | 6.8 min |
+| `convert` to loom | 5.2 min | 4.0 min | 4.6 min |
+
+- **Commands bound by one core take about the same anywhere:** Matrix Market,
+  the 10x MTX folder, loom and gzip are within 1.4 times of each other.
+- **Small reads cost most on Lustre.** Before the 32 MiB floor, `subset --obs`
+  took 4.9 minutes on Lustre and 59 seconds on NFS, and `export dataframe obs`
+  3.3 minutes against about one. Each read on Lustre waits longer than on NFS
+  or a local disk, so reading in small pieces is what Lustre punishes.
+- **`/tmp` is fastest for copying,** `convert` to Zarr in 53 seconds against
+  1.5 minutes on Lustre, but the input has to get there first: 9 seconds for
+  the 6.7 GB store, 2.9 minutes for the 55 GB one.
+- **The node can matter more than the filesystem.** The hollow dot, `subset` on
+  `/tmp`, spent 301 of its 356 seconds in the kernel, the stall described under
+  [Huge pages](#huge-pages). Two other nodes did the same to runs of the
+  slices: converting a sixteenth of the 55 GB store to a 10x MTX folder took 4.6
+  hours on `/tmp` (node-13-18, 4.1 hours of it system time) against 3.1
+  minutes on Lustre.
+
 ## Text formats
 
 DuckDB against `adata` on the 6.7 GB store's X, on Lustre, with 16 threads for
@@ -258,8 +333,9 @@ In order of what the measurements promise for the work:
 3. **A faster Matrix Market parser.** DuckDB parsed and sorted the same file
    5.8 times faster.
 4. **A direct-I/O reader of HDF5 chunks:** large reads of runs of chunks, many in
-   flight. The filesystem reads 4 to 5 GB/s that way, at little CPU, and the
-   same on every node.
+   flight. Lustre reads 4 to 5 GB/s that way, at little CPU, and the same on
+   every node. On NFS, zarr's parallel reads of the same chunks already read
+   3.8 times as fast as h5py.
 5. **The 32 MiB floor in `concat` and `recast`,** which still read narrow sparse
    matrices in small pieces.
 

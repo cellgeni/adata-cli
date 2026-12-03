@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 724" width="100%" role="img" aria-label="Reading and writing on Lustre, node-local /tmp and NFS" font-family="system-ui, -apple-system, Segoe UI, sans-serif" style="max-width:760px;height:auto">
+<title>Reading and writing on Lustre, node-local /tmp and NFS</title>
+<line x1="150.0" y1="46" x2="150.0" y2="680" stroke="#c3c2b7" stroke-width="1"/>
+<text x="150.0" y="696.0" font-size="11" fill="#898781" text-anchor="middle">0</text>
+<line x1="356.3" y1="46" x2="356.3" y2="680" stroke="#e1e0d9" stroke-width="1"/>
+<text x="356.3" y="696.0" font-size="11" fill="#898781" text-anchor="middle">500</text>
+<line x1="562.6" y1="46" x2="562.6" y2="680" stroke="#e1e0d9" stroke-width="1"/>
+<text x="562.6" y="696.0" font-size="11" fill="#898781" text-anchor="middle">1,000</text>
+<text x="420.0" y="714.0" font-size="12" fill="#898781" text-anchor="middle">MB/s</text>
+<rect x="0.0" y="9.0" width="10" height="10" rx="2" fill="#2a78d6"/>
+<text x="15.0" y="18.0" font-size="12" fill="#52514e" text-anchor="start">Lustre</text>
+<rect x="72.6" y="9.0" width="10" height="10" rx="2" fill="#eb6834"/>
+<text x="87.6" y="18.0" font-size="12" fill="#52514e" text-anchor="start">node-local /tmp</text>
+<rect x="204.6" y="9.0" width="10" height="10" rx="2" fill="#1baf7a"/>
+<text x="219.6" y="18.0" font-size="12" fill="#52514e" text-anchor="start">NFS</text>
+<text x="0.0" y="68.0" font-size="12" fill="#0b0b0b" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Reading with h5py, 32 MiB a read (adata)</text>
+<text x="140.0" y="91.0" font-size="12" fill="#52514e" text-anchor="end">Lustre</text>
+<path d="M150.0,78.0 h180.0 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-180.0 z" fill="#2a78d6"><title>Reading with h5py, 32 MiB a read (adata), Lustre: 446 MB/s</title></path>
+<text x="340.0" y="91.0" font-size="12" fill="#0b0b0b" text-anchor="start">446</text>
+<text x="140.0" y="117.0" font-size="12" fill="#52514e" text-anchor="end">node-local /tmp</text>
+<path d="M150.0,104.0 h321.2 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-321.2 z" fill="#eb6834"><title>Reading with h5py, 32 MiB a read (adata), node-local /tmp: 788 MB/s</title></path>
+<text x="481.2" y="117.0" font-size="12" fill="#0b0b0b" text-anchor="start">788</text>
+<text x="140.0" y="143.0" font-size="12" fill="#52514e" text-anchor="end">NFS</text>
+<path d="M150.0,130.0 h41.4 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-41.4 z" fill="#1baf7a"><title>Reading with h5py, 32 MiB a read (adata), NFS: 110 MB/s</title></path>
+<text x="201.4" y="143.0" font-size="12" fill="#0b0b0b" text-anchor="start">110</text>
+<text x="0.0" y="172.0" font-size="12" fill="#0b0b0b" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Reading with zarr over HDF5 chunks, 32 in flight</text>
+<text x="140.0" y="195.0" font-size="12" fill="#52514e" text-anchor="end">Lustre</text>
+<path d="M150.0,182.0 h161.6 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-161.6 z" fill="#2a78d6"><title>Reading with zarr over HDF5 chunks, 32 in flight, Lustre: 401 MB/s</title></path>
+<text x="321.6" y="195.0" font-size="12" fill="#0b0b0b" text-anchor="start">401</text>
+<text x="140.0" y="221.0" font-size="12" fill="#52514e" text-anchor="end">node-local /tmp</text>
+<path d="M150.0,208.0 h112.5 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-112.5 z" fill="#eb6834"><title>Reading with zarr over HDF5 chunks, 32 in flight, node-local /tmp: 282 MB/s</title></path>
+<text x="272.5" y="221.0" font-size="12" fill="#0b0b0b" text-anchor="start">282</text>
+<text x="140.0" y="247.0" font-size="12" fill="#52514e" text-anchor="end">NFS</text>
+<path d="M150.0,234.0 h167.3 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-167.3 z" fill="#1baf7a"><title>Reading with zarr over HDF5 chunks, 32 in flight, NFS: 415 MB/s</title></path>
+<text x="327.3" y="247.0" font-size="12" fill="#0b0b0b" text-anchor="start">415</text>
+<text x="0.0" y="276.0" font-size="12" fill="#0b0b0b" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Reading with DuckDB h5db, 8 threads</text>
+<text x="140.0" y="299.0" font-size="12" fill="#52514e" text-anchor="end">Lustre</text>
+<path d="M150.0,286.0 h194.3 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-194.3 z" fill="#2a78d6"><title>Reading with DuckDB h5db, 8 threads, Lustre: 481 MB/s</title></path>
+<text x="354.3" y="299.0" font-size="12" fill="#0b0b0b" text-anchor="start">481</text>
+<text x="140.0" y="325.0" font-size="12" fill="#52514e" text-anchor="end">node-local /tmp</text>
+<path d="M150.0,312.0 h281.8 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-281.8 z" fill="#eb6834"><title>Reading with DuckDB h5db, 8 threads, node-local /tmp: 693 MB/s</title></path>
+<text x="441.8" y="325.0" font-size="12" fill="#0b0b0b" text-anchor="start">693</text>
+<text x="140.0" y="351.0" font-size="12" fill="#52514e" text-anchor="end">NFS</text>
+<path d="M150.0,338.0 h48.5 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-48.5 z" fill="#1baf7a"><title>Reading with DuckDB h5db, 8 threads, NFS: 127 MB/s</title></path>
+<text x="208.5" y="351.0" font-size="12" fill="#0b0b0b" text-anchor="start">127</text>
+<text x="0.0" y="380.0" font-size="12" fill="#0b0b0b" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Writing with h5py, uncompressed (adata)</text>
+<text x="140.0" y="403.0" font-size="12" fill="#52514e" text-anchor="end">Lustre</text>
+<path d="M150.0,390.0 h200.0 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-200.0 z" fill="#2a78d6"><title>Writing with h5py, uncompressed (adata), Lustre: 494 MB/s</title></path>
+<text x="360.0" y="403.0" font-size="12" fill="#0b0b0b" text-anchor="start">494</text>
+<text x="140.0" y="429.0" font-size="12" fill="#52514e" text-anchor="end">node-local /tmp</text>
+<path d="M150.0,416.0 h209.1 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-209.1 z" fill="#eb6834"><title>Writing with h5py, uncompressed (adata), node-local /tmp: 517 MB/s</title></path>
+<text x="369.1" y="429.0" font-size="12" fill="#0b0b0b" text-anchor="start">517</text>
+<text x="140.0" y="455.0" font-size="12" fill="#52514e" text-anchor="end">NFS</text>
+<path d="M150.0,442.0 h59.6 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-59.6 z" fill="#1baf7a"><title>Writing with h5py, uncompressed (adata), NFS: 154 MB/s</title></path>
+<text x="219.6" y="455.0" font-size="12" fill="#0b0b0b" text-anchor="start">154</text>
+<text x="0.0" y="484.0" font-size="12" fill="#0b0b0b" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Writing with h5py, gzip (adata)</text>
+<text x="140.0" y="507.0" font-size="12" fill="#52514e" text-anchor="end">Lustre</text>
+<path d="M150.0,494.0 h22.8 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-22.8 z" fill="#2a78d6"><title>Writing with h5py, gzip (adata), Lustre: 65 MB/s</title></path>
+<text x="182.8" y="507.0" font-size="12" fill="#0b0b0b" text-anchor="start">65</text>
+<text x="140.0" y="533.0" font-size="12" fill="#52514e" text-anchor="end">node-local /tmp</text>
+<path d="M150.0,520.0 h27.2 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-27.2 z" fill="#eb6834"><title>Writing with h5py, gzip (adata), node-local /tmp: 76 MB/s</title></path>
+<text x="187.2" y="533.0" font-size="12" fill="#0b0b0b" text-anchor="start">76</text>
+<text x="140.0" y="559.0" font-size="12" fill="#52514e" text-anchor="end">NFS</text>
+<path d="M150.0,546.0 h24.3 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-24.3 z" fill="#1baf7a"><title>Writing with h5py, gzip (adata), NFS: 68 MB/s</title></path>
+<text x="184.3" y="559.0" font-size="12" fill="#0b0b0b" text-anchor="start">68</text>
+<text x="0.0" y="588.0" font-size="12" fill="#0b0b0b" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Writing Zarr v3 with zarrs, zstd, 32 threads</text>
+<text x="140.0" y="611.0" font-size="12" fill="#52514e" text-anchor="end">Lustre</text>
+<path d="M150.0,598.0 h335.9 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-335.9 z" fill="#2a78d6"><title>Writing Zarr v3 with zarrs, zstd, 32 threads, Lustre: 824 MB/s</title></path>
+<text x="495.9" y="611.0" font-size="12" fill="#0b0b0b" text-anchor="start">824</text>
+<text x="140.0" y="637.0" font-size="12" fill="#52514e" text-anchor="end">node-local /tmp</text>
+<path d="M150.0,624.0 h478.1 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-478.1 z" fill="#eb6834"><title>Writing Zarr v3 with zarrs, zstd, 32 threads, node-local /tmp: 1,169 MB/s</title></path>
+<text x="638.1" y="637.0" font-size="12" fill="#0b0b0b" text-anchor="start">1,169</text>
+<text x="140.0" y="663.0" font-size="12" fill="#52514e" text-anchor="end">NFS</text>
+<path d="M150.0,650.0 h242.1 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-242.1 z" fill="#1baf7a"><title>Writing Zarr v3 with zarrs, zstd, 32 threads, NFS: 596 MB/s</title></path>
+<text x="402.1" y="663.0" font-size="12" fill="#0b0b0b" text-anchor="start">596</text>
+</svg>

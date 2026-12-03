@@ -134,6 +134,7 @@ def summarise(results: Path, profiles: Path) -> dict:
         {"label": label, "step": step, "tier": tier, "host": r["host"], "exit": int(r["exit"]),
          "wall_s": round(float(r["wall_s"]), 1),
          "cpu_share": round((float(r["user_s"]) + float(r["sys_s"])) / max(float(r["wall_s"]), 1e-9), 2),
+         "user_s": round(float(r["user_s"]), 1), "sys_s": round(float(r["sys_s"]), 1),
          "rss_mb": int(float(r["max_rss_mb"])), "input_bytes": int(r["input_bytes"])}
         for (label, step, tier), r in sorted(latest.items())
     ]
@@ -147,16 +148,17 @@ def summarise(results: Path, profiles: Path) -> dict:
     ]
 
     groups = defaultdict(list)
-    for name in ("write_lustre.jsonl", "write_lustre_thp_off.jsonl"):
+    for name in ("write_lustre.jsonl", "write_lustre_thp_off.jsonl", "write_tmp.jsonl",
+                 "write_nfs.jsonl"):
         for r in _jsonl(results / name):
             if "error" not in r:
-                groups[(r["host"], r["trial"], r.get("numpy_hugepage", "default"))].append(r)
+                groups[(r["tier"], r["host"], r["trial"], r.get("numpy_hugepage", "default"))].append(r)
     out["writes"] = [
-        {"host": host, "trial": trial, "numpy_hugepage": thp, "runs": len(rs),
+        {"tier": tier, "host": host, "trial": trial, "numpy_hugepage": thp, "runs": len(rs),
          "mb_s": [r["mb_s"] for r in rs], "median_mb_s": _median([r["mb_s"] for r in rs]),
          "median_cpu_s": _median([r["cpu_s"] for r in rs]),
          "gb": round(rs[0]["bytes"] / 2**30, 1), "disk_gb": round(rs[0]["disk_bytes"] / 2**30, 2)}
-        for (host, trial, thp), rs in sorted(groups.items())
+        for (tier, host, trial, thp), rs in sorted(groups.items())
     ]
     out["huge_pages_on"] = HUGE_PAGES_ON
 
@@ -381,6 +383,51 @@ def line_chart(series, *, title, width=760, height=330) -> str:
     return _svg(width, height, title, body)
 
 
+def dot_chart(rows, *, title, legend, ticks, unit, width=760, label_w=230) -> str:
+    """One row per item, a dot per series on a log x axis: (label, [(value, color,
+    hollow, tip)]). A hollow dot is a run the page sets apart."""
+    import math
+
+    values = [v for _, pts in rows for v, *_ in pts]
+    lo, hi = math.log10(min(min(values), ticks[0])), math.log10(max(max(values), ticks[-1]))
+    plot_x, plot_w = label_w, width - label_w - 24
+    row_h, y0 = 26, 44
+
+    def px(v):
+        return plot_x + (math.log10(v) - lo) / (hi - lo) * plot_w
+
+    body = _legend(0, 18, legend)
+    y_end = y0 + row_h * len(rows)
+    for t in ticks:
+        body.append(f'<line x1="{px(t):.1f}" y1="{y0 - 4}" x2="{px(t):.1f}" y2="{y_end}" '
+                    f'stroke="{INK["grid"]}" stroke-width="1"/>')
+        body.append(_text(px(t), y_end + 16, f"{t:g}", size=11, ink="muted", anchor="middle"))
+    body.append(_text(plot_x + plot_w / 2, y_end + 34, unit, size=12, ink="muted", anchor="middle"))
+    y = y0
+    for label, pts in rows:
+        cy = y + row_h / 2
+        body.append(_text(label_w - 10, cy + 4, label, anchor="end"))
+        body.append(f'<line x1="{plot_x}" y1="{cy:.1f}" x2="{plot_x + plot_w}" y2="{cy:.1f}" '
+                    f'stroke="{INK["grid"]}" stroke-width="1" stroke-dasharray="0"/>')
+        for v, color, hollow, tip in pts:
+            fill, stroke = (INK["surface"], color) if hollow else (color, INK["surface"])
+            body.append(f'<circle cx="{px(v):.1f}" cy="{cy:.1f}" r="5.5" fill="{fill}" stroke="{stroke}" '
+                        f'stroke-width="2"><title>{escape(tip)}</title></circle>')
+        y += row_h
+    return _svg(width, int(y_end + 44), title, body)
+
+
+TIERS = (("lustre", "Lustre"), ("tmp", "node-local /tmp"), ("nfs", "NFS"))
+
+
+def stalled(run: dict, others: list) -> bool:
+    """A run its node held up rather than its filesystem: most of its time
+    in the kernel, and five times the system time of the same work elsewhere."""
+    least = min((o["sys_s"] for o in others), default=None)
+    return (run["sys_s"] > 0.5 * run["wall_s"] and least is not None
+            and run["sys_s"] > 5 * max(least, 1.0))
+
+
 STEP_NAMES = {
     "subset_obs_h5ad": "subset --obs to h5ad", "subset_obs_zarr": "subset --obs to Zarr",
     "subset_var": "subset --var", "split": "split --by",
@@ -431,7 +478,7 @@ def charts(summary: dict, out: Path) -> None:
     # Writes: 8 GB of X-like arrays on Lustre, then the raw filesystem.
     writes = {(w["trial"]): w for w in summary["writes"]
               if w["host"] == "node-13-07" and w["numpy_hugepage"] == "0"}
-    gzip = next(w for w in summary["writes"] if w["trial"] == "h5py-gzip")
+    gzip = next(w for w in summary["writes"] if w["trial"] == "h5py-gzip" and w["tier"] == "lustre")
     picks = [("h5py-anndata-chunks", "h5py, uncompressed (adata today)", 0),
              ("zarr3-shard-none-default", "Zarr v3, uncompressed", 1),
              ("zarr3-shard-none-zarrs-t32", "Zarr v3 + zarrs, uncompressed", 1),
@@ -477,6 +524,51 @@ def charts(summary: dict, out: Path) -> None:
                  "convert to loom, 6.7 GB store"))
     (out / "lustre-time-split.svg").write_text(stacked_chart(
         rows, title="Where each command's time goes, on Lustre"))
+
+    # The filesystems: reads and writes by tier, then each command on the 6.7 GB store.
+    reads_by = {(r["tier"], r["trial"]): r for r in summary["reads"]}
+    writes_by = {(w["tier"], w["trial"]): w for w in summary["writes"]
+                 if w["host"] in ("node-14-17", "node-14-15") and w["numpy_hugepage"] == "default"}
+    measures = [
+        ("Reading with h5py, 32 MiB a read (adata)", lambda t: reads_by[(t, "h5py-32M")]["mb_s"]),
+        ("Reading with zarr over HDF5 chunks, 32 in flight", lambda t: reads_by[(t, "zarr-pread-c32-32M")]["mb_s"]),
+        ("Reading with DuckDB h5db, 8 threads", lambda t: reads_by[(t, "duckdb-h5db-t8")]["mb_s"]),
+        ("Writing with h5py, uncompressed (adata)", lambda t: writes_by[(t, "h5py-anndata-chunks")]["median_mb_s"]),
+        ("Writing with h5py, gzip (adata)", lambda t: writes_by[(t, "h5py-gzip")]["median_mb_s"]),
+        ("Writing Zarr v3 with zarrs, zstd, 32 threads",
+         lambda t: writes_by[(t, "zarr3-shard-zstd-zarrs-t32")]["median_mb_s"]),
+    ]
+    rows = []
+    for heading, value in measures:
+        rows.append((heading, None, 0, None, None))
+        for i, (tier, name) in enumerate(TIERS):
+            v = value(tier)
+            rows.append((None, name, v, SERIES[i], f"{heading}, {name}: {v:,.0f} MB/s"))
+    (out / "tiers-io.svg").write_text(hbar_chart(
+        rows, title="Reading and writing on Lustre, node-local /tmp and NFS",
+        unit="MB/s", label_w=150, legend=[(SERIES[i], name) for i, (_, name) in enumerate(TIERS)]))
+
+    runs = {(c["step"], c["tier"]): c for c in summary["commands"]
+            if c["label"] == "spatial" and c["exit"] == 0}
+    order = ["subset_obs_h5ad", "subset_obs_zarr", "export_obs", "subset_var", "split",
+             "convert_zarr", "convert_gzip", "tenx_h5", "tenx_h5_back", "tenx_mtx",
+             "export_mtx", "import_mtx", "loom"]
+    rows = []
+    for step in order:
+        pts = []
+        for i, (tier, name) in enumerate(TIERS):
+            run = runs[(step, tier)]
+            others = [runs[(step, t)] for t, _ in TIERS if t != tier]
+            held = stalled(run, others)
+            tip = (f"{STEP_NAMES[step]} on {name}: {_minutes(run['wall_s'])}, "
+                   f"{run['user_s']:.0f} s user and {run['sys_s']:.0f} s system time, on {run['host']}"
+                   + (" (the node, not the filesystem: most of it in the kernel)" if held else ""))
+            pts.append((run["wall_s"] / 60, SERIES[i], held, tip))
+        rows.append((STEP_NAMES[step], pts))
+    (out / "tiers-commands.svg").write_text(dot_chart(
+        rows, title="The 6.7 GB store's commands on three filesystems",
+        legend=[(SERIES[i], name) for i, (_, name) in enumerate(TIERS)],
+        ticks=[0.5, 1, 2, 5, 10], unit="minutes (log scale); a hollow dot is a run its node held up"))
 
     # --chunk: wall time against the block size, on the main build.
     series = []
