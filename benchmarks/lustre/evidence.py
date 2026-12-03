@@ -177,7 +177,9 @@ def summarise(results: Path, profiles: Path) -> dict:
         for r in _jsonl(results / "text_lustre.jsonl") + _jsonl(results / "text_tmp.jsonl")
     ]
 
-    sweep = defaultdict(list)
+    # A run that failed is counted, never timed: a refusal or a failed write
+    # ends early, and averaged in it would read as a faster block size.
+    sweep, failed = defaultdict(list), defaultdict(int)
     for path in sorted(results.glob("chunks_*.tsv")):
         for r in _tsv(path):
             what, chunk = r["step"].rsplit("_chunk", 1)
@@ -185,13 +187,22 @@ def summarise(results: Path, profiles: Path) -> dict:
             for tag in ("blocks", "main"):
                 if what.endswith("_" + tag):
                     what, build = what[: -len(tag) - 1], ("floor" if tag == "blocks" else "main")
-            sweep[(r["label"], what, build, int(chunk), r["host"])].append(r)
+            key = (r["label"], what, build, int(chunk), r["host"])
+            if r["exit"] != "0":
+                failed[key] += 1
+                continue
+            sweep[key].append(r)
     out["chunks"] = [
         {"label": label, "what": what, "build": build, "chunk": chunk, "host": host,
          "wall_s": [round(float(r["wall_s"]), 1) for r in rs],
          "cpu_share": [round((float(r["user_s"]) + float(r["sys_s"])) / float(r["wall_s"]), 2) for r in rs],
-         "rss_mb": max(int(float(r["max_rss_mb"])) for r in rs)}
+         "rss_mb": max(int(float(r["max_rss_mb"])) for r in rs),
+         "failed": failed[(label, what, build, chunk, host)]}
         for (label, what, build, chunk, host), rs in sorted(sweep.items())
+    ]
+    out["chunks_failed"] = [
+        {"label": label, "what": what, "build": build, "chunk": chunk, "host": host, "runs": n}
+        for (label, what, build, chunk, host), n in sorted(failed.items()) if (label, what, build, chunk, host) not in sweep
     ]
 
     out["profiles"] = []

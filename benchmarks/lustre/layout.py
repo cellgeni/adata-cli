@@ -32,12 +32,26 @@ def _attr(obj, name, default=None):
     return value.decode() if isinstance(value, bytes) else value
 
 
-def _index(group) -> np.ndarray:
-    key = _attr(group, "_index", "_index")
-    ds = group[key]
-    if isinstance(ds, h5py.Group):  # a categorical or nullable index
-        ds = ds["values"] if "values" in ds else ds["categories"]
+def _strings(ds) -> np.ndarray:
     return ds.asstr()[...] if h5py.check_string_dtype(ds.dtype) else ds[...].astype(str)
+
+
+def _index(group) -> np.ndarray:
+    """The obs or var names, in row order.
+
+    A categorical index is its categories taken by its codes: the categories
+    alone are in another order, can include unused ones, and gave the wrong
+    rows to the half and first-quarter selections and the wrong n_obs."""
+    key = _attr(group, "_index", "_index")
+    item = group[key]
+    if isinstance(item, h5py.Group):
+        if "codes" in item:  # categorical
+            codes = item["codes"][...]
+            if codes.size and int(codes.min()) < 0:
+                raise ValueError(f"{group.name}/{key} has missing names")
+            return _strings(item["categories"])[codes]
+        item = item["values"]  # nullable string
+    return _strings(item)
 
 
 def _datasets(f) -> list:
