@@ -18,6 +18,10 @@ the whole thing is often faster — so the tables below carry the rows where ada
 is the slower of the two, because those are the same measurement. The trade is memory
 for time, and a table that hid the cost would not be worth publishing.
 
+These runs read and write a runner's local disk. For a cluster's shared filesystem,
+[Performance on cluster storage](cluster-storage.md) measures each command on Lustre,
+against other engines and the filesystem's own speed.
+
 ## What is measured
 
 Twenty-one cases on a GitHub-hosted runner: concat (inner, outer, `--merge same`),

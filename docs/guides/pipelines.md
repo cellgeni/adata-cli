@@ -146,6 +146,10 @@ See [Writing outputs](../reference/commands.md#writing-outputs).
 A loom output is dense by definition, so `convert` to `.loom` warns above
 10 GB before compression.
 
+On a cluster's shared filesystem, [Performance on cluster
+storage](../reference/cluster-storage.md) measures each command, and what
+`--chunk` does to its time.
+
 What `--chunk` does not bound, held whole by design:
 
 - obs and var columns, which is what grows with the number of cells;

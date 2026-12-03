@@ -7,8 +7,11 @@ Lustre, a compute node's local `/tmp`, and NFS.
 - **Job A**: today's `adata`, one step per job, on each input and its 1/4
   and 1/16 slices. The steps are subset (obs to h5ad and to Zarr, var),
   split, convert (Zarr, gzip h5ad, 10x-h5 and back, 10x-mtx, loom), export
-  and import MTX, export obs and export obsm. For each it records wall,
-  CPU, peak RSS and bytes.
+  and import MTX, and export obs, var and obsm. For each it records wall,
+  CPU, peak RSS and bytes. The inputs in `PROFILE_LABELS` run every step
+  again under pyinstrument, which samples from inside the process (py-spy
+  needs ptrace, which LSF nodes refuse); `PARTS=profile` submits only
+  those reruns.
 - **Job B**: read engines on one input's X:
   - h5py;
   - `h5chunks.py`, a read-only zarr store that maps an HDF5 dataset's
@@ -21,6 +24,15 @@ Lustre, a compute node's local `/tmp`, and NFS.
   and v3 under zarr-python's pipeline and under zarrs.
 - **Job D**: the text formats: adata against DuckDB for MTX export and
   import and obs to CSV.
+- **Job E**: one command on Lustre at several `--chunk` sizes (rows a
+  block), twice each, to see what many small reads cost: `export
+  dataframe obs`, or `subset --obs` (`WHAT=subset_obs`), whose sparse
+  blocks are `--chunk` rows' worth of entries (`PARTS=chunks`, inputs in
+  `CHUNK_LABELS`).
+- **Job F**: one node's ceiling, with plain byte ranges: buffered reads
+  against O_DIRECT at several depths, `lfs ladvise willneed`, several
+  processes, two files at once, and buffered against O_DIRECT writes
+  (`ceiling.py`, `PARTS=ceiling`).
 
 None of the engines under test is a dependency of adata. They live only in
 the probe's own venv.
@@ -49,6 +61,19 @@ the probe's own venv.
    ```
    $PROBE/venv/bin/python $PROBE/scripts/report.py $PROBE/results > report.md
    ```
+6. **For the docs,** copy `$PROBE/results` and `$PROBE/profiles` off the
+   cluster and make the cleaned summary and the charts of
+   `docs/reference/cluster-storage.md` from them:
+   ```
+   uv run python benchmarks/lustre/evidence.py summarise RESULTS PROFILES -o benchmarks/lustre/results/2026-12.json
+   uv run python benchmarks/lustre/evidence.py charts benchmarks/lustre/results/2026-12.json -o docs/_includes/charts
+   ```
+   The raw results name the inputs' paths and the probe's folders; the
+   summary keeps neither, only the numbers the page uses.
+
+To run Job E with another build of adata, say a branch's, install it into a
+venv of its own and pass `ADATA` (that venv's `adata`) and `TAG` (a name for
+the build, added to the step names) to `PARTS=chunks`.
 
 ## Reading the results
 
