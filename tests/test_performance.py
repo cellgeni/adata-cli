@@ -2080,7 +2080,7 @@ def test_export_array_peak_memory_is_set_by_the_chunk_not_the_input(tmp_path):
 )
 @pytest.mark.slow
 def test_streamed_peak_memory_grows_far_slower_than_the_input(
-    tmp_path, label, factor, run
+    tmp_path, monkeypatch, label, factor, run
 ):
     """Not flat, and the guards should not pretend otherwise.
 
@@ -2088,7 +2088,13 @@ def test_streamed_peak_memory_grows_far_slower_than_the_input(
     track n_obs -- just far below it. `subset` is the weakest of the three
     because obs columns are materialised per column; that is a known gap,
     reported by `benchmarks/` rather than hidden here.
+
+    A sparse subset reads at least 32 MiB a block, more than these
+    matrices hold, so each would be read whole: the floor is taken out of
+    the way, as it is a constant (`test_a_sparse_block_reads_the_floor_
+    whatever_the_input`).
     """
+    _no_sparse_floor(monkeypatch)
 
     def measure(n: int) -> int:
         return _peak_for(tmp_path, f"st{label[-4:]}", n,
@@ -2423,6 +2429,14 @@ GRID_COMMANDS = {
     ),
 }
 
+def _no_sparse_floor(monkeypatch) -> None:
+    """Take away the floor under a sparse block (`SPARSE_BLOCK_BYTES`), for a
+    guard of what --chunk sets on a matrix smaller than the floor."""
+    import adata.core.subset as subset
+
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", 1)
+
+
 #: Known gaps, each owned by another batch, and whether the fix must flip it.
 #: Sparse subset was one (F032): its blocks were 4,096 majors, whatever
 #: --chunk said, 3 to 5 times the input added per byte; a block holds about
@@ -2443,8 +2457,13 @@ def _grid_cases():
 
 
 @pytest.mark.parametrize("command,layout,axis", list(_grid_cases()))
-def test_peak_memory_is_a_small_share_of_the_input(grid_dir, tmp_path, command, layout, axis):
-    """F091: every layout, both axes, against what the input itself costs."""
+def test_peak_memory_is_a_small_share_of_the_input(
+    grid_dir, tmp_path, monkeypatch, command, layout, axis
+):
+    """F091: every layout, both axes, against what the input itself costs.
+    The grid's matrices hold less than the 32 MiB a sparse block reads at
+    least, so that floor is taken out of the way."""
+    _no_sparse_floor(monkeypatch)
     run = GRID_COMMANDS[command]
     copies = 2 if command == "concat" else 1
 
@@ -2855,13 +2874,16 @@ def test_a_sharded_source_is_read_with_its_shard_index_once(sharded_dir, tmp_pat
 
 
 @pytest.mark.parametrize("layout", ["csr", "csc"])
-def test_a_sparse_subset_reads_a_block_set_by_the_chunk(tmp_path, layout):
+def test_a_sparse_subset_reads_a_block_set_by_the_chunk(tmp_path, monkeypatch, layout):
     """F032: sparse subset read 4,096 majors a block, whatever --chunk said:
     of a CSC matrix, 4,096 genes across every cell, a block growing with
     n_obs (26,214 entries at 4,096 cells, 209,715 at 32,768, at --chunk
-    64). A block holds about --chunk rows' entries now."""
+    64). A block holds about --chunk rows' entries now. The floor under a
+    block (`SPARSE_BLOCK_BYTES`) is taken out of the way."""
+    import adata.core.subset as subset
     from tests.perf_fixtures import matrix_store
 
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", 1)
     rows = 64
 
     def measure(n: int) -> int:
@@ -2881,12 +2903,15 @@ def test_a_sparse_subset_reads_a_block_set_by_the_chunk(tmp_path, layout):
                           axis="n_obs", sizes=(4096, 32768))
 
 
-def test_a_gene_in_every_cell_is_read_in_parts(tmp_path):
+def test_a_gene_in_every_cell_is_read_in_parts(tmp_path, monkeypatch):
     """F032, its other half: a major holding more entries than a block --
     a gene expressed in every cell, read whole -- grew with n_obs however
-    small the block. It is read in parts of a block now."""
+    small the block. It is read in parts of a block now. The floor under a
+    block (`SPARSE_BLOCK_BYTES`) is taken out of the way."""
+    import adata.core.subset as subset
     from tests.perf_fixtures import matrix_store, skewed_matrix
 
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", 1)
     n = 16384
     matrix = skewed_matrix(n, 64, layout="csc")
     source = matrix_store(tmp_path, n_obs=n, n_var=64, layout="csc", matrix=matrix, tag="skew")
@@ -2897,6 +2922,43 @@ def test_a_gene_in_every_cell_is_read_in_parts(tmp_path):
     assert bound < n, "a dense gene holds more than a block"
     largest = _largest_matrix_read(io, elements=True)
     assert 0 < largest <= bound, f"read {largest:,} entries at once against {bound:,}"
+
+
+@pytest.mark.parametrize("layout", ["csr", "csc"])
+def test_a_sparse_block_reads_the_floor_whatever_the_input(tmp_path, monkeypatch, layout):
+    """From the Lustre probe: a block of --chunk rows of a narrow matrix was a
+    small read, 800 KB of `data` and `indices` at --chunk 1024 and 480
+    genes, and on Lustre each read waits for the network: `subset` of a
+    6.7 GB store spent four fifths of 5 to 6 minutes waiting. A block reads
+    at least `SPARSE_BLOCK_BYTES` now, and no more: the floor is a constant,
+    not the input. It is made small rather than the matrix large."""
+    import h5py
+
+    import adata.core.subset as subset
+    from tests.perf_fixtures import matrix_store
+
+    floor = 64 * 1024
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", floor)
+
+    def measure(n: int) -> int:
+        source = matrix_store(tmp_path / str(n), n_obs=n, n_var=64, layout=layout)
+        with h5py.File(source, "r") as handle:
+            entry = handle["X/data"].dtype.itemsize + handle["X/indices"].dtype.itemsize
+            nnz = handle["X/data"].shape[0]
+        with count_io() as io:
+            _subset(source, tmp_path / f"o{n}.h5ad", chunk_rows=16)
+        largest = _largest_matrix_read(io, elements=True)
+        # Whole majors up to the floor: a CSC major, a gene, holds a tenth of n.
+        least = floor // entry - (n // 5 if layout == "csc" else 64)
+        assert nnz > floor // entry, "the matrix fits one block"
+        assert least <= largest <= floor // entry, (
+            f"a {layout} subset of {n:,} cells at --chunk 16 read {largest:,} entries "
+            f"at once, against a floor of {floor // entry:,}"
+        )
+        return largest
+
+    assert_independent_of(measure, what=f"the largest read of a {layout} subset",
+                          axis="n_obs", sizes=(16384, 65536))
 
 
 def test_copying_a_column_chunked_matrix_reads_tiles_not_the_matrix(tmp_path, monkeypatch):
@@ -2952,6 +3014,8 @@ def test_writing_whole_units_holds_a_few_units_not_the_shard(
     unit = 1 << 19
     monkeypatch.setattr(storage, "WRITE_UNIT_BYTES", unit, raising=False)
     monkeypatch.setattr(subset, "WRITE_UNIT_BYTES", unit, raising=False)
+    # The block, a --chunk of rows, not the 32 MiB floor: more than the matrix.
+    _no_sparse_floor(monkeypatch)
     source = matrix_store(tmp_path, n_obs=n_obs, n_var=n_var, layout=layout,
                           fmt="zarr3", density=density)
     if layout == "dense":

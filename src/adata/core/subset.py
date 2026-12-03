@@ -669,16 +669,31 @@ def subset_sparse_matrix_group(
     )
 
 
-def sparse_block_entries(n_rows: int, nnz: int, chunk_rows: int) -> int:
+#: The least a block of a sparse matrix reads, `data` and `indices` together:
+#: the read budget (`sparse_block_entries`).
+SPARSE_BLOCK_BYTES = TARGET_READ_BYTES
+
+
+def sparse_block_entries(n_rows: int, nnz: int, chunk_rows: int, *, entry_bytes: int) -> int:
     """Entries a block of a sparse matrix holds: as many as `chunk_rows`
-    rows hold on average, in either layout.
+    rows hold on average, in either layout, and never fewer than fill
+    `SPARSE_BLOCK_BYTES` of `data` and `indices` together, `entry_bytes`
+    an entry.
 
     Blocks were 4,096 majors, whatever --chunk said. Of a CSC matrix that is
     4,096 genes across every cell, a block growing with n_obs: 270M entries,
     several GB, at a million cells (F032).
+
+    Without the floor, a block of a narrow matrix was a small read: 1,024
+    rows of 480 genes, about 800 KB of `data` and `indices`. On Lustre each
+    read waits for the network, so a subset of a 6.7 GB store took 6.4 to
+    6.9 minutes on one node, most of it waiting; with the floor it took 1.5
+    to 2.1 minutes on the same node, at the same peak memory. A dense array
+    is copied in reads of the same size (`_chunk_step`).
     """
     per_row = -(-int(nnz) // max(1, int(n_rows))) if nnz else 1
-    return max(1, int(chunk_rows) * max(1, per_row))
+    floor = SPARSE_BLOCK_BYTES // max(1, int(entry_bytes))
+    return max(1, int(chunk_rows) * max(1, per_row), floor)
 
 
 def _sparse_blocks(
@@ -745,7 +760,8 @@ def fan_out_sparse_matrix(
     """Write one subset of a CSR/CSC matrix per target, reading it once.
 
     The source is read a block of entries at a time -- about as many as
-    `chunk_rows` rows hold (`sparse_block_entries`), whole majors where
+    `chunk_rows` rows hold, and at least `SPARSE_BLOCK_BYTES` of them
+    (`sparse_block_entries`), whole majors where
     they fit and a major too large for one block in parts -- and each block
     is read once, only from the first to the last major any target keeps,
     then shared out among the targets. Peak memory is set by the block,
@@ -803,7 +819,10 @@ def fan_out_sparse_matrix(
         )
 
     del lengths
-    budget = sparse_block_entries(n_rows, int(indptr[-1]) if indptr.size else 0, chunk_rows)
+    budget = sparse_block_entries(
+        n_rows, int(indptr[-1]) if indptr.size else 0, chunk_rows,
+        entry_bytes=np.dtype(data_ds.dtype).itemsize + np.dtype(indices_ds.dtype).itemsize,
+    )
     for first, stop, lo, hi in _sparse_blocks(
         indptr, budget, [out.selection for out in outputs]
     ):

@@ -27,13 +27,40 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
-Nothing. The fixes from the October 2026 audit (epic #87, 164 findings in 16
+Faster on Lustre, from the storage and engine probe (`benchmarks/lustre/`,
+branch `perf/lustre-probe`, run on the farm in December 2026). The two
+cheapest wins first, on `perf/block-bytes-thp`:
+
+- [x] Sparse blocks read at least 32 MiB (`TARGET_READ_BYTES`) of `data` and
+  `indices`, whatever `--chunk` says (`sparse_block_entries`). At `--chunk`
+  1024 a narrow matrix (4.3M × 480) was read 800 KB at a time. On one
+  node `subset --obs` of half its cells took 6.4 to 6.9 minutes on main and
+  1.5 to 2.1 with the floor, at the same peak memory (820 MB). Covers
+  `subset`, `split` and the 10x-style conversions, all through
+  `fan_out_sparse_matrix`.
+- [x] `main` turns off numpy's requests for huge pages for the run, unless
+  `NUMPY_MADVISE_HUGEPAGE` is set. On a node with fragmented memory each
+  page fault of an array of 4 MiB or more waited on a failed compaction:
+  a 2 GB write had written nothing after 55 minutes, and took 11 seconds
+  with them off.
+- [x] Measure `subset` on the probe's spatial store on the farm, at the
+  default `--chunk` (above; node-13-16, two rounds of each build).
+
+Next from the probe, in order: compress gzip HDF5 outputs on several
+threads; threaded gzip for MTX and 10x-mtx; a faster MTX import parser; a
+direct-I/O chunk reader. zarrs' direct I/O was measured and dropped: it
+wrote uncompressed data more slowly than without it.
+
+The fixes from the October 2026 audit (epic #87, 164 findings in 16
 batches) finished with 0.17.6; the sub-issues (#88–#103) are all done and
 ticked in #87. The batch names in the follow-ups below (B1 to B10) are
 theirs.
 
 ## Follow-ups noticed
 
+- From the Lustre probe: concat's sparse blocks (`_entries_per_block`, which
+  also sizes its CSC buckets) and recast's have no 32 MiB floor yet, so a
+  narrow matrix is read in small pieces there too.
 - From #127: `convert` from h5ad refuses `--feature-type` and
   `--split-feature-types`; they could filter on var's `feature_types`
   column, so one h5ad converted from a multiome `.h5` splits as the `.h5`

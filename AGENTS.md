@@ -90,7 +90,10 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
   - `raise _fail(e)` prints an exception as the one `Error:` line on stderr
     and exits 1. `main(argv)` runs the arguments it is given and raises
     `SystemExit` for its caller; run as the command (`argv` None), a failed
-    run ends the process at once (`_leave`), past h5py's teardown.
+    run ends the process at once (`_leave`), past h5py's teardown. For the
+    run it turns off numpy's requests for huge pages (`_small_pages`), which
+    stall every page fault on a node with fragmented memory, unless
+    `NUMPY_MADVISE_HUGEPAGE` is set.
 - **`commands/`**: one module per command. Each orchestrates its command:
   - planning and refusals;
   - progress output;
