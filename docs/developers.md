@@ -67,7 +67,9 @@ element faithfully).
   stderr stays on one line. `raise _fail(e)` turns an exception into that
   line, `Error: ...`, and exit code 1. `main(argv)` runs the arguments it is
   given and raises `SystemExit` for the caller; run as the command, a failed
-  run ends the process at once. `--chunk` and `--no-space-check` are
+  run ends the process at once. For the run it turns off numpy's requests
+  for huge pages, which stall on a node with fragmented memory, unless
+  `NUMPY_MADVISE_HUGEPAGE` is set. `--chunk` and `--no-space-check` are
   defined once, as `_chunk_option` and `_space_check_option`; a new command
   reuses them.
 - **`commands/`** orchestrates one command: what to read, what to refuse, what

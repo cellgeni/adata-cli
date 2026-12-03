@@ -254,6 +254,40 @@ def test_main_run_from_the_command_line_leaves_with_the_failing_code(monkeypatch
     assert codes == [2]
 
 
+def _huge_pages() -> bool:
+    """Whether numpy asks for huge pages now, leaving it as it is."""
+    from numpy._core.multiarray import _set_madvise_hugepage
+
+    now = bool(_set_madvise_hugepage(False))
+    _set_madvise_hugepage(now)
+    return now
+
+
+@pytest.mark.parametrize("chosen,during", [(None, False), ("1", True), ("0", True)])
+def test_a_run_asks_numpy_for_no_huge_pages_unless_the_user_chose(monkeypatch, chosen, during):
+    """On a node whose memory was fragmented, numpy's request for huge pages
+    made every page fault wait on a failed compaction: a 2 GB write had
+    written nothing after 55 minutes, and took 11 seconds without it. A run
+    turns the request off, keeps a NUMPY_MADVISE_HUGEPAGE the user set (numpy
+    read it at import), and puts the setting back for a caller that runs on."""
+    from numpy._core.multiarray import _set_madvise_hugepage
+
+    if chosen is None:
+        monkeypatch.delenv("NUMPY_MADVISE_HUGEPAGE", raising=False)
+    else:
+        monkeypatch.setenv("NUMPY_MADVISE_HUGEPAGE", chosen)
+    seen = []
+    monkeypatch.setattr(cli, "app", lambda **_: seen.append(_huge_pages()))
+    before = _set_madvise_hugepage(True)
+    try:
+        cli.main(["view", "x.h5ad"])
+        after = _huge_pages()
+    finally:
+        _set_madvise_hugepage(before)
+    assert seen == [during]
+    assert after is True
+
+
 @pytest.mark.parametrize(
     "value", ["plain", "pct_counts[mt]", "[red]b", "x[/y]", "x[red", "a]b", "end\\", "two\\\\", "a\\[b]", "[link=x]y"]
 )

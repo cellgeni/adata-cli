@@ -1828,12 +1828,49 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     (`_leave`). Given `argv`, it raises SystemExit as Click does, for the
     caller, a test or a notebook, to catch.
     """
+    huge_pages = _small_pages()
     try:
         app(args=list(argv) if argv is not None else None, standalone_mode=True)
     except SystemExit as done:
         if argv is None and isinstance(done.code, int) and done.code != 0:
             _leave(done.code)
         raise
+    finally:
+        _restore_pages(huge_pages)
+
+
+def _small_pages() -> Optional[bool]:
+    """Stop numpy asking Linux for huge pages for the run; the earlier
+    setting, for `_restore_pages`, or None when left alone.
+
+    numpy asks for transparent huge pages (2 MiB) for every array of 4 MiB
+    or more, as most blocks a command holds are. Where the kernel compacts
+    memory to meet that request (`defrag` set to `madvise`, the kernel's
+    default) and a node's memory is fragmented, every page fault waits on
+    a compaction that fails. A 2 GB write on such a node had written
+    nothing after 55 minutes, all of it in the kernel, and took 11 seconds
+    with the request off. Streaming in blocks gains nothing from huge
+    pages. A `NUMPY_MADVISE_HUGEPAGE` the user set is kept: numpy read it
+    when it was imported.
+    """
+    import os
+
+    if "NUMPY_MADVISE_HUGEPAGE" in os.environ:
+        return None
+    try:
+        from numpy._core.multiarray import _set_madvise_hugepage
+    except ImportError:  # pragma: no cover - a numpy without the switch
+        return None
+    return bool(_set_madvise_hugepage(False))
+
+
+def _restore_pages(before: Optional[bool]) -> None:
+    """Put back what `_small_pages` changed, for a caller that runs on."""
+    if before is None:
+        return
+    from numpy._core.multiarray import _set_madvise_hugepage
+
+    _set_madvise_hugepage(before)
 
 
 def _leave(code: int) -> None:
