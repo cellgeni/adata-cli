@@ -11,7 +11,7 @@ export UV_PYTHON_INSTALL_DIR=$PROBE/uv-python
 uv venv --allow-existing --python 3.12 "$PROBE/venv"
 # The repository as it is, plus the engines under test. None of these is a
 # dependency of adata; they live only in this venv.
-uv pip install --python "$PY" "$PROBE/repo" zarrs duckdb obstore pyarrow py-spy
+uv pip install --python "$PY" "$PROBE/repo" zarrs duckdb obstore pyarrow pyinstrument
 # The anndata extension is published for DuckDB 1.5.x only (h5db for 2.0).
 uv venv --allow-existing --python 3.12 "$PROBE/venv-duckdb15"
 uv pip install --python "$DUCK15" "duckdb==1.5.3"

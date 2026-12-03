@@ -22,8 +22,8 @@ VAR_SLICES="peaks"
 
 # Full inputs too big for the NFS tier are left out of it; slices always go.
 NFS_FULL="spatial"
-# Inputs profiled with py-spy on Lustre (small enough to be cheap).
-PYSPY_LABELS="cells_obs4 peaks_var4 spatial"
+# Inputs profiled with pyinstrument on Lustre (small enough to be cheap).
+PROFILE_LABELS="cells_obs4 peaks_var4 spatial"
 
 # Job B reads this input's X (its 1/16 obs slice feeds the DuckDB anndata
 # scan); NFS reads the 1/4 slice instead of the full file.
@@ -31,3 +31,6 @@ READ_INPUT=cells
 # Job D: input and matrix for the text-format comparison.
 TEXT_INPUT=spatial
 TEXT_MATRIX=layers/counts
+# Job E: inputs whose obs export is timed at each --chunk size
+# (default: every input in INPUTS).
+CHUNK_LABELS="cells spatial"

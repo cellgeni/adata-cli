@@ -10,7 +10,7 @@
 #           An element may also be "label:step" when one array covers
 #           several inputs (the NFS array); then LABEL and SRC come from
 #           meta/inputs.tsv.
-#   PYSPY   1 to run the step under py-spy (profiles in profiles/)
+#   PROFILE 1 to run the step under pyinstrument (profiles in profiles/)
 set -uo pipefail
 source "$PROBE/scripts/env.sh"
 
@@ -25,7 +25,7 @@ else
 fi
 META=$PROBE/meta/$LABEL
 SUFFIX=""
-[[ "${PYSPY:-0}" == 1 ]] && SUFFIX=_pyspy
+[[ "${PROFILE:-0}" == 1 ]] && SUFFIX=_profile
 RESULTS=$PROBE/results/a_${TIER}_${LABEL}${SUFFIX}.tsv
 LOG=$PROBE/logs/a_${TIER}_${LABEL}_${STEP}${SUFFIX}.log
 layout() { "$PY" -c "import json,sys; v=json.load(open('$META/layout.json'))['$1']; print('' if v is None else v)"; }
@@ -41,10 +41,10 @@ trap 'rm -rf "$WORK"' EXIT
 
 m() {  # m STEP [measure.py options] -- command
     local step=$1; shift
-    local spy=()
-    [[ "${PYSPY:-}" == 1 ]] && spy=(--pyspy "$PROBE/profiles/${TIER}_${LABEL}_${step}.json")
+    local prof=()
+    [[ "${PROFILE:-}" == 1 ]] && prof=(--profile "$PROBE/profiles/${TIER}_${LABEL}_${step}.pyisession")
     "$PY" "$PROBE/scripts/measure.py" --results "$RESULTS" --tier "$TIER" --label "$LABEL" \
-        --step "$step" --log "$LOG" ${spy[@]+"${spy[@]}"} "$@"
+        --step "$step" --log "$LOG" ${prof[@]+"${prof[@]}"} "$@"
 }
 
 IN=$SRC
@@ -102,6 +102,9 @@ case "$STEP" in
     export_obs)
         m "$STEP" --input "$IN" --output "$WORK/obs.csv" -- \
             "$ADATA" export dataframe "$IN" obs -o "$WORK/obs.csv" ;;
+    export_var)
+        m "$STEP" --input "$IN" --output "$WORK/var.csv" -- \
+            "$ADATA" export dataframe "$IN" var -o "$WORK/var.csv" ;;
     export_obsm)
         KEY=$(layout obsm_first)
         if [[ -n "$KEY" ]]; then

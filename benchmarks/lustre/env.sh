@@ -5,7 +5,8 @@ source "$PROBE/probe.conf"
 export PROBE NFS_ROOT
 export UV_CACHE_DIR=$PROBE/uv-cache
 export PY=$PROBE/venv/bin/python
-export ADATA=$PROBE/venv/bin/adata
+# ADATA, when set, is another build's command (a branch's venv) for Job E.
+export ADATA=${ADATA:-$PROBE/venv/bin/adata}
 export PATH=$PROBE/venv/bin:$PATH
 export DUCKDB_EXT=$PROBE/duckdb-ext
 # DuckDB's anndata extension is published for DuckDB 1.5.x only; its runs

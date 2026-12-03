@@ -1,7 +1,9 @@
 #!/bin/bash
 # Jobs B, C and D on one tier: read engines, write engines, text engines.
 #
-# Environment: PROBE, TIER (lustre | tmp | nfs), KIND (read | write | text).
+# Environment: PROBE, TIER (lustre | tmp | nfs), KIND (read | write | text);
+# for write, optionally WRITE_TRIALS (io_write.py's --trials), ROUNDS and
+# WRITE_GB (default 8, 2 on NFS) and WRITE_TAG (a suffix for the results file).
 set -uo pipefail
 source "$PROBE/scripts/env.sh"
 SCRIPTS=$PROBE/scripts
@@ -9,7 +11,7 @@ LOG=$PROBE/logs/${KIND}_${TIER}.log
 STAGE=$PROBE/results/stage_${KIND}_${TIER}.tsv
 
 case "$TIER" in
-    lustre) WORK=$PROBE/work/lustre/$KIND ;;
+    lustre) WORK=$PROBE/work/lustre/$KIND${LSB_JOBID:+-$LSB_JOBID} ;;
     nfs)    WORK=$NFS_ROOT/work/$KIND ;;
     tmp)    WORK=/tmp/adata-probe-${LSB_JOBID:-$$}-$KIND ;;
 esac
@@ -45,8 +47,12 @@ case "$KIND" in
     write)
         gb=8
         [[ "$TIER" == nfs ]] && gb=2
+        gb=${WRITE_GB:-$gb}
+        extra=()
+        [[ -n "${WRITE_TRIALS:-}" ]] && extra+=(--trials "$WRITE_TRIALS")
+        [[ -n "${ROUNDS:-}" ]] && extra+=(--rounds "$ROUNDS")
         "$PY" "$SCRIPTS/io_write.py" --dir "$WORK/out" --tier "$TIER" --gb "$gb" \
-            --out "$PROBE/results/write_${TIER}.jsonl" >> "$LOG" 2>&1 ;;
+            --out "$PROBE/results/write_${TIER}${WRITE_TAG:+_$WRITE_TAG}.jsonl" ${extra[@]+"${extra[@]}"} >> "$LOG" 2>&1 ;;
     text)
         file=$(on_tier "$TEXT_INPUT")
         "$PY" "$SCRIPTS/text_engines.py" --file "$file" --matrix "$TEXT_MATRIX" --dir "$WORK/out" \

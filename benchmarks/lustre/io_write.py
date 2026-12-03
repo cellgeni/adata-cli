@@ -1,6 +1,6 @@
 """Job C: write engines into one directory of a storage tier.
 
-    python io_write.py --dir D --tier T --out R.jsonl [--gb 8] [--trials ...]
+    python io_write.py --dir D --tier T --out R.jsonl [--gb 8] [--trials ...] [--rounds N]
 
 Each trial writes the same synthetic CSR-like pair -- float64 counts and
 sorted int64 column indices, as the 55 GB store holds -- in blocks of 256
@@ -8,6 +8,11 @@ MiB, the way a streaming command fills an output. Two times are kept:
 `write_s` to the end of the write and close, and `sync_s` for an fsync of
 everything written after it, since a write that only reached the page
 cache is not finished. The output is deleted after each trial.
+
+The `-direct` trials set zarrs' `codec_pipeline.direct_io`, which writes
+with O_DIRECT, past the page cache: on Lustre one node writes about four
+times as fast that way, with a fraction of the CPU (Job F). `--rounds N`
+runs the trials N times, each round in its own shuffled order.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import resource
 import shutil
 import socket
@@ -40,6 +46,9 @@ TRIALS = {
     "zarr3-shard-zstd-zarrs-t1": ("zarr", {"format": 3, "codec": "zstd", "pipeline": "zarrs", "threads": 1}),
     "zarr3-shard-zstd-zarrs-t8": ("zarr", {"format": 3, "codec": "zstd", "pipeline": "zarrs", "threads": 8}),
     "zarr3-shard-zstd-zarrs-t32": ("zarr", {"format": 3, "codec": "zstd", "pipeline": "zarrs", "threads": 32}),
+    "zarr3-shard-none-zarrs-t32-direct": ("zarr", {"format": 3, "codec": "none", "pipeline": "zarrs", "threads": 32, "direct": True}),
+    "zarr3-shard-zstd-zarrs-t8-direct": ("zarr", {"format": 3, "codec": "zstd", "pipeline": "zarrs", "threads": 8, "direct": True}),
+    "zarr3-shard-zstd-zarrs-t32-direct": ("zarr", {"format": 3, "codec": "zstd", "pipeline": "zarrs", "threads": 32, "direct": True}),
 }
 
 
@@ -85,13 +94,15 @@ def write_h5py(target: Path, total: int, chunks: int, compression) -> int:
     return written
 
 
-def write_zarr(target: Path, total: int, fmt: int, codec: str, pipeline: str, threads: int) -> int:
+def write_zarr(target: Path, total: int, fmt: int, codec: str, pipeline: str, threads: int,
+               direct: bool = False) -> int:
     import zarr
 
     n_total = (max(1, total // 2 // BLOCK) * BLOCK) // 8
     config = {"threading.max_workers": threads}
     if pipeline == "zarrs":
         config["codec_pipeline.path"] = "zarrs.ZarrsCodecPipeline"
+        config["codec_pipeline.direct_io"] = direct
     written = 0
     with zarr.config.set(config):
         root = zarr.open_group(str(target), mode="w", zarr_format=fmt)
@@ -122,17 +133,32 @@ def main() -> None:
     p.add_argument("--out", required=True)
     p.add_argument("--gb", type=float, default=8)
     p.add_argument("--trials", default=",".join(TRIALS))
+    p.add_argument("--rounds", type=int, default=1)
     args = p.parse_args()
     root = Path(args.dir)
     root.mkdir(parents=True, exist_ok=True)
     total = int(args.gb * (1 << 30))
+    # numpy asks for transparent huge pages on arrays of 4 MiB and more; on
+    # a node whose memory is fragmented, each page fault then stalls in
+    # compaction, and a write runs a hundred times slower, all of it in the
+    # kernel. NUMPY_MADVISE_HUGEPAGE=0 turns that off; the row says which.
     base = {"host": socket.gethostname(), "tier": args.tier, "dir": str(root),
-            "nproc": os.environ.get("LSB_DJOB_NUMPROC", str(os.cpu_count()))}
-    for name in [t for t in args.trials.split(",") if t]:
+            "nproc": os.environ.get("LSB_DJOB_NUMPROC", str(os.cpu_count())),
+            "numpy_hugepage": os.environ.get("NUMPY_MADVISE_HUGEPAGE", "default")}
+    names = [t for t in args.trials.split(",") if t]
+    runs = []
+    for number in range(1, args.rounds + 1):
+        order = list(names)
+        if args.rounds > 1:
+            random.Random(number).shuffle(order)
+        runs += [(number, name) for name in order]
+    for number, name in runs:
         engine, settings = TRIALS[name]
         target = root / (name + (".h5" if engine == "h5py" else ".zarr"))
         shutil.rmtree(target, ignore_errors=True) if target.is_dir() else target.unlink(missing_ok=True)
         row = {"trial": name, "engine": engine, **settings}
+        if args.rounds > 1:
+            row["round"] = number
         try:
             before = resource.getrusage(resource.RUSAGE_SELF)
             started = time.perf_counter()
@@ -140,7 +166,8 @@ def main() -> None:
                 nbytes = write_h5py(target, total, settings["chunks"], settings["compression"])
             else:
                 nbytes = write_zarr(target, total, settings["format"], settings["codec"],
-                                    settings["pipeline"], settings["threads"])
+                                    settings["pipeline"], settings["threads"],
+                                    settings.get("direct", False))
             wrote = time.perf_counter()
             fsync_tree(target)
             synced = time.perf_counter()

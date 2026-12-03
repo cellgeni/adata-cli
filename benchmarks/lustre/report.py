@@ -8,6 +8,8 @@
 - Slopes: log(wall) against log(input bytes) across an input and its 1/4
   and 1/16 slices, per step and tier. 1 is linear.
 - Jobs B, C and D: the engines, per tier.
+- Job E: a command at each --chunk size, every run.
+- Job F: what one node reads and writes, by I/O style.
 """
 
 from __future__ import annotations
@@ -22,9 +24,11 @@ from pathlib import Path
 TIERS = ("lustre", "tmp", "nfs")
 
 
-def rows_a(root: Path) -> list:
+def rows_a(root: Path, pattern: str = "*.tsv") -> list:
     rows = []
-    for path in sorted(root.glob("*.tsv")):
+    for path in sorted(root.glob(pattern)):
+        if pattern == "*.tsv" and path.name.startswith("chunks_"):
+            continue
         with open(path) as fh:
             for row in csv.DictReader(fh, delimiter="\t"):
                 rows.append(row)
@@ -77,7 +81,7 @@ def slope(points: list) -> str:
 
 def report(root: Path) -> str:
     out = ["# adata engine probe", ""]
-    rows = [r for r in rows_a(root) if not r["step"].endswith("+pyspy")]
+    rows = [r for r in rows_a(root) if not r["step"].endswith(("+profile", "+pyspy"))]
     latest = {}
     for r in rows:
         latest[(r["label"], r["step"], r["tier"])] = r
@@ -115,6 +119,26 @@ def report(root: Path) -> str:
             out.append(f"| {base} | {step} | " + " | ".join(vals) + " |")
     out.append("")
 
+    sweep = defaultdict(list)
+    for r in rows_a(root, "chunks_*.tsv"):
+        what, chunk = r["step"].rsplit("_chunk", 1)
+        sweep[(r["label"], what, int(chunk))].append(r)
+    if sweep:
+        out += ["## Job E: by --chunk", "",
+                "One cell per run: wall · CPU share · peak RSS.", "",
+                "| input | step | --chunk | runs |", "|---|---|---|---|"]
+        for (label, what, chunk), runs in sorted(sweep.items()):
+            cells = []
+            for r in runs:
+                if r["exit"] != "0":
+                    cells.append(f"exit {r['exit']}")
+                    continue
+                wall = float(r["wall_s"])
+                cpu = (float(r["user_s"]) + float(r["sys_s"])) / max(wall, 1e-9)
+                cells.append(f"{fmt_s(wall)} · cpu {cpu:.2f} · {int(float(r['max_rss_mb']))} MB")
+            out.append(f"| {label} | {what} | {chunk:,} | " + "<br>".join(cells) + " |")
+        out.append("")
+
     reads = jsonl(root, "read_*.jsonl")
     if reads:
         out += ["## Job B: read engines", "", "| tier | trial | MB/s | wall | CPU s | note |",
@@ -132,15 +156,39 @@ def report(root: Path) -> str:
     writes = jsonl(root, "write_*.jsonl")
     if writes:
         out += ["## Job C: write engines", "",
-                "| tier | trial | MB/s (incl. fsync) | write | fsync | CPU s | files | on disk |",
-                "|---|---|---|---|---|---|---|---|"]
+                "| tier | host | trial | MB/s (incl. fsync) | write | fsync | CPU s | files | on disk |",
+                "|---|---|---|---|---|---|---|---|---|"]
         for r in writes:
+            name = r["trial"] + (f" (round {r['round']})" if "round" in r else "")
+            if r.get("numpy_hugepage") == "0":
+                name += ", numpy THP off"
             if "error" in r:
-                out.append(f"| {r['tier']} | {r['trial']} | {r['error'][:120]} | | | | | |")
+                out.append(f"| {r['tier']} | {r['host']} | {name} | {r['error'][:120]} | | | | | |")
                 continue
-            out.append(f"| {r['tier']} | {r['trial']} | {r['mb_s']} | {fmt_s(r['write_s'])} | "
+            out.append(f"| {r['tier']} | {r['host']} | {name} | {r['mb_s']} | {fmt_s(r['write_s'])} | "
                        f"{fmt_s(r['sync_s'])} | {r['cpu_s']} | {r['files']} | "
                        f"{r['disk_bytes'] / 1e9:.1f} GB |")
+        out.append("")
+
+    ceiling = jsonl(root, "ceiling_*.jsonl")
+    if ceiling:
+        out += ["## Job F: one node's ceiling", "",
+                "Plain byte ranges, no format library. MB/s is the total across processes:",
+                "the median of the runs, then the lowest and highest.", "",
+                "| tier | trial | runs | MB/s | range | CPU s (median) | errors |",
+                "|---|---|---|---|---|---|---|"]
+        groups = defaultdict(list)
+        for r in ceiling:
+            groups[(r["tier"], r["trial"])].append(r)
+        for (tier, name), rs in groups.items():
+            ok = [r for r in rs if "error" not in r]
+            speeds = sorted(r["mb_s"] for r in ok)
+            cpus = sorted(r["cpu_s"] for r in ok)
+            errors = "; ".join(sorted({r["error"][:60] for r in rs if "error" in r}))
+            median = speeds[len(speeds) // 2] if speeds else ""
+            spread = f"{speeds[0]:.0f}–{speeds[-1]:.0f}" if len(speeds) > 1 else ""
+            cpu = cpus[len(cpus) // 2] if cpus else ""
+            out.append(f"| {tier} | {name} | {len(rs)} | {median} | {spread} | {cpu} | {errors} |")
         out.append("")
 
     texts = jsonl(root, "text_*.jsonl")

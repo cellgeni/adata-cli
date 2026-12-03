@@ -1,7 +1,7 @@
 """Run one command and append its costs to a TSV.
 
     python measure.py --results R.tsv --tier T --label L --step S \
-        --input IN [--output OUT ...] [--keep] [--pyspy FILE] -- command ...
+        --input IN [--output OUT ...] [--keep] [--profile FILE] -- command ...
 
 Before the run the input is dropped from the page cache: `posix_fadvise`
 DONTNEED on every file under it, and on Lustre `lfs ladvise -a dontneed`
@@ -11,6 +11,11 @@ The row records whether either call worked.
 Costs come from `os.wait4` on the child: wall time, user and system CPU,
 and peak RSS. Outputs are measured, then deleted unless `--keep`, so a
 long series of runs never accumulates outputs.
+
+`--profile FILE` runs the command, which must be a Python script (adata's
+console script is), under pyinstrument, and saves the session to FILE with
+a text rendering beside it. pyinstrument samples from inside the process.
+py-spy, which reads it from outside, needs ptrace, and LSF nodes refuse it.
 """
 
 from __future__ import annotations
@@ -95,7 +100,7 @@ def main() -> int:
     parser.add_argument("--output", action="append", default=[])
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--no-drop", action="store_true")
-    parser.add_argument("--pyspy")
+    parser.add_argument("--profile")
     parser.add_argument("--log")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -112,10 +117,13 @@ def main() -> int:
 
     step = args.step
     run = list(command)
-    if args.pyspy:
-        run = ["py-spy", "record", "--native", "--rate", "20", "--format", "speedscope",
-               "--output", args.pyspy, "--"] + run
-        step += "+pyspy"
+    if args.profile:
+        # A sample every 10 ms keeps an hour's run to a few hundred
+        # thousand samples. Wall time, so waiting on storage shows up in
+        # the frame that waits.
+        run = [sys.executable, "-m", "pyinstrument", "--renderer", "pyisession",
+               "--outfile", args.profile, "--interval", "0.01"] + run
+        step += "+profile"
 
     log = open(args.log, "ab") if args.log else subprocess.DEVNULL
     started = time.perf_counter()
@@ -125,6 +133,13 @@ def main() -> int:
     child.returncode = os.waitstatus_to_exitcode(status)
     if args.log:
         log.close()
+    if args.profile and Path(args.profile).exists():
+        # --show-all: adata is installed in site-packages, which
+        # pyinstrument hides by default.
+        subprocess.run([sys.executable, "-m", "pyinstrument", "--load", args.profile,
+                        "--renderer", "text", "--show-all", "--no-color", "--no-unicode",
+                        "--outfile", str(Path(args.profile).with_suffix(".txt"))],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     out_bytes, out_files = size_of(outputs)
     if not args.keep:
