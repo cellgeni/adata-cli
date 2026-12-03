@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 438" width="100%" role="img" aria-label="Reading on Lustre: h5ad engines against the raw filesystem" font-family="system-ui, -apple-system, Segoe UI, sans-serif" style="max-width:760px;height:auto">
+<title>Reading on Lustre: h5ad engines against the raw filesystem</title>
+<line x1="250.0" y1="46" x2="250.0" y2="394" stroke="#c3c2b7" stroke-width="1"/>
+<text x="250.0" y="410.0" font-size="11" fill="#898781" text-anchor="middle">0</text>
+<line x1="401.2" y1="46" x2="401.2" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="401.2" y="410.0" font-size="11" fill="#898781" text-anchor="middle">2,000</text>
+<line x1="552.5" y1="46" x2="552.5" y2="394" stroke="#e1e0d9" stroke-width="1"/>
+<text x="552.5" y="410.0" font-size="11" fill="#898781" text-anchor="middle">4,000</text>
+<text x="470.0" y="428.0" font-size="12" fill="#898781" text-anchor="middle">MB/s</text>
+<rect x="0.0" y="9.0" width="10" height="10" rx="2" fill="#2a78d6"/>
+<text x="15.0" y="18.0" font-size="12" fill="#52514e" text-anchor="start">adata&#x27;s reader (h5py)</text>
+<rect x="171.6" y="9.0" width="10" height="10" rx="2" fill="#eb6834"/>
+<text x="186.6" y="18.0" font-size="12" fill="#52514e" text-anchor="start">other engines</text>
+<rect x="290.4" y="9.0" width="10" height="10" rx="2" fill="#1baf7a"/>
+<text x="305.4" y="18.0" font-size="12" fill="#52514e" text-anchor="start">raw filesystem</text>
+<text x="0.0" y="68.0" font-size="12" fill="#0b0b0b" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Reading X of the 55 GB store (4 GB regions)</text>
+<text x="240.0" y="91.0" font-size="12" fill="#52514e" text-anchor="end">h5py, 32 MiB reads (adata today)</text>
+<path d="M250.0,78.0 h29.7 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-29.7 z" fill="#2a78d6"><title>h5py, 32 MiB reads (adata today): 446 MB/s, 7 CPU s, on node-13-28</title></path>
+<text x="289.7" y="91.0" font-size="12" fill="#0b0b0b" text-anchor="start">446</text>
+<text x="240.0" y="117.0" font-size="12" fill="#52514e" text-anchor="end">h5py, 256 MiB reads</text>
+<path d="M250.0,104.0 h32.0 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-32.0 z" fill="#2a78d6"><title>h5py, 256 MiB reads: 476 MB/s, 7 CPU s, on node-13-28</title></path>
+<text x="292.0" y="117.0" font-size="12" fill="#0b0b0b" text-anchor="start">476</text>
+<text x="240.0" y="143.0" font-size="12" fill="#52514e" text-anchor="end">zarr over HDF5 chunks, 64 in flight</text>
+<path d="M250.0,130.0 h34.0 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-34.0 z" fill="#eb6834"><title>zarr over HDF5 chunks, 64 in flight: 502 MB/s, 21 CPU s, on node-13-28</title></path>
+<text x="294.0" y="143.0" font-size="12" fill="#0b0b0b" text-anchor="start">502</text>
+<text x="240.0" y="169.0" font-size="12" fill="#52514e" text-anchor="end">zarr over HDF5 chunks, 32 in flight</text>
+<path d="M250.0,156.0 h26.3 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-26.3 z" fill="#eb6834"><title>zarr over HDF5 chunks, 32 in flight: 401 MB/s, 34 CPU s, on node-13-28</title></path>
+<text x="286.3" y="169.0" font-size="12" fill="#0b0b0b" text-anchor="start">401</text>
+<text x="240.0" y="195.0" font-size="12" fill="#52514e" text-anchor="end">DuckDB h5db, 8 threads</text>
+<path d="M250.0,182.0 h32.4 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-32.4 z" fill="#eb6834"><title>DuckDB h5db, 8 threads: 481 MB/s, 11 CPU s, on node-13-28</title></path>
+<text x="292.4" y="195.0" font-size="12" fill="#0b0b0b" text-anchor="start">481</text>
+<text x="240.0" y="221.0" font-size="12" fill="#52514e" text-anchor="end">DuckDB h5db, 32 threads</text>
+<path d="M250.0,208.0 h22.4 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-22.4 z" fill="#eb6834"><title>DuckDB h5db, 32 threads: 350 MB/s, 26 CPU s, on node-13-28</title></path>
+<text x="282.4" y="221.0" font-size="12" fill="#0b0b0b" text-anchor="start">350</text>
+<text x="240.0" y="247.0" font-size="12" fill="#52514e" text-anchor="end">obstore ranged reads, 64 in flight</text>
+<path d="M250.0,234.0 h15.7 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-15.7 z" fill="#eb6834"><title>obstore ranged reads, 64 in flight: 261 MB/s, 18 CPU s, on node-13-28</title></path>
+<text x="275.7" y="247.0" font-size="12" fill="#0b0b0b" text-anchor="start">261</text>
+<text x="0.0" y="276.0" font-size="12" fill="#0b0b0b" text-anchor="start" font-weight="600" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">Raw bytes, no format (median of 3 rounds)</text>
+<text x="240.0" y="299.0" font-size="12" fill="#52514e" text-anchor="end">one stream</text>
+<path d="M250.0,286.0 h149.4 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-149.4 z" fill="#1baf7a"><title>one stream: 2,029 MB/s (1,999–2,225), on node-13-16</title></path>
+<text x="409.4" y="299.0" font-size="12" fill="#0b0b0b" text-anchor="start">2,029</text>
+<text x="240.0" y="325.0" font-size="12" fill="#52514e" text-anchor="end">4 threads</text>
+<path d="M250.0,312.0 h185.4 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-185.4 z" fill="#1baf7a"><title>4 threads: 2,504 MB/s (2,344–2,557), on node-13-16</title></path>
+<text x="445.4" y="325.0" font-size="12" fill="#0b0b0b" text-anchor="start">2,504</text>
+<text x="240.0" y="351.0" font-size="12" fill="#52514e" text-anchor="end">direct I/O, 16 in flight</text>
+<path d="M250.0,338.0 h312.3 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-312.3 z" fill="#1baf7a"><title>direct I/O, 16 in flight: 4,183 MB/s (3,171–4,452), on node-13-16</title></path>
+<text x="572.3" y="351.0" font-size="12" fill="#0b0b0b" text-anchor="start">4,183</text>
+<text x="240.0" y="377.0" font-size="12" fill="#52514e" text-anchor="end">direct I/O, 32 in flight</text>
+<path d="M250.0,364.0 h388.9 a4.0,4.0 0 0 1 4.0,4.0 v8.0 a4.0,4.0 0 0 1 -4.0,4.0 h-388.9 z" fill="#1baf7a"><title>direct I/O, 32 in flight: 5,195 MB/s (4,406–5,196), on node-13-16</title></path>
+<text x="648.9" y="377.0" font-size="12" fill="#0b0b0b" text-anchor="start">5,195</text>
+</svg>
