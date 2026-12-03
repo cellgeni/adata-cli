@@ -7,6 +7,7 @@ moves; the plan of record for the current item is in the section below.
 
 | Version | What | Issues |
 |---|---|---|
+| 0.17.8 | Sparse matrices read at least 32 MiB at a time (`subset` of a narrow matrix on Lustre in a quarter of the time); no numpy huge pages, which stalled writes on nodes with fragmented memory; Performance on cluster storage page and the `benchmarks/lustre/` probe | #129, #130 |
 | 0.17.7 | `import dataframe --categorical` keeps numeric-looking labels (leiden's 0, 1, 10) as categoricals of their text; `convert --feature-type` / `--split-feature-types` take a 10x input with no feature types (Cell Ranger 2) as gene expression; every tag gets its GitHub release from the changelog | #124, #127, #114 |
 | 0.17.6 | Audit fixes, waves 3 and 4 (streaming): reads and writes follow the source's chunks and Zarr v3 shards, each shard written once; `recast` checks and converts in `--chunk` blocks; `split`'s memory no longer grows with its groups; pickle arrays checked before use; 16-bit images export as they are; plain-line logs and names printed as stored; h5py >= 3.16 | #96, #97, #101, #103 |
 | 0.17.5 | Audit fixes, wave 2 (fidelity): scanpy's marker genes and anndata 0.7 files survive every copy, data held outside an h5ad refused; subset/split keep every named row and subset every element as anndata; concat takes any number of inputs in anndata's order; 10x, MTX, Parse, CellBender, loom, SCope and MuData fixes; release pipeline hardened, image non-root; zarr >= 3.2 | #93, #94, #95, #99, #100, #102 |
@@ -34,6 +35,22 @@ theirs.
 
 ## Follow-ups noticed
 
+- From the Lustre probe (0.17.8; docs/reference/cluster-storage.md), what
+  could make `adata` faster, in order:
+  - compress gzip HDF5 outputs on several cores (gzip h5ad, 10x `.h5` and
+    back spend 62 to 74% compressing on one), with `write_direct_chunk`;
+  - threaded gzip and faster number formatting for Matrix Market and the 10x
+    MTX folder;
+  - a faster Matrix Market parser: DuckDB parsed and sorted the same file 5.8
+    times as fast;
+  - a direct-I/O reader of HDF5 chunks, many in flight (Lustre reads 4 to 5
+    GB/s that way, against h5py's 450); on NFS, zarr's parallel reads were
+    already 3.8 times h5py's;
+  - concat's sparse blocks (`_entries_per_block`, which also sizes its CSC
+    buckets) and recast's have no 32 MiB floor yet.
+
+  zarrs' direct I/O was measured and dropped: it wrote uncompressed data
+  more slowly than without it.
 - From #127: `convert` from h5ad refuses `--feature-type` and
   `--split-feature-types`; they could filter on var's `feature_types`
   column, so one h5ad converted from a multiome `.h5` splits as the `.h5`

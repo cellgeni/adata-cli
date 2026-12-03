@@ -8,6 +8,52 @@ nav_order: 7
 Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 `v` prefix.
 
+## 0.17.8
+
+Faster on a cluster's shared filesystem. A sparse matrix is read at least
+32 MiB at a time, so `subset`, `split` and the 10x-style conversions no
+longer read a narrow matrix a few hundred KB at a time: on Lustre, a subset
+of a 4.3M × 480 store took a quarter of the time. `adata` no longer asks
+numpy for huge pages, which on a node with fragmented memory stalled every
+large allocation in the kernel. A new page, Performance on cluster storage,
+sets out what a probe of Lustre, node-local `/tmp` and NFS measured, with the
+probe itself in `benchmarks/lustre/`.
+
+### Added
+
+- **Performance on cluster storage**
+  ([#130](https://github.com/cellgeni/adata-cli/pull/130)). A reference page on
+  what each command costs on Lustre, where its time goes, how h5py, zarr,
+  DuckDB and obstore read and write against the filesystem's own speed, how
+  Lustre, node-local `/tmp` and NFS compare, what `--chunk` does, and what
+  could make `adata` faster. The probe that measured it, for LSF clusters, is
+  in `benchmarks/lustre/`, with a cleaned summary of its results and the
+  script that draws the page's charts from it.
+
+### Changed
+
+- **A sparse matrix is read at least 32 MiB at a time**
+  ([#129](https://github.com/cellgeni/adata-cli/pull/129)). A block was
+  `--chunk` rows' worth of entries, so a narrow matrix was read in small
+  pieces: 800 KB a read for 1,024 rows of 480 genes, each one a round trip
+  on a network filesystem. A block now holds at least 32 MiB of values and
+  indices, the size a dense array is already copied in. `subset --obs` of
+  half the cells of a 4.3M × 480 store on Lustre took 1.5 to 2.1 minutes,
+  against 6.4 to 6.9, at the same peak memory. This covers `subset`, `split`
+  and the 10x, Visium, Xenium and CellBender conversions; `concat` and
+  `recast` are not changed yet.
+
+### Fixed
+
+- **`adata` no longer asks numpy for huge pages**
+  ([#129](https://github.com/cellgeni/adata-cli/pull/129)). numpy asks Linux
+  for transparent huge pages for every array of 4 MiB or more. On a node
+  whose memory is fragmented, the kernel's default makes each such page
+  fault wait on a compaction that fails: a 2 GB write had written nothing
+  after 55 minutes, all of it in the kernel, and took 11 seconds without the
+  request. Each run turns it off; a `NUMPY_MADVISE_HUGEPAGE` you set is
+  kept.
+
 ## 0.17.7
 
 `adata import dataframe --categorical` keeps numeric-looking labels such as

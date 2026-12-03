@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 426" width="100%" role="img" aria-label="The 6.7 GB store&#x27;s commands on three filesystems" font-family="system-ui, -apple-system, Segoe UI, sans-serif" style="max-width:760px;height:auto">
+<title>The 6.7 GB store&#x27;s commands on three filesystems</title>
+<rect x="0.0" y="9.0" width="10" height="10" rx="2" fill="#2a78d6"/>
+<text x="15.0" y="18.0" font-size="12" fill="#52514e" text-anchor="start">Lustre</text>
+<rect x="72.6" y="9.0" width="10" height="10" rx="2" fill="#eb6834"/>
+<text x="87.6" y="18.0" font-size="12" fill="#52514e" text-anchor="start">node-local /tmp</text>
+<rect x="204.6" y="9.0" width="10" height="10" rx="2" fill="#1baf7a"/>
+<text x="219.6" y="18.0" font-size="12" fill="#52514e" text-anchor="start">NFS</text>
+<line x1="230.0" y1="40" x2="230.0" y2="382" stroke="#e1e0d9" stroke-width="1"/>
+<text x="230.0" y="398.0" font-size="11" fill="#898781" text-anchor="middle">0.5</text>
+<line x1="347.1" y1="40" x2="347.1" y2="382" stroke="#e1e0d9" stroke-width="1"/>
+<text x="347.1" y="398.0" font-size="11" fill="#898781" text-anchor="middle">1</text>
+<line x1="464.2" y1="40" x2="464.2" y2="382" stroke="#e1e0d9" stroke-width="1"/>
+<text x="464.2" y="398.0" font-size="11" fill="#898781" text-anchor="middle">2</text>
+<line x1="618.9" y1="40" x2="618.9" y2="382" stroke="#e1e0d9" stroke-width="1"/>
+<text x="618.9" y="398.0" font-size="11" fill="#898781" text-anchor="middle">5</text>
+<line x1="736.0" y1="40" x2="736.0" y2="382" stroke="#e1e0d9" stroke-width="1"/>
+<text x="736.0" y="398.0" font-size="11" fill="#898781" text-anchor="middle">10</text>
+<text x="483.0" y="416.0" font-size="12" fill="#898781" text-anchor="middle">minutes (log scale); a hollow dot is a run its node held up</text>
+<text x="220.0" y="61.0" font-size="12" fill="#52514e" text-anchor="end">subset --obs to h5ad</text>
+<line x1="230" y1="57.0" x2="736" y2="57.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="616.3" cy="57.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>subset --obs to h5ad on Lustre: 4.9 min, 31 s user and 27 s system time, on node-14-20</title></circle>
+<circle cx="647.8" cy="57.0" r="5.5" fill="#ffffff" stroke="#eb6834" stroke-width="2"><title>subset --obs to h5ad on node-local /tmp: 5.9 min, 29 s user and 301 s system time, on node-13-19 (the node, not the filesystem: most of it in the kernel)</title></circle>
+<circle cx="344.8" cy="57.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>subset --obs to h5ad on NFS: 59 s, 29 s user and 11 s system time, on node-13-11</title></circle>
+<text x="220.0" y="87.0" font-size="12" fill="#52514e" text-anchor="end">subset --obs to Zarr</text>
+<line x1="230" y1="83.0" x2="736" y2="83.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="729.3" cy="83.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>subset --obs to Zarr on Lustre: 9.6 min, 99 s user and 55 s system time, on node-14-15</title></circle>
+<circle cx="427.7" cy="83.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>subset --obs to Zarr on node-local /tmp: 1.6 min, 76 s user and 19 s system time, on node-13-08</title></circle>
+<circle cx="604.8" cy="83.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>subset --obs to Zarr on NFS: 4.6 min, 88 s user and 24 s system time, on node-13-11</title></circle>
+<text x="220.0" y="113.0" font-size="12" fill="#52514e" text-anchor="end">export dataframe obs</text>
+<line x1="230" y1="109.0" x2="736" y2="109.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="550.1" cy="109.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>export dataframe obs on Lustre: 3.3 min, 64 s user and 14 s system time, on node-13-25</title></circle>
+<circle cx="338.7" cy="109.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>export dataframe obs on node-local /tmp: 57 s, 53 s user and 3 s system time, on node-13-15</title></circle>
+<circle cx="350.4" cy="109.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>export dataframe obs on NFS: 1.0 min, 56 s user and 3 s system time, on node-13-26</title></circle>
+<text x="220.0" y="139.0" font-size="12" fill="#52514e" text-anchor="end">subset --var</text>
+<line x1="230" y1="135.0" x2="736" y2="135.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="263.6" cy="135.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>subset --var on Lustre: 37 s, 25 s user and 9 s system time, on node-13-24</title></circle>
+<circle cx="279.0" cy="135.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>subset --var on node-local /tmp: 40 s, 25 s user and 9 s system time, on node-13-24</title></circle>
+<circle cx="361.1" cy="135.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>subset --var on NFS: 1.1 min, 35 s user and 11 s system time, on node-13-11</title></circle>
+<text x="220.0" y="165.0" font-size="12" fill="#52514e" text-anchor="end">split --by</text>
+<line x1="230" y1="161.0" x2="736" y2="161.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="501.6" cy="161.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>split --by on Lustre: 2.5 min, 102 s user and 36 s system time, on node-13-24</title></circle>
+<circle cx="471.0" cy="161.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>split --by on node-local /tmp: 2.1 min, 100 s user and 19 s system time, on node-13-24</title></circle>
+<circle cx="541.6" cy="161.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>split --by on NFS: 3.2 min, 141 s user and 21 s system time, on node-13-11</title></circle>
+<text x="220.0" y="191.0" font-size="12" fill="#52514e" text-anchor="end">convert to Zarr</text>
+<line x1="230" y1="187.0" x2="736" y2="187.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="418.5" cy="187.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>convert to Zarr on Lustre: 1.5 min, 67 s user and 51 s system time, on node-13-24</title></circle>
+<circle cx="327.4" cy="187.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>convert to Zarr on node-local /tmp: 53 s, 57 s user and 18 s system time, on node-13-24</title></circle>
+<circle cx="503.1" cy="187.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>convert to Zarr on NFS: 2.5 min, 81 s user and 27 s system time, on node-13-11</title></circle>
+<text x="220.0" y="217.0" font-size="12" fill="#52514e" text-anchor="end">convert to gzip h5ad</text>
+<line x1="230" y1="213.0" x2="736" y2="213.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="485.5" cy="213.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>convert to gzip h5ad on Lustre: 2.3 min, 104 s user and 26 s system time, on node-13-24</title></circle>
+<circle cx="459.6" cy="213.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>convert to gzip h5ad on node-local /tmp: 1.9 min, 104 s user and 6 s system time, on node-13-24</title></circle>
+<circle cx="509.1" cy="213.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>convert to gzip h5ad on NFS: 2.6 min, 133 s user and 9 s system time, on node-13-11</title></circle>
+<text x="220.0" y="243.0" font-size="12" fill="#52514e" text-anchor="end">convert to 10x .h5</text>
+<line x1="230" y1="239.0" x2="736" y2="239.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="360.3" cy="239.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>convert to 10x .h5 on Lustre: 1.1 min, 52 s user and 12 s system time, on node-13-24</title></circle>
+<circle cx="345.4" cy="239.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>convert to 10x .h5 on node-local /tmp: 59 s, 52 s user and 4 s system time, on node-13-24</title></circle>
+<circle cx="402.9" cy="239.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>convert to 10x .h5 on NFS: 1.4 min, 71 s user and 5 s system time, on node-13-28</title></circle>
+<text x="220.0" y="269.0" font-size="12" fill="#52514e" text-anchor="end">convert 10x .h5 to h5ad</text>
+<line x1="230" y1="265.0" x2="736" y2="265.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="477.0" cy="265.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>convert 10x .h5 to h5ad on Lustre: 2.2 min, 64 s user and 4 s system time, on node-13-24</title></circle>
+<circle cx="357.7" cy="265.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>convert 10x .h5 to h5ad on node-local /tmp: 1.1 min, 62 s user and 2 s system time, on node-13-24</title></circle>
+<circle cx="421.3" cy="265.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>convert 10x .h5 to h5ad on NFS: 1.6 min, 87 s user and 3 s system time, on node-13-28</title></circle>
+<text x="220.0" y="295.0" font-size="12" fill="#52514e" text-anchor="end">convert to 10x MTX folder</text>
+<line x1="230" y1="291.0" x2="736" y2="291.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="678.9" cy="291.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>convert to 10x MTX folder on Lustre: 7.1 min, 338 s user and 86 s system time, on node-13-24</title></circle>
+<circle cx="662.2" cy="291.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>convert to 10x MTX folder on node-local /tmp: 6.5 min, 327 s user and 58 s system time, on node-13-24</title></circle>
+<circle cx="700.1" cy="291.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>convert to 10x MTX folder on NFS: 8.1 min, 410 s user and 69 s system time, on node-13-15</title></circle>
+<text x="220.0" y="321.0" font-size="12" fill="#52514e" text-anchor="end">export sparse to .mtx.gz</text>
+<line x1="230" y1="317.0" x2="736" y2="317.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="686.7" cy="317.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>export sparse to .mtx.gz on Lustre: 7.5 min, 310 s user and 28 s system time, on node-13-24</title></circle>
+<circle cx="633.9" cy="317.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>export sparse to .mtx.gz on node-local /tmp: 5.5 min, 302 s user and 24 s system time, on node-13-24</title></circle>
+<circle cx="658.1" cy="317.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>export sparse to .mtx.gz on NFS: 6.3 min, 340 s user and 26 s system time, on node-13-24</title></circle>
+<text x="220.0" y="347.0" font-size="12" fill="#52514e" text-anchor="end">import sparse from .mtx.gz</text>
+<line x1="230" y1="343.0" x2="736" y2="343.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="679.2" cy="343.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>import sparse from .mtx.gz on Lustre: 7.1 min, 389 s user and 19 s system time, on node-13-24</title></circle>
+<circle cx="670.9" cy="343.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>import sparse from .mtx.gz on node-local /tmp: 6.8 min, 372 s user and 16 s system time, on node-13-24</title></circle>
+<circle cx="672.1" cy="343.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>import sparse from .mtx.gz on NFS: 6.8 min, 361 s user and 16 s system time, on node-13-24</title></circle>
+<text x="220.0" y="373.0" font-size="12" fill="#52514e" text-anchor="end">convert to loom</text>
+<line x1="230" y1="369.0" x2="736" y2="369.0" stroke="#e1e0d9" stroke-width="1" stroke-dasharray="0"/>
+<circle cx="626.4" cy="369.0" r="5.5" fill="#2a78d6" stroke="#ffffff" stroke-width="2"><title>convert to loom on Lustre: 5.2 min, 204 s user and 65 s system time, on node-13-24</title></circle>
+<circle cx="579.6" cy="369.0" r="5.5" fill="#eb6834" stroke="#ffffff" stroke-width="2"><title>convert to loom on node-local /tmp: 4.0 min, 205 s user and 26 s system time, on node-13-24</title></circle>
+<circle cx="604.2" cy="369.0" r="5.5" fill="#1baf7a" stroke="#ffffff" stroke-width="2"><title>convert to loom on NFS: 4.6 min, 213 s user and 27 s system time, on node-14-23</title></circle>
+</svg>

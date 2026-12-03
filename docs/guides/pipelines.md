@@ -125,7 +125,9 @@ most data:
 
 A dense block holds `--chunk` × n_var values, so lower it for very wide dense
 matrices. It must be at least 1; zero or a negative value is a usage error. Sparse matrices stream in blocks too: in `subset` and `split`, about as
-many entries a block as `--chunk` rows hold. obs and var columns are read
+many entries a block as `--chunk` rows hold, and never less than 32 MiB of
+them, since a smaller read spends most of its time waiting on a network
+filesystem. obs and var columns are read
 whole, which is what grows with the number of cells.
 
 Three things are set by the store's layout rather than by `--chunk`, each
@@ -146,6 +148,10 @@ See [Writing outputs](../reference/commands.md#writing-outputs).
 A loom output is dense by definition, so `convert` to `.loom` warns above
 10 GB before compression.
 
+On a cluster's shared filesystem, [Performance on cluster
+storage](../reference/cluster-storage.md) measures each command, and what
+`--chunk` does to its time.
+
 What `--chunk` does not bound, held whole by design:
 
 - obs and var columns, which is what grows with the number of cells;
@@ -158,6 +164,14 @@ What `--chunk` does not bound, held whole by design:
   builds its JSON whole (`--max-elements` bounds each array, not the sum);
 - the whole matrix, when asked for with `--in-memory` (`recast`'s transpose,
   `export sparse`).
+
+## Huge pages
+
+numpy asks Linux for huge pages (2 MiB) for every array of 4 MiB or more.
+On a node whose memory is fragmented, the kernel's default makes each such
+allocation wait while it tries to free a huge page, and a step that takes
+seconds can take hours, nearly all of it system time. adata turns the
+request off for its run. To keep it, set `NUMPY_MADVISE_HUGEPAGE=1`.
 
 ## Exit codes and output streams
 
