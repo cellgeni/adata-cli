@@ -31,8 +31,8 @@ In short:
 - **Across filesystems,** node-local `/tmp` is the fastest for one stream, and
   NFS is the one where parallel reads pay: zarr with 32 reads in flight read
   3.8 times as fast as h5py there ([below](#lustre-local-disk-and-nfs)).
-- **Two fixes came out of it**, in
-  [#129](https://github.com/cellgeni/adata-cli/pull/129): sparse reads of at
+- **Two fixes came out of it**, in 0.17.8
+  ([#129](https://github.com/cellgeni/adata-cli/pull/129)): sparse reads of at
   least 32 MiB, about 3.7 times faster on a narrow matrix, and no numpy huge
   pages, which on some nodes made a write hundreds of times slower.
 
@@ -266,7 +266,7 @@ is the slow part, not the format. Its export is slower than `adata`'s.
 
 ## Block size
 
-`--chunk` sets the rows a command holds at once. In 0.17.7 a sparse block was
+`--chunk` sets the rows a command holds at once. Up to 0.17.7 a sparse block was
 `--chunk` rows' worth of entries, and on a narrow matrix that is a small read:
 1,024 rows of 480 genes is about 800 KB. On Lustre each read waits for the
 network.
@@ -280,7 +280,7 @@ The default `--chunk` of 10,000 rows for `export dataframe` is past the bend:
 million rows held 7 GB on the 55 GB store for no gain there. For a sparse
 subset, the bend was well above the default of 1,024.
 
-With [#129](https://github.com/cellgeni/adata-cli/pull/129) a sparse block
+From 0.17.8 ([#129](https://github.com/cellgeni/adata-cli/pull/129)) a sparse block
 holds at least 32 MiB of values and indices, whatever `--chunk` says, the
 size `adata` already copies a dense array in. On one node, two runs of each:
 
@@ -308,9 +308,10 @@ allocation wait while it tries to free a huge page, and fails. On one node:
 | on, an earlier job | 8 GB write, zarrs | 4 to 6 MB/s |
 
 The node had no free 2 MiB pages left, and its counters showed 142 million
-failed compactions in 143 million. With
-[#129](https://github.com/cellgeni/adata-cli/pull/129), `adata` turns numpy's
-request off for its run, and `NUMPY_MADVISE_HUGEPAGE=1` keeps it.
+failed compactions in 143 million. From 0.17.8
+([#129](https://github.com/cellgeni/adata-cli/pull/129)), `adata` turns numpy's
+request off for its run, and `NUMPY_MADVISE_HUGEPAGE=1` keeps it (see
+[Huge pages](../guides/pipelines.md#huge-pages)).
 
 ## What was ruled out
 
