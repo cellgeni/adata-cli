@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple, Union
 
 import h5py
 import numpy as np
@@ -20,7 +20,7 @@ from rich.console import Console
 from adata.formats.array import IMPORT_CHUNK_ELEMENTS, import_npy
 from adata.formats.dataframe import ScannedTable, scan_dataframe, write_dataframe
 from adata.formats.image import image_shape, image_target, import_image
-from adata.formats.json_data import import_json
+from adata.formats.json_data import PlannedJson, plan_json, write_json
 from adata.formats.mtx import read_header
 from adata.formats.sparse import import_mtx
 from adata.formats.validate import check_target, validate_dimensions
@@ -100,7 +100,7 @@ def _precheck(
     *,
     index_column: Optional[str] = None,
     categorical: Optional[List[str]] = None,
-) -> Optional[ScannedTable]:
+) -> Union[ScannedTable, PlannedJson, None]:
     """The refusals an import makes of its target and its input, made
     first; returns what was read of the input for the import to write from.
 
@@ -112,27 +112,28 @@ def _precheck(
     .npy's, an MTX's or an image's header, and from a CSV's rows. A CSV has
     no header that counts them, so its first pass (`scan_dataframe`, with
     the import's `index_column` and `categorical`) is made here, and
-    returned for the write, which makes only its second. The checks are the
-    import's own, in its order, so the message is the same. What a JSON
-    value holds is checked by the import itself.
+    returned for the write, which makes only its second. A JSON file is
+    read and planned whole (`plan_json`), and the plan returned for the
+    write; it sets no axis's length. The checks are the import's own, in
+    its order, so the message is the same.
     """
-    checked: Optional[ScannedTable] = None
-    shape: Optional[Tuple[int, ...]]
+    checked: Union[ScannedTable, PlannedJson, None] = None
+    shape: Optional[Tuple[int, ...]] = None
     if kind == "image":
         obj = image_target(obj)
         shape = image_shape(input_file)
     elif kind == "dataframe":
         checked = scan_dataframe(obj, input_file, index_column, categorical=categorical)
         obj, shape = checked.obj, (checked.scan.n_rows,)
+    elif kind == "dict":
+        checked = plan_json(obj, input_file)
     else:
         obj = check_target(obj, kind)
         if kind == "sparse":
             header = read_header(input_file)
             shape = (header.n_rows, header.n_cols)
-        elif kind == "array":
+        else:
             shape = _npy_shape(input_file)
-        else:  # dict: a JSON value sets no axis's length
-            shape = None
     if shape is not None:
         with _source_root(file) as root:
             validate_dimensions(root, obj, shape, Console(quiet=True))
@@ -143,7 +144,7 @@ def import_into(
     file: Path,
     output: Optional[Path],
     inplace: bool,
-    write: Callable[[Path, Optional[ScannedTable]], None],
+    write: Callable[[Path, Any], None],
     console: Console,
     *,
     input_file: Optional[Path] = None,
@@ -160,8 +161,8 @@ def import_into(
     input checked against the source before anything is copied;
     `index_column` and `categorical` are a CSV's, as `import dataframe`
     reads it. `write` is called with the copy's path and what the check
-    read of the input: a CSV's scan, which the import writes from, and None
-    for the other kinds. Returns the path written.
+    read of the input: a CSV's scan or a JSON file's plan, which the import
+    writes from, and None for the other kinds. Returns the path written.
     """
     others = [input_file] if input_file is not None else []
     target = output_target(file, output, inplace, others=others)
@@ -207,15 +208,15 @@ def import_object(
     if index_column and (fmt != "csv" or obj not in ("obs", "var")):
         raise ValueError("--index-column is only valid for CSV import into 'obs' or 'var'.")
 
-    def write(target: Path, table: Optional[ScannedTable]) -> None:
+    def write(target: Path, checked: Any) -> None:
         if fmt == "csv":
-            _import_csv(target, table, console)
+            _import_csv(target, checked, console)
         elif fmt == "npy":
             _import_npy(target, obj, input_file, console)
         elif fmt == "mtx":
             _import_mtx(target, obj, input_file, console)
         elif fmt == "json":
-            _import_json(target, obj, input_file, console)
+            _import_json(target, checked, console)
 
     import_into(
         file, output_file, inplace, write, console,
@@ -270,11 +271,7 @@ def _import_image(
         import_image(store.root, obj=obj, input_file=input_file, console=console)
 
 
-def _import_json(
-    file: Path,
-    obj: str,
-    input_file: Path,
-    console: Console,
-) -> None:
+def _import_json(file: Path, planned: PlannedJson, console: Console) -> None:
+    """Write a JSON file that `_precheck` has already read and planned."""
     with open_store(file, "a") as store:
-        import_json(store.root, obj=obj, input_file=input_file, console=console)
+        write_json(store.root, planned, console)

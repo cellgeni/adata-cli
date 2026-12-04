@@ -1820,7 +1820,7 @@ def import_dict(
             file,
             output,
             inplace,
-            lambda target, _: _import_json(target, obj, input_file, console),
+            lambda target, planned: _import_json(target, planned, console),
             console,
             input_file=input_file,
             obj=obj,

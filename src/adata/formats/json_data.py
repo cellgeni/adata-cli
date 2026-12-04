@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -159,8 +160,26 @@ def import_json(
 
     Everything is checked before the store is touched. A `null` has no
     encoding anndata 0.8 to 0.11 can read, so a key holding one is left
-    out, as those releases leave out a `None`, and named in a warning.
+    out, as those releases leave out a `None`, and named in a warning. The
+    two steps are `plan_json` and `write_json`.
     """
+    write_json(root, plan_json(obj, input_file), console)
+
+
+@dataclass
+class PlannedJson:
+    """A JSON file read, and checked whole, for `import dict`: `obj` is the
+    normalised target, and `plan` what to write there (see `_plan`)."""
+
+    obj: str
+    plan: Tuple[str, Any]
+
+
+def plan_json(obj: str, input_file: Path) -> PlannedJson:
+    """The first step of `import_json`: the target checked, and the file
+    read and planned, with everything refused that the file alone can
+    show. Nothing is read from the store, so this can run before the store
+    is copied, and `write_json` writes from what it returns."""
     obj = check_target(obj, "dict")
     with open(input_file, "r", encoding="utf-8") as fh:
         payload = json.load(fh)
@@ -171,8 +190,13 @@ def import_json(
         )
     if payload is None:
         raise ValueError(f"{Path(input_file).name} holds only null: there is nothing to write.")
-    plan = _plan(payload, obj)
+    return PlannedJson(obj=obj, plan=_plan(payload, obj))
 
+
+def write_json(root: Any, planned: PlannedJson, console: Console) -> None:
+    """The second step of `import_json`: `planned` written at its path,
+    replacing what was there."""
+    obj, plan = planned.obj, planned.plan
     parts = obj.split("/")
     parent = root
     for part in parts[:-1]:

@@ -160,10 +160,21 @@ def test_a_tissue_image_that_is_not_a_png_is_refused_not_decoded(tmp_path, monke
     with Image.open(hires) as image:
         assert image.format == disguise  # what Pillow, unrestricted, makes of it
 
+    from adata.commands import convert as convert_command
+
+    staged = []
+    real = convert_command.staged_outputs
+
+    def staging(outputs):
+        staged.append(list(outputs))
+        return real(outputs)
+
+    monkeypatch.setattr(convert_command, "staged_outputs", staging)
     message = _refused(truth.outs, "-o", tmp_path / "out.h5ad")
     assert "spatial/tissue_hires_image.png is not a PNG image" in message
     assert "--no-images" in message
     assert ran == []
+    assert staged == []  # refused while planning, before any output was staged
     assert not (tmp_path / "out.h5ad").exists()
 
     _ok(truth.outs, "-o", tmp_path / "out.h5ad", "--no-images")

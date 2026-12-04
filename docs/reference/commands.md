@@ -561,7 +561,7 @@ the store is copied, so a target the layout forbids or an input of the
 wrong shape is refused at once rather than after a copy of a large store.
 The shape is read from the header of a `.npy`, an MTX file or an image, and
 from a CSV's rows, counted in the first of its two passes, which comes
-before the copy. What a JSON file holds is checked as it is written.
+before the copy. A JSON file is read and checked whole before the copy too.
 
 An element of a kind the AnnData layout does not allow where it would go is
 refused before anything is written, since anndata could not then read the

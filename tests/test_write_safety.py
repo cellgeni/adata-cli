@@ -845,12 +845,12 @@ def test_a_failed_inplace_import_keeps_the_source(tmp_path, backend, monkeypatch
     payload = tmp_path / "p.json"
     payload.write_text('{"a": 1, "b": 2}')
 
-    def half_then_fail(root, obj, input_file, console):
+    def half_then_fail(root, planned, console):
         del root["uns"]
         root.create_group("uns")
         raise RuntimeError("expected bytes, str found")
 
-    monkeypatch.setattr(import_data, "import_json", half_then_fail)
+    monkeypatch.setattr(import_data, "write_json", half_then_fail)
     result = runner.invoke(app, _args(["import", "dict", src, "uns", payload, "--inplace"]))
     assert result.exit_code == 1
     assert _snapshot(src) == before
@@ -1630,6 +1630,39 @@ def test_import_dataframe_counts_the_tables_rows_before_the_store_is_copied(
 
 
 @pytest.mark.parametrize(
+    "text,target,message",
+    [
+        ("[1, 2]", "uns", "'uns' must stay a mapping, but v.json holds a JSON array"),
+        ("null", "uns/params", "v.json holds only null: there is nothing to write."),
+        ('{"a/b": 1}', "uns/params", "has the name 'a/b', which cannot name an element"),
+        ('{"a": ', "uns/params", "Expecting value"),
+    ],
+)
+def test_import_dict_refuses_what_the_json_holds_before_the_store_is_copied(
+    tmp_path, backend, monkeypatch, text, target, message
+):
+    """F181: a JSON file that could not be written where it was going (an
+    array for `uns`, nothing but null, a key no element can be named, a
+    file cut short) was refused only once the whole store had been copied."""
+    import json
+
+    src = _source(tmp_path, backend)
+    before = _snapshot(src)
+    payload = _text(tmp_path / "v.json", text)
+    try:
+        json.loads(text)
+    except ValueError as error:
+        assert "Expecting value" in str(error)  # what json itself says of it
+    _no_copies(monkeypatch)
+
+    result = runner.invoke(app, _args(["import", "dict", src, target, payload, "--inplace"]))
+    assert result.exit_code == 1
+    assert message in _out(result)
+    assert "interrupted" not in _out(result)
+    assert _snapshot(src) == before
+
+
+@pytest.mark.parametrize(
     "header,flags,message",
     [
         ("cell,_index", [], "has a column named '_index' besides its index column 'cell'"),
@@ -1725,8 +1758,8 @@ def test_an_import_says_it_copied_the_source_only_once_it_has_succeeded(
     src = _source(tmp_path, backend)
     out = backend_path(tmp_path, backend, "out")
     payload = _text(tmp_path / "p.json", '{"a": 1}')
-    real = import_data.import_json
-    monkeypatch.setattr(import_data, "import_json", _fail)
+    real = import_data.write_json
+    monkeypatch.setattr(import_data, "write_json", _fail)
 
     failed = runner.invoke(app, _args(["import", "dict", src, "uns/params", payload, "-o", out]))
     assert failed.exit_code == 1
@@ -1734,7 +1767,7 @@ def test_an_import_says_it_copied_the_source_only_once_it_has_succeeded(
     assert "Copied" not in _out(failed)
     assert not out.exists()
 
-    monkeypatch.setattr(import_data, "import_json", real)
+    monkeypatch.setattr(import_data, "write_json", real)
     done = runner.invoke(app, _args(["import", "dict", src, "uns/params", payload, "-o", out]))
     assert done.exit_code == 0, _out(done)
     assert "Copied" in _out(done)
