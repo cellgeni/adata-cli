@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Iterable, Iterator, Optional, Sequence
 import shutil
 import warnings
@@ -273,7 +274,22 @@ def open_store(
         else:
             target = str(path)
 
-        root = zarr.open_group(target, mode=mode, **kwargs)
+        try:
+            root = zarr.open_group(target, mode=mode, **kwargs)
+            if mode not in ("w", "w-", "x"):
+                # Anything opened for its contents, read or appended to:
+                # every array zarr lists, through the metadata this handle
+                # reads chunks with, before any chunk is read.
+                check_zarr_contents(root, path)
+        except ZarrCodecError as error:
+            # zarr refuses a codec off the lists while it parses metadata
+            # (restrict_zarr_codecs), before the walk can name the array:
+            # the store's metadata files say which one it is.
+            if path.is_dir():
+                check_zarr_store(path)
+            raise _codec_error(
+                f"'{path}'", "one of its arrays", getattr(error, "codec", "?")
+            ) from error
         if writable:
             ensure_anndata_root_attrs(root)
         elif require_anndata:
@@ -462,6 +478,291 @@ def check_hdf5_inputs(path: Path) -> None:
     for file in files:
         if h5py.is_hdf5(file):
             check_hdf5_file(file)
+
+
+class ZarrCodecError(ValueError):
+    """A Zarr store names a codec this tool does not decode."""
+
+
+#: The Zarr v2 codec ids a store may name, as its compressor or a filter.
+#: Each only transforms bytes or numbers, or reads length-prefixed text.
+#: numcodecs registers three more: `pickle` unpickles every chunk it decodes,
+#: which runs whatever the store's author put in it, and `json2` and
+#: `msgpack2` build Python objects in a shape the chunk itself names.
+#: anndata writes none of them, so a store naming one is refused.
+ZARR_V2_CODECS = frozenset({
+    "adler32", "astype", "base64", "bitround", "blosc", "bz2", "categorize",
+    "crc32", "crc32c", "delta", "fixedscaleoffset", "fletcher32", "gzip",
+    "jenkins_lookup3", "lz4", "lzma", "packbits", "pcodec", "quantize",
+    "shuffle", "vlen-array", "vlen-bytes", "vlen-utf8", "zfpy", "zlib", "zstd",
+})
+
+#: The Zarr v3 codec names a store may name: zarr's own, and numcodecs'
+#: wrappers of the codecs above. zarr resolves no codec for v3 that runs code;
+#: the list keeps a plugin from adding one.
+ZARR_V3_CODECS = frozenset({
+    "blosc", "bytes", "cast_value", "crc32c", "endian", "gzip", "scale_offset",
+    "sharding_indexed", "transpose", "vlen-bytes", "vlen-utf8", "zstd",
+    "numcodecs.adler32", "numcodecs.astype", "numcodecs.bitround",
+    "numcodecs.blosc", "numcodecs.bz2", "numcodecs.crc32", "numcodecs.crc32c",
+    "numcodecs.delta", "numcodecs.fixedscaleoffset", "numcodecs.fletcher32",
+    "numcodecs.gzip", "numcodecs.jenkins_lookup3", "numcodecs.lz4",
+    "numcodecs.lzma", "numcodecs.packbits", "numcodecs.pcodec",
+    "numcodecs.quantize", "numcodecs.shuffle", "numcodecs.zfpy",
+    "numcodecs.zlib", "numcodecs.zstd",
+})
+
+
+#: The files a Zarr store keeps metadata in: an array's own, the
+#: consolidated index, a group's own (which can embed an index of the
+#: members below it), and v3's for every node.
+ZARR_METADATA_FILES = frozenset({".zarray", ".zgroup", ".zmetadata", "zarr.json"})
+
+
+def _codec_error(source: str, where: str, codec: str) -> ZarrCodecError:
+    if codec == "pickle":
+        reason = "names the 'pickle' codec, which runs code when a chunk is decoded"
+    else:
+        reason = f"names the codec {codec!r}, which adata does not decode"
+    error = ZarrCodecError(
+        f"{source} is refused: {where} {reason}. adata reads only Zarr codecs "
+        "that compress or transform bytes, numbers and text."
+    )
+    error.codec = codec  # type: ignore[attr-defined]
+    return error
+
+
+def _codec_name(codec: Any, key: str) -> str:
+    """A codec's name as its metadata spells it: `id` in v2, `name` in v3.
+
+    Anything else, such as a codec with no name, comes back as its repr,
+    which no list holds, so it is refused.
+    """
+    if isinstance(codec, str):
+        return codec
+    name = codec.get(key) if isinstance(codec, dict) else None
+    return name if isinstance(name, str) else repr(codec)
+
+
+def _v3_codec_names(codecs: Any) -> Iterator[str]:
+    """Every codec a v3 array names, with the codecs a shard nests."""
+    for codec in codecs or ():
+        yield _codec_name(codec, "name")
+        config = codec.get("configuration") if isinstance(codec, dict) else None
+        if isinstance(config, dict):
+            yield from _v3_codec_names(config.get("codecs"))
+            yield from _v3_codec_names(config.get("index_codecs"))
+
+
+def _off_the_list(meta: dict, zarr_format: int) -> Optional[str]:
+    """The first codec one array's metadata names that is not on its list."""
+    if zarr_format == 2:
+        codecs = [meta["compressor"]] if meta.get("compressor") is not None else []
+        codecs.extend(meta.get("filters") or ())
+        names, allowed = [_codec_name(c, "id") for c in codecs], ZARR_V2_CODECS
+    else:
+        names, allowed = list(_v3_codec_names(meta.get("codecs"))), ZARR_V3_CODECS
+    return next((name for name in names if name not in allowed), None)
+
+
+#: Keys whose values hold no metadata zarr reads codecs from: codecs' own
+#: configurations (handled where they are named) and attributes.
+_NO_CODECS_BELOW = frozenset({"codecs", "index_codecs", "compressor", "filters", "attributes"})
+
+
+def _codecs_in(document: Any, key: str = "") -> Iterator[tuple]:
+    """Every codec a metadata file names, with the list it must be on and the
+    key an index in the file lists its array under ("" for the file's own).
+
+    Every mapping holding a v2 compressor or filters, or v3 codecs, counts,
+    whatever else it says it is: zarr reads a `.zarray` as v2 and a
+    `zarr.json` as v3 whatever keys they hold. A codec's own configuration
+    (a mapping with an `id` or a `name`) and attributes are not looked into.
+    """
+    if isinstance(document, dict):
+        if "id" not in document and ("compressor" in document or "filters" in document):
+            compressor = document.get("compressor")
+            codecs = [compressor] if compressor is not None else []
+            codecs.extend(document.get("filters") or ())
+            for codec in codecs:
+                yield _codec_name(codec, "id"), ZARR_V2_CODECS, key
+        if "name" not in document and "codecs" in document:
+            for name in _v3_codec_names(document.get("codecs")):
+                yield name, ZARR_V3_CODECS, key
+        for name, value in document.items():
+            if name in _NO_CODECS_BELOW or str(name).endswith(".zattrs"):
+                continue
+            yield from _codecs_in(value, name if isinstance(value, dict) else key)
+    elif isinstance(document, list):
+        for value in document:
+            yield from _codecs_in(value, key)
+
+
+def check_zarr_contents(group: Any, path: Any = None) -> None:
+    """Refuse a Zarr store that names a codec this tool does not decode,
+    naming the array.
+
+    zarr decodes a chunk with whatever codecs its array's metadata names,
+    and numcodecs' `pickle` codec unpickles it: a store naming it runs its
+    author's code on the first read of that array, in any reader. Every
+    array zarr lists below `group` is looked at once, through the metadata
+    this handle reads chunks with (the consolidated index when it reads
+    through one), and nothing is read from a chunk.
+
+    zarr reads more than it lists, so this is for the message:
+    `restrict_zarr_codecs` is what refuses a codec on an array this walk
+    cannot see.
+    """
+    with warnings.catch_warnings():
+        # Listing warns about a file that is not part of the hierarchy (a
+        # .DS_Store), which says nothing about the codecs.
+        warnings.simplefilter("ignore")
+        members = tuple(group.members(max_depth=None))
+    for name, node in members:
+        if not is_zarr_array(node):
+            continue
+        meta = node.metadata.to_dict()
+        codec = _off_the_list(meta, 2 if meta.get("zarr_format") == 2 else 3)
+        if codec is not None:
+            source = f"'{path}'" if path is not None else "The input"
+            raise _codec_error(source, name, codec)
+
+
+def check_zarr_store(path: Path) -> None:
+    """Refuse a store copied as files if any of its metadata names a codec
+    this tool does not decode.
+
+    A copy carries every file, and a reader of the copy may use any of
+    them: an array's own metadata, the consolidated index, an index a
+    group's metadata embeds. So in every folder, through linked folders as
+    a copy goes through them, each metadata file zarr would open is read as
+    JSON and every codec in it checked. The files are opened by their names
+    through the filesystem, as zarr opens them, so a case-insensitive one
+    finds `.ZARRAY` for `.zarray` here as it does there. A metadata file
+    that is not JSON is refused too: no reader could use it either.
+    """
+    import json
+    import os
+    import posixpath
+
+    path = Path(path)
+    seen = set()
+    for folder, subfolders, _ in os.walk(path, followlinks=True):
+        real = os.path.realpath(folder)
+        if real in seen:
+            subfolders[:] = []
+            continue
+        seen.add(real)
+        here = Path(folder).relative_to(path).as_posix()
+        for name in sorted(ZARR_METADATA_FILES):
+            source = Path(folder, name)
+            if not source.is_file():
+                continue
+            file = posixpath.normpath(posixpath.join(here, name))
+            try:
+                document = json.loads(source.read_bytes())
+            except (ValueError, RecursionError) as error:
+                raise ZarrCodecError(
+                    f"'{path}' is refused: {file} is not valid JSON ({error})."
+                ) from error
+            for codec, allowed, key in _codecs_in(document):
+                if codec in allowed:
+                    continue
+                if key:
+                    for suffix in ("/.zarray", "/zarr.json"):
+                        key = key.removesuffix(suffix)
+                    member = posixpath.normpath(posixpath.join(here, key))
+                    where = f"{member}, as {file} lists it,"
+                else:
+                    where = here if here != "." else "the root array"
+                raise _codec_error(f"'{path}'", where, codec)
+
+
+def _refused_codec(codec: str) -> type:
+    """What a codec off the lists resolves to once `restrict_zarr_codecs`
+    has run: a class that refuses to be built, by numcodecs or by zarr."""
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise _codec_error("A Zarr store", "one of its arrays", codec)
+
+    return type(
+        f"Refused[{codec}]",
+        (),
+        {
+            "codec_id": codec,
+            "__init__": refuse,
+            "from_config": staticmethod(refuse),
+            "from_dict": staticmethod(refuse),
+        },
+    )
+
+
+def restrict_zarr_codecs() -> None:
+    """Keep zarr from building a codec off the lists, in this process.
+
+    `check_zarr_contents` sees only the arrays zarr lists, and zarr reads
+    more than it lists: a path looked up in one go reaches an array below a
+    folder with no group metadata, a group's metadata can embed an index
+    that stands in for the files below it, and metadata read again later
+    may have changed in the meantime. Every chunk is decoded by codecs
+    built from metadata through numcodecs' registry (v2) or zarr's (v3), so
+    each id off the lists is replaced there by a class that refuses to be
+    built, and the functions that build them refuse an id off the lists
+    even if it is registered later. Run once, when this module is imported,
+    so anything that imports `adata.storage` (a notebook, a test harness)
+    loses those codecs for its own use of zarr too; running it again
+    changes nothing.
+    """
+    try:
+        import numcodecs
+        import numcodecs.registry as v2
+    except Exception:  # pragma: no cover - zarr installs numcodecs
+        return
+    allowed_v2, allowed_v3 = ZARR_V2_CODECS, ZARR_V3_CODECS
+    entries = getattr(v2, "entries", {})  # the codecs other packages declare
+    for codec in set(v2.codec_registry) | set(entries):
+        if codec not in allowed_v2:
+            entries.pop(codec, None)
+            v2.codec_registry[codec] = _refused_codec(codec)
+    build = v2.get_codec
+    if not getattr(build, "adata_restricted", False):
+
+        def get_codec(config: Any) -> Any:
+            codec = config.get("id") if isinstance(config, Mapping) else None
+            if codec not in allowed_v2:
+                raise _codec_error("A Zarr store", "one of its arrays", str(codec))
+            return build(config)
+
+        get_codec.adata_restricted = True  # type: ignore[attr-defined]
+        v2.get_codec = numcodecs.get_codec = get_codec
+    if zarr is None:  # pragma: no cover - zarr is a dependency
+        return
+    from zarr import registry as v3
+
+    for name, codecs in list(getattr(v3, "_codec_registries", {}).items()):
+        if name not in allowed_v3:
+            codecs.clear()
+            getattr(codecs, "lazy_load_list", []).clear()
+            codecs[f"adata.refused.{name}"] = _refused_codec(name)
+    resolve = getattr(v3, "get_codec_class", None)
+    if resolve is not None and not getattr(resolve, "adata_restricted", False):
+
+        def get_codec_class(key: str, *args: Any, **kwargs: Any) -> Any:
+            if key not in allowed_v3:
+                raise _codec_error("A Zarr store", "one of its arrays", str(key))
+            return resolve(key, *args, **kwargs)
+
+        get_codec_class.adata_restricted = True  # type: ignore[attr-defined]
+        v3.get_codec_class = get_codec_class
+        try:
+            from zarr.core.metadata import v3 as metadata_v3
+        except Exception:  # pragma: no cover - a zarr laid out otherwise
+            metadata_v3 = None
+        if getattr(metadata_v3, "get_codec_class", None) is resolve:
+            metadata_v3.get_codec_class = get_codec_class
+
+
+restrict_zarr_codecs()
 
 
 def zarr_format_of(obj: Any) -> Optional[int]:
@@ -1780,6 +2081,14 @@ def copy_path(src: Path, dst: Path) -> None:
     if is_zarr_path(src):
         if dst.exists():
             raise FileExistsError(f"Destination '{dst}' already exists.")
+        check_zarr_store(src)
         shutil.copytree(src, dst)
+        try:
+            # What was copied, which no one else writes: the source may
+            # have changed between the check and the copy.
+            check_zarr_store(dst)
+        except ZarrCodecError:
+            shutil.rmtree(dst, ignore_errors=True)
+            raise
         return
     shutil.copy2(src, dst)
