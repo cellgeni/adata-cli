@@ -1384,6 +1384,20 @@ def test_a_column_goes_into_an_obs_with_no_encoding_as_anndata_reads_one(temp_di
     np.testing.assert_array_equal(got.obs["score"].to_numpy(), np.load(temp_dir / "v.npy"))
 
 
+@pytest.mark.parametrize("entry", ["mod/x", "obsmap/rna"])
+def test_a_mudata_group_in_an_anndata_store_is_refused(written, temp_dir, entry):
+    """F202: a top-level `mod` or `obsmap`, as a MuData store has, was
+    written into an AnnData store, which anndata then could not read."""
+    np.save(temp_dir / "v.npy", np.arange(N_OBS, dtype="float64"))
+
+    result = runner.invoke(app, ["import", "array", str(written), entry, str(temp_dir / "v.npy"), "--inplace"])
+
+    assert result.exit_code == 1
+    assert f"'{entry}' is outside the AnnData layout" in _out(result)
+    assert "belongs to a MuData store, and this is none" in _out(result)
+    assert _read(written).shape == (N_OBS, 3)
+
+
 def test_a_modality_of_an_h5mu_is_still_a_target(temp_dir):
     """`import` takes a MuData `.h5mu` as the HDF5 file it is, and its
     modalities are AnnData: `mod/rna/obsm/X_new` is written as before,

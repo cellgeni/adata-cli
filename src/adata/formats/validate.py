@@ -36,7 +36,9 @@ TOP_LEVEL = ("X", "obs", "var", "obsm", "varm", "obsp", "varp", "layers", "uns",
 
 #: A MuData store's own top-level groups, written to as they are: an .h5mu
 #: is an HDF5 file like any other here, and its modalities, such as
-#: `mod/rna/obsm/X_umap`, are AnnData.
+#: `mod/rna/obsm/X_umap`, are AnnData. `check_target` cannot see the store
+#: and lets them through; `validate_dimensions`, which can, refuses them in
+#: a store that is no MuData, where anndata could not read them.
 _MUDATA_TOP_LEVEL = ("mod", "obsmap", "varmap")
 
 #: Paths that must hold a dataframe, so writing an array there would corrupt
@@ -94,6 +96,15 @@ def parent_of(path: str) -> str:
     return path.rsplit("/", 1)[0] if "/" in path else ""
 
 
+def _outside_layout(path: str, what: str, note: str = "") -> ValueError:
+    """The refusal of a path outside the layout's top level."""
+    return ValueError(
+        f"'{path}' is outside the AnnData layout, whose top level holds only "
+        f"{', '.join(TOP_LEVEL[:-1])} and {TOP_LEVEL[-1]}: writing {what} there "
+        f"{_UNREADABLE}.{note} Put it in uns, such as 'uns/{path}'."
+    )
+
+
 def check_target(obj_path: str, kind: str) -> str:
     """The normalised path, once it is known that a `kind` element may go
     there: "array", "sparse", "dict" or "dataframe".
@@ -106,6 +117,7 @@ def check_target(obj_path: str, kind: str) -> str:
     the layout's top level is refused: a top-level `variance_explained` was
     measured against var, as if it were one of var's, and refused for that
     (F202), but written it would leave a store anndata cannot read.
+    MuData's own groups pass here, for `validate_dimensions` to judge.
     """
     path = norm_path(obj_path).strip("/")
     what = _WHAT[kind]
@@ -115,11 +127,7 @@ def check_target(obj_path: str, kind: str) -> str:
             "to write, such as 'X', 'obsm/X_pca' or 'uns/params'."
         )
     if path.split("/", 1)[0] not in TOP_LEVEL + _MUDATA_TOP_LEVEL:
-        raise ValueError(
-            f"'{path}' is outside the AnnData layout, whose top level holds only "
-            f"{', '.join(TOP_LEVEL[:-1])} and {TOP_LEVEL[-1]}: writing {what} there "
-            f"{_UNREADABLE}. Put it in uns, such as 'uns/{path}'."
-        )
+        raise _outside_layout(path, what)
     if path in DATAFRAME_PATHS:
         if kind != "dataframe":
             raise ValueError(
@@ -188,6 +196,17 @@ def _member(root: Any, path: str) -> Optional[Any]:
             return None
         node = node[part]
     return node
+
+
+def _is_mudata(root: Any) -> bool:
+    """Is the store laid out as a MuData, with its modalities under `mod`?
+
+    Asked of the layout, not of the root's encoding as
+    `conversion/mudata.is_mudata_root` asks: `open_store` stamps AnnData's
+    encoding on any store it opens to write, so the copy an import writes
+    into says "anndata" even when it is an .h5mu.
+    """
+    return "mod" in root and is_group(root["mod"])
 
 
 def _check_ndim(
@@ -419,9 +438,17 @@ def validate_dimensions(
     variables, and raw/X against obs and them. A column of any dataframe,
     obs's or one in obsm or uns, is also 1-D, as long as the frame, and not
     named as its index. A path none of this covers passes, with a note.
+
+    MuData's own groups (`mod`, `obsmap`, `varmap`), which `check_target`
+    lets through, are refused unless the store is a MuData: written into
+    an AnnData store, they leave one anndata cannot read.
     """
     path = norm_path(obj_path).strip("/")
     data_shape = tuple(data_shape)
+
+    top = path.split("/", 1)[0]
+    if top in _MUDATA_TOP_LEVEL and not _is_mudata(root):
+        raise _outside_layout(path, "it", f" '{top}' belongs to a MuData store, and this is none.")
 
     column = _validate_column(root, path, data_shape)
     known = _validate_raw(root, path, data_shape) or _validate_aligned(root, path, data_shape)

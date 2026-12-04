@@ -185,11 +185,12 @@ own variables. The input belongs to another store, or is transposed.
 
 ### `Row count mismatch: input has 2 rows, but raw has 4 variables.`
 
-A table imported as a whole frame, or an array imported as a column of one,
-has a row for each of the frame's: obs's cells, var's features, raw's own
-variables for `raw/var`, which are usually more than var's, and for a frame
-elsewhere, such as one in `uns`, its own rows (`... but 'uns/table' has 4
-rows.`).
+A table imported as a whole frame has a row for each of the frame's: obs's
+cells, var's features, or for `raw/var` raw's own variables, which are
+usually more than var's. So has an array imported as a column of `raw/var`,
+or of a frame elsewhere, such as one in `uns` (`... but 'uns/table' has 4
+rows.`). A column of obs or var is measured as their other entries are
+(above).
 
 ### `'obs' must hold a dataframe; writing an array there would leave a store anndata cannot read.`
 

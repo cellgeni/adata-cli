@@ -161,8 +161,9 @@ def test_a_top_level_name_outside_the_layout_is_refused(path):
     "path", [*TOP_LEVEL[:-1], "raw/X", "raw/varm/PCs", "uns/anything/deep", "mod/rna/obsm/X_umap", "obsmap/rna"]
 )
 def test_every_name_of_the_layout_is_still_a_target(path):
-    """A MuData store's own groups (`mod/rna/...`) are written to as before:
-    an .h5mu is an HDF5 file like any other here."""
+    """`check_target` cannot see the store, so it also lets a MuData
+    store's own groups (`mod/rna/...`) through; `validate_dimensions`, which
+    can, judges them (below)."""
     kind = "dataframe" if path in DATAFRAME_PATHS else "dict" if path == "uns" else "array"
     if path in ("obsm", "varm", "obsp", "varp", "layers"):
         path = f"{path}/entry"
@@ -228,3 +229,26 @@ def test_a_frame_with_no_encoding_takes_a_column(new_store):
         validate_dimensions(root, "obs/score", (N_OBS,), console)
         with pytest.raises(ValueError, match="is the index of 'obs'"):
             validate_dimensions(root, "obs/_index", (N_OBS,), console)
+
+
+@pytest.mark.parametrize("path", ["mod/x", "obsmap/rna", "varmap/rna"])
+def test_a_mudata_group_is_refused_in_a_store_that_is_no_mudata(root, path):
+    """F202: `mod`, `obsmap` and `varmap` are a MuData store's own groups;
+    written into an AnnData store, they left one anndata could not read
+    ("unexpected keyword argument 'mod'")."""
+    with pytest.raises(ValueError, match="outside the AnnData layout.*belongs to a MuData store"):
+        validate_dimensions(root, path, (N_OBS,), console)
+
+
+def test_a_mudata_group_passes_in_a_store_laid_out_as_a_mudata(new_store, capsys):
+    """Judged by the layout (modalities under `mod`), not the root's
+    encoding: opening a store to write stamps AnnData's on it, so the copy
+    an import writes into says "anndata" even when it is an .h5mu."""
+    path, opener = new_store()
+    with opener("a") as root:
+        ew.write_mapping(ew.write_mapping(root, "mod"), "rna")
+    with opener("r") as root:
+        assert str(root.attrs["encoding-type"]) == "anndata"
+        validate_dimensions(root, "mod/rna/obsm/x", (N_OBS, 2), console)
+        validate_dimensions(root, "obsmap/rna", (N_OBS,), console)
+    assert "No dimension validation" in capsys.readouterr().err
