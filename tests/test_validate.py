@@ -7,12 +7,14 @@ that fails.
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pytest
 from rich.console import Console
 
 from adata.elements import write as ew
-from adata.formats.validate import DATAFRAME_PATHS, validate_dimensions
+from adata.formats.validate import DATAFRAME_PATHS, TOP_LEVEL, check_target, validate_dimensions
 
 console = Console(stderr=True)
 
@@ -50,6 +52,9 @@ def root(new_store):
         ("raw/var", (N_RAW_VAR,)),
         ("raw/X", (N_OBS, N_RAW_VAR)),
         ("raw/varm/PCs", (N_RAW_VAR, 3)),
+        ("obs/score", (N_OBS,)),
+        ("var/score", (N_VAR,)),
+        ("raw/var/score", (N_RAW_VAR,)),
     ],
 )
 def test_correct_shapes_are_accepted(root, path, shape):
@@ -74,10 +79,21 @@ def test_correct_shapes_are_accepted(root, path, shape):
         ("raw/X", (N_OBS, 99), "raw has 5 variables"),
         ("raw/X", (N_OBS,), "raw/X requires 2D"),
         ("raw/varm/PCs", (99, 3), "raw has 5 variables"),
+        ("obs/score", (99,), "obs has 3 cells"),
+        ("obs/score", (N_OBS, 2), "which holds 1-D arrays, but the input's shape is 3x2"),
+        ("raw/var/score", (N_VAR,), "raw has 5 variables"),
+        ("obsm/s", (), "'obsm/s' needs one row per cell (3), but the input is a scalar"),
+        ("varm/s", (), "'varm/s' needs one row per feature (2), but the input is a scalar"),
+        ("obsp/conn", (N_OBS,), "'obsp/conn' needs a 3×3 matrix, a row and a column per cell, but the input is 1-D (3)"),
+        ("varp/corr", (), "'varp/corr' needs a 2×2 matrix, a row and a column per feature, but the input is a scalar"),
+        ("raw/varm/PCs", (), "'raw/varm/PCs' needs one row per variable of raw (5), but the input is a scalar"),
+        ("obs/_index", (N_OBS,), "'obs/_index' is the index of 'obs', not a column"),
+        ("raw/var/_index", (N_RAW_VAR,), "'raw/var/_index' is the index of 'raw/var', not a column"),
+        ("var/__categories", (N_VAR,), "anndata keeps '__categories' for a dataframe's own members"),
     ],
 )
 def test_wrong_shapes_are_rejected(root, path, shape, message):
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=re.escape(message)):
         validate_dimensions(root, path, shape, console)
 
 
@@ -108,6 +124,8 @@ def test_validation_is_skipped_when_an_axis_cannot_be_read(new_store):
         del root["obs"]
     with opener("r") as root:
         validate_dimensions(root, "obsm/x", (99, 2), console)
+        # Not "expected None×None", as obsp's square check said with no obs.
+        validate_dimensions(root, "obsp/x", (99, 2), console)
 
 
 def test_raw_without_x_falls_back_to_raw_var(new_store):
@@ -119,3 +137,53 @@ def test_raw_without_x_falls_back_to_raw_var(new_store):
         validate_dimensions(root, "raw/var", (4,), console)
         with pytest.raises(ValueError, match="raw has 4 variables"):
             validate_dimensions(root, "raw/var", (2,), console)
+
+
+@pytest.mark.parametrize("path", ["variance_explained", "observations", "obsolete/x", "varnish"])
+def test_a_path_that_only_starts_with_an_axis_name_is_not_measured_against_it(root, path, capsys):
+    """F202: 'obs' and 'var' were matched as bare prefixes, so a path that
+    only began with the letters was measured against an axis, and
+    `variance_explained` refused because "var has 2 features"."""
+    validate_dimensions(root, path, (99,), console)
+    assert "No dimension validation" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("path", ["variance_explained", "params", "Xtra/emb", "x", "raw.X", "shape"])
+def test_a_top_level_name_outside_the_layout_is_refused(path):
+    """F202: such a name is not measured against an axis, but refused for
+    what it is: anndata hands every top-level member to `AnnData()`, and
+    cannot read a store holding one it does not know."""
+    with pytest.raises(ValueError, match="outside the AnnData layout"):
+        check_target(path, "array")
+
+
+@pytest.mark.parametrize("path", [*TOP_LEVEL[:-1], "raw/X", "raw/varm/PCs", "uns/anything/deep"])
+def test_every_name_of_the_layout_is_still_a_target(path):
+    kind = "dataframe" if path in DATAFRAME_PATHS else "dict" if path == "uns" else "array"
+    if path in ("obsm", "varm", "obsp", "varp", "layers"):
+        path = f"{path}/entry"
+    assert check_target(path, kind) == path
+
+
+def test_a_column_of_a_frame_the_store_does_not_have_is_refused(new_store):
+    """F199: `raw/var/score` in a store with no raw was written into
+    mappings made for it and exited 0; anndata then showed a raw copied
+    from X, without the column."""
+    path, opener = new_store()
+    with opener("r") as root:
+        with pytest.raises(ValueError, match="which this store does not hold as a dataframe"):
+            validate_dimensions(root, "raw/var/score", (N_VAR,), console)
+
+
+def test_a_column_of_a_frame_outside_obs_and_var_is_measured_against_its_index(new_store):
+    """F199: a frame anywhere, such as one in uns, takes a column as long as
+    its index; no axis measures it, and pandas builds no frame otherwise."""
+    path, opener = new_store()
+    with opener("a") as root:
+        ew.write_dataframe_header(root["uns"], "table", ["a", "b", "c", "d"], [])
+    with opener("r") as root:
+        validate_dimensions(root, "uns/table/score", (4,), console)
+        with pytest.raises(ValueError, match="input has 3 rows, but 'uns/table' has 4"):
+            validate_dimensions(root, "uns/table/score", (3,), console)
+        with pytest.raises(ValueError, match="is the index of 'uns/table'"):
+            validate_dimensions(root, "uns/table/_index", (4,), console)

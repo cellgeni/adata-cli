@@ -178,8 +178,9 @@ The ordering operators compare numbers. For text, use `==`, `!=` or `in`. See
 ### `First dimension mismatch: input has 2000 rows, but obs has 2688 cells.`
 
 `import` checks an array's length against the axis its path implies:
-`obsm/...` against obs, `varm/...` against var, `X` and layers against both.
-The input belongs to another store, or is transposed.
+`obsm/...` and obs's columns against obs, `varm/...` and var's columns
+against var, `X` and layers against both, and `raw/...` against raw's own
+variables. The input belongs to another store, or is transposed.
 
 ### `'obs' must hold a dataframe; writing an array there would leave a store anndata cannot read.`
 
@@ -187,6 +188,12 @@ The input belongs to another store, or is transposed.
 and `var` are dataframes, and `obsm`, `layers` or `uns` hold one element per
 key. Name the entry instead, such as `obsm/X_pca` or `uns/params`, or use
 `import dataframe` for a table. See [Commands](reference/commands.md#import).
+
+### `'variance_explained' is outside the AnnData layout, whose top level holds only X, obs, var, obsm, varm, obsp, varp, layers, uns and raw`
+
+anndata hands every element at a store's top level to `AnnData()`, so it
+cannot read a store holding one it does not know. Put the element in `uns`,
+such as `uns/variance_explained`, which holds anything.
 
 ### `Cannot subset obsm/ragged: it is a group encoded as awkward-array, which subset cannot narrow.`
 

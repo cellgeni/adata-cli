@@ -21,7 +21,7 @@ from rich.console import Console
 
 from adata.elements import spec
 from adata.elements.read import decode_str_array
-from adata.elements.write import write_dense, write_mapping, write_scalar
+from adata.elements.write import set_column_order, write_dense, write_mapping, write_scalar
 from adata.formats.common import _get_encoding_type, _resolve, stdout_reader_may_stop
 from adata.formats.validate import check_target, validate_dimensions
 from adata.storage import create_dataset, is_dataset, is_group, is_zarr_group, row_bands
@@ -197,6 +197,23 @@ def export_npy(
                 fh.write(convert(start, end).tobytes())
 
 
+def _list_column(frame: Any, name: str) -> None:
+    """Add `name` to the dataframe's `column-order`, unless it is there.
+
+    anndata reads a frame's columns from that list alone: a column written
+    without it was in the file, but never in anndata's `obs` (F199). A
+    column replaced keeps its place.
+    """
+    declared = frame.attrs.get("column-order", None)
+    order = (
+        []
+        if declared is None
+        else [str(spec.decode_attr(c)) for c in np.asarray(declared).reshape(-1).tolist()]
+    )
+    if name not in order:
+        set_column_order(frame, order + [name])
+
+
 def import_npy(
     root: Any,
     obj: str,
@@ -207,7 +224,9 @@ def import_npy(
     """Import a .npy file as a dense array, a block of rows at a time.
 
     The file is mapped, not loaded, so only the rows being copied are held.
-    Text (`<U` or `S`) is written as a string array.
+    Text (`<U` or `S`) is written as a string array. Into a dataframe
+    (`obs/score`) the array is a column, listed in the frame's
+    `column-order` so that anndata reads it.
     """
     obj = check_target(obj, "array")
     if _holds_objects(input_file):
@@ -255,6 +274,9 @@ def import_npy(
             if text:
                 block = decode_str_array(block).astype(object)
             target[start:end] = block
+
+    if spec.encoding_type(parent) == spec.DATAFRAME:
+        _list_column(parent, name)
 
     shape_str = "×".join(str(d) for d in arr.shape)
     console.print(f"[green]Imported[/] {shape_str} array into '{literal(obj)}'")

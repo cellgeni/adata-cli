@@ -65,7 +65,7 @@ inside every release before PyPI has it.
 | `test_write_safety.py` | Every way a command used to destroy or corrupt a store while reporting success, or leave a half-written one: outputs that alias the input, failed selections, `--inplace`, failed closes, a full disk, two runs on one output, SIGTERM |
 | `test_formats.py` | `.npy`, `.mtx`, image and JSON export/import, including their failure modes |
 | `test_cli_output.py` | What the CLI prints: names, labels and paths with square brackets or a trailing backslash as the store spells them (`util/markup.literal`), a failure as one plain `Error:` line in a log file, help text that keeps its brackets, `main(argv)` raising rather than ending the process |
-| `test_validate.py` | Dimension validation for every axis-bearing path, including `raw/` |
+| `test_validate.py` | Where an import may write and what fits there: dimension validation for every axis-bearing path, including `raw/` and the dimensions each needs, the columns of any dataframe (length, index name, a frame the store has), and the layout's top level |
 | `test_invariants.py` | Relationships that must hold for any data: subsetting everything is the identity, split partitions exactly, concat undoes split |
 | `test_anndata_roundtrip.py` | anndata writes the fixtures, reads back our output |
 | `test_anndata_versions.py` | Compatibility with seven real anndata releases (see below) |

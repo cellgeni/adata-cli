@@ -591,6 +591,18 @@ def _read(path: Path):
         return ad.read_h5ad(path) if path.suffix == ".h5ad" else ad.read_zarr(path)
 
 
+def _write_as(obj, temp_dir: Path, backend: str, stem: str) -> Path:
+    """`obj` as anndata writes it, on the test's backend."""
+    path = backend_path(temp_dir, backend, stem)
+    previous = ad.settings.zarr_write_format
+    ad.settings.zarr_write_format = backend_zarr_format(backend) or previous
+    try:
+        obj.write_h5ad(path) if backend == "h5ad" else obj.write_zarr(path)
+    finally:
+        ad.settings.zarr_write_format = previous
+    return path
+
+
 @pytest.fixture
 def written(temp_dir, backend):
     """A store anndata wrote, holding every slot an import can aim at."""
@@ -605,14 +617,7 @@ def written(temp_dir, backend):
     obj.obsp["distances"] = sparse.csr_matrix(np.eye(N_OBS, dtype="float32"))
     obj.uns["keep"] = {"a": 1}
     obj.raw = obj
-    path = backend_path(temp_dir, backend, "written")
-    previous = ad.settings.zarr_write_format
-    ad.settings.zarr_write_format = backend_zarr_format(backend) or previous
-    try:
-        obj.write_h5ad(path) if backend == "h5ad" else obj.write_zarr(path)
-    finally:
-        ad.settings.zarr_write_format = previous
-    return path
+    return _write_as(obj, temp_dir, backend, "written")
 
 
 def _import(kind, store, entry, source, *extra):
@@ -1088,3 +1093,220 @@ def test_a_column_name_no_element_can_have_is_refused_before_writing(written, te
     assert result.exit_code == 1
     assert message in _out(result)
     assert list(_read(written).obs.columns) == ["n"]
+
+
+# ---------------------------------------------------------------------------
+# What `import array` writes into a dataframe or an aligned entry, as anndata
+# reads it back (#140).
+
+
+@pytest.mark.parametrize(
+    "entry,rows,frame",
+    [
+        ("obs/score", N_OBS, lambda obj: obj.obs),
+        ("var/score", 3, lambda obj: obj.var),
+        ("raw/var/score", 3, lambda obj: obj.raw.var),
+    ],
+    ids=["obs", "var", "raw-var"],
+)
+def test_an_imported_column_is_one_anndata_lists(written, temp_dir, entry, rows, frame):
+    """F199: `import array obs/score` exited 0 with the column in the file,
+    but not in obs's `column-order`, the list anndata reads a frame's
+    columns from: anndata never showed it, and a round trip through
+    anndata dropped it."""
+    source = temp_dir / "score.npy"
+    np.save(source, np.linspace(0.5, 2.5, rows))
+    before = list(frame(_read(written)).columns)
+
+    result, out = _import("array", written, entry, source)
+
+    assert result.exit_code == 0, _out(result)
+    got = frame(_read(out))
+    assert list(got.columns) == before + ["score"]
+    np.testing.assert_array_equal(got["score"].to_numpy(), np.load(source))
+
+
+def test_a_replaced_column_keeps_its_place_and_is_listed_once(written, temp_dir):
+    """F199: a new column is added to `column-order`, but one that
+    replaces a listed column stays where it was: listed twice, anndata
+    would read two columns of one name."""
+    np.save(temp_dir / "a.npy", np.arange(N_OBS) * 2.0)
+    np.save(temp_dir / "n.npy", np.arange(N_OBS)[::-1].copy())
+
+    result, first = _import("array", written, "obs/a", temp_dir / "a.npy")
+    assert result.exit_code == 0, _out(result)
+    result, second = _import("array", first, "obs/n", temp_dir / "n.npy")
+    assert result.exit_code == 0, _out(result)
+
+    obs = _read(second).obs
+    assert list(obs.columns) == ["n", "a"]
+    np.testing.assert_array_equal(obs["n"].to_numpy(), np.load(temp_dir / "n.npy"))
+    np.testing.assert_array_equal(obs["a"].to_numpy(), np.load(temp_dir / "a.npy"))
+
+
+def test_a_column_of_a_frame_in_obsm_or_uns_is_listed_and_measured(temp_dir, backend):
+    """F199: a column of any dataframe, not only obs's, was written without
+    being listed, so anndata never read it. A frame in uns, which no axis
+    measures, also took a column of any length, which listed would leave a
+    store anndata cannot read."""
+    obj = ad.AnnData(
+        X=np.zeros((N_OBS, 2), dtype="float32"),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(N_OBS)]),
+    )
+    obj.obsm["meta"] = pd.DataFrame({"a": np.arange(N_OBS)}, index=obj.obs_names)
+    obj.uns["table"] = pd.DataFrame({"b": [1.0, 2.0, 3.0, 4.0]}, index=list("wxyz"))
+    store = _write_as(obj, temp_dir, backend, "frames")
+    np.save(temp_dir / "rows.npy", np.arange(N_OBS) + 0.5)
+    np.save(temp_dir / "four.npy", np.array([4.0, 3.0, 2.0, 1.0]))
+
+    result, out = _import("array", store, "obsm/meta/score", temp_dir / "rows.npy")
+    assert result.exit_code == 0, _out(result)
+    meta = _read(out).obsm["meta"]
+    assert list(meta.columns) == ["a", "score"]
+    np.testing.assert_array_equal(meta["score"].to_numpy(), np.load(temp_dir / "rows.npy"))
+
+    result, out = _import("array", store, "uns/table/score", temp_dir / "four.npy")
+    assert result.exit_code == 0, _out(result)
+    table = _read(out).uns["table"]
+    assert list(table.columns) == ["b", "score"]
+    np.testing.assert_array_equal(table["score"].to_numpy(), np.load(temp_dir / "four.npy"))
+
+    result, out = _import("array", store, "uns/table/wrong", temp_dir / "rows.npy")
+    assert result.exit_code == 1
+    assert "Row count mismatch: input has 6 rows, but 'uns/table' has 4." in _out(result)
+    assert not out.exists()
+    assert list(_read(store).uns["table"].columns) == ["b"]
+
+
+@pytest.mark.parametrize(
+    "index_name,entry,message",
+    [
+        (None, "obs/_index", "'obs/_index' is the index of 'obs', not a column"),
+        ("cell", "obs/cell", "'obs/cell' is the index of 'obs', not a column"),
+        ("cell", "obs/_index", "anndata keeps '_index' for a dataframe's own members"),
+        (None, "obs/__categories", "anndata keeps '__categories' for a dataframe's own members"),
+    ],
+)
+def test_a_column_named_as_the_index_is_refused(temp_dir, backend, index_name, entry, message):
+    """F199: a column named as obs's index replaced the index: `import
+    array obs/_index` exited 0, and anndata's obs_names became '0.0',
+    '1.0', ... `_index` and `__categories` are anndata's own names in a
+    frame, whatever the index is called, and are refused too."""
+    names = pd.Index([f"c{i}" for i in range(N_OBS)], name=index_name)
+    obj = ad.AnnData(
+        X=np.zeros((N_OBS, 2), dtype="float32"),
+        obs=pd.DataFrame({"n": np.arange(N_OBS)}, index=names),
+    )
+    store = _write_as(obj, temp_dir, backend, "named")
+    np.save(temp_dir / "v.npy", np.arange(N_OBS, dtype="float64"))
+
+    result, out = _import("array", store, entry, temp_dir / "v.npy")
+
+    assert result.exit_code == 1
+    assert message in _out(result)
+    assert not out.exists()
+    kept = _read(store).obs
+    assert list(kept.index) == [f"c{i}" for i in range(N_OBS)]
+    assert list(kept.columns) == ["n"]
+
+
+def test_a_raw_var_column_is_measured_against_raw_not_var(temp_dir, backend):
+    """F200: `import array raw/var/<col>` checked the column against
+    nothing, and wrote one of any length into raw/var. raw has variables
+    of its own, here 4 where var has 2."""
+    full = ad.AnnData(
+        X=np.ones((N_OBS, 4), dtype="float32"),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(N_OBS)]),
+        var=pd.DataFrame(index=[f"g{i}" for i in range(4)]),
+    )
+    full.raw = full
+    store = _write_as(full[:, :2].copy(), temp_dir, backend, "raw")
+    np.save(temp_dir / "two.npy", np.arange(2.0))
+    np.save(temp_dir / "four.npy", np.arange(4.0) + 0.5)
+
+    result, out = _import("array", store, "raw/var/score", temp_dir / "two.npy")
+    assert result.exit_code == 1
+    assert "Row count mismatch: input has 2 rows, but raw has 4 variables." in _out(result)
+    assert not out.exists()
+
+    result, out = _import("array", store, "raw/var/score", temp_dir / "four.npy")
+    assert result.exit_code == 0, _out(result)
+    raw_var = _read(out).raw.var
+    assert list(raw_var.index) == [f"g{i}" for i in range(4)]
+    np.testing.assert_array_equal(raw_var["score"].to_numpy(), np.load(temp_dir / "four.npy"))
+
+
+@pytest.mark.parametrize(
+    "entry,shape,message",
+    [
+        ("obsm/s", (), "'obsm/s' needs one row per cell (6), but the input is a scalar."),
+        ("varm/s", (), "'varm/s' needs one row per feature (3), but the input is a scalar."),
+        ("obsp/s", (), "'obsp/s' needs a 6×6 matrix, a row and a column per cell, but the input is a scalar."),
+        ("varp/s", (), "'varp/s' needs a 3×3 matrix, a row and a column per feature, but the input is a scalar."),
+        ("raw/varm/s", (), "'raw/varm/s' needs one row per variable of raw (3), but the input is a scalar."),
+        ("obsp/s", (N_OBS,), "'obsp/s' needs a 6×6 matrix, a row and a column per cell, but the input is 1-D (6)."),
+        ("varp/s", (3,), "'varp/s' needs a 3×3 matrix, a row and a column per feature, but the input is 1-D (3)."),
+    ],
+)
+def test_an_input_without_the_dimensions_its_path_needs_is_refused_by_name(
+    written, temp_dir, entry, shape, message
+):
+    """F201: a scalar .npy into obsm, varm, obsp, varp or raw/varm failed
+    with 'Error: tuple index out of range'. A 1-D array into obsp or varp
+    was written, though anndata cannot read a store holding one."""
+    source = temp_dir / "v.npy"
+    np.save(source, np.ones(shape))
+
+    result, out = _import("array", written, entry, source)
+
+    assert result.exit_code == 1
+    assert message in _out(result)
+    assert "tuple index" not in _out(result)
+    assert not out.exists()
+    kept = _read(written)
+    assert set(kept.obsm) == {"X_pca"} and set(kept.obsp) == {"distances"}
+
+
+@pytest.mark.parametrize(
+    "kind,entry,source",
+    [
+        ("array", "variance_explained", "v.npy"),
+        ("array", "observations", "v.npy"),
+        ("array", "Xtra/emb", "v.npy"),
+        ("dict", "params", "p.json"),
+    ],
+)
+def test_a_top_level_key_outside_the_layout_is_refused_for_what_it_is(
+    written, temp_dir, kind, entry, source
+):
+    """F202: `obs` and `var` were matched as bare prefixes, so a top-level
+    key that starts with them was measured against an axis: `import array
+    variance_explained` of 7 values was refused because "var has 3
+    features". Such a key is refused for what it is, whatever its name and
+    kind: written, it would leave a store anndata cannot read (below)."""
+    np.save(temp_dir / "v.npy", np.arange(7, dtype="float64"))
+    (temp_dir / "p.json").write_text('{"a": 1}')
+
+    result, out = _import(kind, written, entry, temp_dir / source)
+
+    assert result.exit_code == 1
+    assert f"'{entry}' is outside the AnnData layout" in _out(result)
+    assert f"Put it in uns, such as 'uns/{entry}'" in _out(result)
+    assert "features" not in _out(result)
+    assert not out.exists()
+    assert _read(written).shape == (N_OBS, 3)
+
+
+def test_anndata_cannot_read_a_store_holding_a_top_level_key_outside_its_layout(temp_dir):
+    """F202's oracle: anndata hands every top-level member to `AnnData()`,
+    so one it does not know leaves the whole store unreadable. That is why
+    `import` refuses such a key, where the audit expected it written."""
+    path = temp_dir / "extra.h5ad"
+    ad.AnnData(X=np.zeros((2, 3), dtype="float32")).write_h5ad(path)
+    with h5py.File(path, "a") as handle:
+        extra = handle.create_dataset("variance_explained", data=np.arange(3.0))
+        extra.attrs["encoding-type"] = "array"
+        extra.attrs["encoding-version"] = "0.2.0"
+
+    with pytest.raises(TypeError, match="variance_explained"):
+        _read(path)

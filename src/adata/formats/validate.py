@@ -5,13 +5,34 @@ from typing import Optional, Tuple, Any
 from rich.console import Console
 
 from adata.core.info import axis_len
+from adata.elements import spec
+from adata.elements.read import element_len, resolve_index
+from adata.storage import is_group
 from adata.util.markup import literal
 from adata.util.path import norm_path
 
 
-OBS_AXIS_PREFIXES = ("obs", "obsm/", "obsp/")
-VAR_AXIS_PREFIXES = ("var", "varm/", "varp/")
-MATRIX_PREFIXES = ("X", "layers/")
+#: Paths aligned to an axis: the prefix, the axis, and how many of the
+#: input's dimensions it fixes (obsp and varp are square). A prefix is an
+#: entry of a group or a column of a frame, never the bare letters: a
+#: top-level `variance_explained` is no entry of var.
+_ALIGNED = (
+    ("obs/", "obs", 1),
+    ("obsm/", "obs", 1),
+    ("obsp/", "obs", 2),
+    ("var/", "var", 1),
+    ("varm/", "var", 1),
+    ("varp/", "var", 2),
+)
+
+#: What a row of each axis is, for messages.
+_ROW = {"obs": "cell", "var": "feature"}
+
+#: The elements of a store's top level. anndata hands every member there to
+#: `AnnData()`, so it cannot read a store holding any other: a top-level
+#: `variance_explained` is an unexpected argument, and `raw.X` beside `raw`
+#: is a second raw.
+TOP_LEVEL = ("X", "obs", "var", "obsm", "varm", "obsp", "varp", "layers", "uns", "raw")
 
 #: Paths that must hold a dataframe, so writing an array there would corrupt
 #: the store rather than merely mis-size it.
@@ -76,7 +97,10 @@ def check_target(obj_path: str, kind: str) -> str:
     where the layout fixes one (an array in place of `obs`, a matrix in
     place of the whole of `obsm`) used to be written, and anndata could
     then not read the store at all. An entry the user names inside such a
-    group (`obsm/X_pca`, `uns/params`) is theirs to replace.
+    group (`obsm/X_pca`, `uns/params`) is theirs to replace. A name outside
+    the layout's top level is refused: a top-level `variance_explained` was
+    measured against var, as if it were one of var's, and refused for that
+    (F202), but written it would leave a store anndata cannot read.
     """
     path = norm_path(obj_path).strip("/")
     what = _WHAT[kind]
@@ -84,6 +108,12 @@ def check_target(obj_path: str, kind: str) -> str:
         raise ValueError(
             f"'{path or '/'}' is a group of elements, not one; name the entry "
             "to write, such as 'X', 'obsm/X_pca' or 'uns/params'."
+        )
+    if path.split("/", 1)[0] not in TOP_LEVEL:
+        raise ValueError(
+            f"'{path}' is outside the AnnData layout, whose top level holds only "
+            f"{', '.join(TOP_LEVEL[:-1])} and {TOP_LEVEL[-1]}: writing {what} there "
+            f"{_UNREADABLE}. Put it in uns, such as 'uns/{path}'."
         )
     if path in DATAFRAME_PATHS:
         if kind != "dataframe":
@@ -145,11 +175,112 @@ def _raw_var_length(root: Any) -> Optional[int]:
     return None
 
 
-def _validate_raw(
-    root: Any, obj_path: str, data_shape: Tuple[int, ...], console: Console
-) -> bool:
+def _member(root: Any, path: str) -> Optional[Any]:
+    """The element at `path`, or None where the store has none."""
+    node = root
+    for part in path.split("/"):
+        if not is_group(node) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def _check_ndim(
+    path: str, data_shape: Tuple[int, ...], ndim: int, n: Optional[int], row: str
+) -> None:
+    """Refuse an input with fewer dimensions than `path` is aligned on,
+    naming the shape it needs: `ndim` axes of `n` rows, a `row` each.
+
+    A scalar into obsm, varm, obsp or raw/varm used to fail on its first
+    dimension with 'tuple index out of range' (F201), and a 1-D array into
+    obsp or varp was written, though anndata cannot read a store with one.
+    """
+    if len(data_shape) >= ndim:
+        return
+    if ndim == 1:
+        needed = f"one row per {row}" + (f" ({n})" if n is not None else "")
+    else:
+        square = f"a {n}×{n} matrix" if n is not None else "a square matrix"
+        needed = f"{square}, a row and a column per {row}"
+    given = (
+        f"{len(data_shape)}-D ({'×'.join(map(str, data_shape))})" if data_shape else "a scalar"
+    )
+    raise ValueError(f"'{path}' needs {needed}, but the input is {given}.")
+
+
+#: The axis each frame the layout fixes is indexed by, for `resolve_index`.
+_FRAME_AXIS = {"obs": "obs", "var": "var", "raw/var": "var"}
+
+
+def _frame_of(root: Any, path: str) -> Optional[str]:
+    """The dataframe `path` would be a column of, or None.
+
+    obs, var and raw/var are frames by the layout, whether or not this
+    store has them; elsewhere (a frame in obsm or uns) a group is one when
+    its encoding says so.
+    """
+    parent = parent_of(path)
+    if parent in DATAFRAME_PATHS:
+        return parent
+    group = _member(root, parent) if parent else None
+    if group is not None and is_group(group) and spec.encoding_type(group) == spec.DATAFRAME:
+        return parent
+    return None
+
+
+def _validate_column(
+    root: Any, path: str, data_shape: Tuple[int, ...]
+) -> Optional[Tuple[str, Optional[int]]]:
+    """Refuse what no column of a dataframe can be, where `path` names one.
+
+    Returns the frame's path and its number of rows (None if unknown), or
+    None when `path` is no column. A column is 1-D, in a frame the store
+    holds, and not the frame's index: written there, the array would
+    replace the index. Nor is it `_index`, which anndata keeps for the
+    index, or `__categories`, where anndata 0.7 kept categoricals' labels.
+    """
+    frame_path = _frame_of(root, path)
+    if frame_path is None:
+        return None
+    if len(data_shape) != 1:
+        raise ValueError(
+            f"'{path}' would be a column of '{frame_path}', which holds 1-D arrays, "
+            f"but the input's shape is {'x'.join(map(str, data_shape)) or 'a scalar'}."
+        )
+    frame = _member(root, frame_path)
+    if frame is None or not is_group(frame):
+        raise ValueError(
+            f"'{path}' would be a column of '{frame_path}', which this store "
+            "does not hold as a dataframe."
+        )
+    name = path.rsplit("/", 1)[1]
+    declared = spec.decode_attr(frame.attrs.get("_index", None))
+    try:
+        index, index_name = resolve_index(frame, _FRAME_AXIS.get(frame_path))
+    except KeyError:
+        index, index_name = None, None
+    if name in {str(n) for n in (declared, index_name) if n}:
+        raise ValueError(
+            f"'{path}' is the index of '{frame_path}', not a column: an array "
+            "imported there would replace its names. To change them, import "
+            "the whole frame with `adata import dataframe`."
+        )
+    if name in spec.RESERVED_DATAFRAME_KEYS:
+        raise ValueError(
+            f"'{path}' cannot be a column of '{frame_path}': anndata keeps "
+            f"'{name}' for a dataframe's own members, its index or, in older "
+            "stores, its categories."
+        )
+    try:
+        rows = element_len(index) if index is not None else None
+    except (TypeError, ValueError):
+        rows = None
+    return frame_path, rows
+
+
+def _validate_raw(root: Any, obj_path: str, data_shape: Tuple[int, ...]) -> bool:
     """Validate a path under `raw/`. Returns whether the path was recognised."""
-    if obj_path == "raw" or not obj_path.startswith("raw/"):
+    if not obj_path.startswith("raw/"):
         return False
 
     n_raw_var = _raw_var_length(root)
@@ -162,6 +293,17 @@ def _validate_raw(
                 f"Row count mismatch: input has {data_shape[0]} rows, but raw "
                 f"has {n_raw_var} variables. Replacing raw/var with a "
                 "different length would leave raw/X inconsistent."
+            )
+        return True
+
+    if rest.startswith("var/"):
+        # A column of raw/var, which `_validate_column` has found 1-D. It
+        # used to pass unchecked, and a column of any length was written
+        # (F200).
+        if n_raw_var is not None and data_shape[0] != n_raw_var:
+            raise ValueError(
+                f"Row count mismatch: input has {data_shape[0]} rows, but raw "
+                f"has {n_raw_var} variables."
             )
         return True
 
@@ -183,10 +325,72 @@ def _validate_raw(
         return True
 
     if rest.startswith("varm/"):
+        _check_ndim(obj_path, data_shape, 1, n_raw_var, "variable of raw")
         if n_raw_var is not None and data_shape[0] != n_raw_var:
             raise ValueError(
                 f"First dimension mismatch: input has {data_shape[0]} rows, "
                 f"but raw has {n_raw_var} variables."
+            )
+        return True
+
+    return False
+
+
+def _validate_aligned(root: Any, path: str, data_shape: Tuple[int, ...]) -> bool:
+    """Validate a path aligned to obs or var: the frames themselves, X,
+    layers, the entries of obsm, obsp, varm and varp, and the columns of
+    obs and var. Returns whether the path was recognised."""
+    n_obs = _get_axis_length(root, "obs")
+    n_var = _get_axis_length(root, "var")
+
+    if path == "obs":
+        if n_obs is not None and data_shape[0] != n_obs:
+            raise ValueError(
+                f"Row count mismatch: input has {data_shape[0]} rows, "
+                f"but obs has {n_obs} cells."
+            )
+        return True
+    if path == "var":
+        if n_var is not None and data_shape[0] != n_var:
+            raise ValueError(
+                f"Row count mismatch: input has {data_shape[0]} rows, "
+                f"but var has {n_var} features."
+            )
+        return True
+
+    if path == "X" or path.startswith("layers/"):
+        if len(data_shape) < 2:
+            raise ValueError(
+                f"Matrix data requires 2D shape, got {len(data_shape)}D."
+            )
+        if n_obs is not None and data_shape[0] != n_obs:
+            raise ValueError(
+                f"First dimension mismatch: input has {data_shape[0]} rows, "
+                f"but obs has {n_obs} cells."
+            )
+        if n_var is not None and data_shape[1] != n_var:
+            raise ValueError(
+                f"Second dimension mismatch: input has {data_shape[1]} columns, "
+                f"but var has {n_var} features."
+            )
+        return True
+
+    for prefix, axis, ndim in _ALIGNED:
+        if not path.startswith(prefix):
+            continue
+        n = n_obs if axis == "obs" else n_var
+        _check_ndim(path, data_shape, ndim, n, _ROW[axis])
+        if n is None:
+            return True
+        if data_shape[0] != n:
+            raise ValueError(
+                f"First dimension mismatch: input has {data_shape[0]} rows, "
+                f"but {axis} has {n} {_ROW[axis]}s."
+            )
+        if ndim == 2 and data_shape[1] != n:
+            raise ValueError(
+                f"{prefix[:-1]} matrix must be square (n_{axis} × n_{axis}): "
+                f"got {data_shape[0]}×{data_shape[1]}, expected {n}×{n}."
             )
         return True
 
@@ -199,83 +403,28 @@ def validate_dimensions(
     data_shape: Tuple[int, ...],
     console: Console,
 ) -> None:
-    obj_path = norm_path(obj_path)
+    """Refuse an input whose shape cannot go where `obj_path` puts it.
 
-    if parent_of(obj_path.strip("/")) in DATAFRAME_PATHS and len(data_shape) != 1:
-        raise ValueError(
-            f"'{obj_path}' would be a column of '{parent_of(obj_path.strip('/'))}', "
-            f"which holds 1-D arrays, but the input's shape is "
-            f"{'x'.join(map(str, data_shape)) or 'a scalar'}."
-        )
+    A path aligned to an axis is measured against it: X, layers, obsm,
+    obsp and obs's columns against obs; varm, varp and var's columns
+    against var; raw's X, varm, var and var's columns against raw's own
+    variables. A column of any dataframe, obs's or one in obsm or uns, is
+    also 1-D, as long as the frame, and not named as its index. A path
+    none of this covers passes, with a note.
+    """
+    path = norm_path(obj_path).strip("/")
+    data_shape = tuple(data_shape)
 
-    if _validate_raw(root, obj_path, data_shape, console):
-        return
-
-    n_obs = _get_axis_length(root, "obs")
-    n_var = _get_axis_length(root, "var")
-
-    if obj_path == "obs":
-        if n_obs is not None and data_shape[0] != n_obs:
+    column = _validate_column(root, path, data_shape)
+    known = _validate_raw(root, path, data_shape) or _validate_aligned(root, path, data_shape)
+    if column is not None:
+        # obs's, var's and raw/var's columns were measured against their
+        # axis, in its words, above; this covers a frame no axis names.
+        frame_path, rows = column
+        if rows is not None and data_shape[0] != rows:
             raise ValueError(
-                f"Row count mismatch: input has {data_shape[0]} rows, "
-                f"but obs has {n_obs} cells."
+                f"Row count mismatch: input has {data_shape[0]} rows, but "
+                f"'{frame_path}' has {rows}."
             )
-        return
-    if obj_path == "var":
-        if n_var is not None and data_shape[0] != n_var:
-            raise ValueError(
-                f"Row count mismatch: input has {data_shape[0]} rows, "
-                f"but var has {n_var} features."
-            )
-        return
-
-    for prefix in MATRIX_PREFIXES:
-        if obj_path == prefix or obj_path.startswith(prefix + "/") or obj_path.startswith(prefix):
-            if obj_path == "X" or obj_path.startswith("layers/"):
-                if len(data_shape) < 2:
-                    raise ValueError(
-                        f"Matrix data requires 2D shape, got {len(data_shape)}D."
-                    )
-                if n_obs is not None and data_shape[0] != n_obs:
-                    raise ValueError(
-                        f"First dimension mismatch: input has {data_shape[0]} rows, "
-                        f"but obs has {n_obs} cells."
-                    )
-                if n_var is not None and data_shape[1] != n_var:
-                    raise ValueError(
-                        f"Second dimension mismatch: input has {data_shape[1]} columns, "
-                        f"but var has {n_var} features."
-                    )
-                return
-
-    for prefix in OBS_AXIS_PREFIXES:
-        if obj_path.startswith(prefix) and obj_path != "obs":
-            if n_obs is not None and data_shape[0] != n_obs:
-                raise ValueError(
-                    f"First dimension mismatch: input has {data_shape[0]} rows, "
-                    f"but obs has {n_obs} cells."
-                )
-            if obj_path.startswith("obsp/") and len(data_shape) >= 2:
-                if data_shape[1] != n_obs:
-                    raise ValueError(
-                        "obsp matrix must be square (n_obs × n_obs): "
-                        f"got {data_shape[0]}×{data_shape[1]}, expected {n_obs}×{n_obs}."
-                    )
-            return
-
-    for prefix in VAR_AXIS_PREFIXES:
-        if obj_path.startswith(prefix) and obj_path != "var":
-            if n_var is not None and data_shape[0] != n_var:
-                raise ValueError(
-                    f"First dimension mismatch: input has {data_shape[0]} rows, "
-                    f"but var has {n_var} features."
-                )
-            if obj_path.startswith("varp/") and len(data_shape) >= 2:
-                if data_shape[1] != n_var:
-                    raise ValueError(
-                        "varp matrix must be square (n_var × n_var): "
-                        f"got {data_shape[0]}×{data_shape[1]}, expected {n_var}×{n_var}."
-                    )
-            return
-
-    console.print(f"[dim]Note: No dimension validation for path '{literal(obj_path)}'[/]")
+    elif not known:
+        console.print(f"[dim]Note: No dimension validation for path '{literal(path)}'[/]")
