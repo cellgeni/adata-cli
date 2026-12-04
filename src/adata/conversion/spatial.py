@@ -223,11 +223,20 @@ def write_image(parent: Any, name: str, path: Path) -> None:
     squidpy reads them, H x W or H x W x C, written a strip of rows at a time.
 
     A PNG decodes only whole, but copying it out in strips spares a second
-    copy of it: Visium HD's hires image is some 100 MB of pixels.
+    copy of it: Visium HD's hires image is some 100 MB of pixels. Space
+    Ranger writes PNGs, so the file is read as a PNG or refused: left to
+    itself, Pillow picks a decoder from the file's first bytes.
     """
-    from PIL import Image
+    from adata.formats.image import open_image
 
-    with Image.open(path) as image:
+    try:
+        opened = open_image(path, formats=("PNG",))
+    except ValueError:
+        raise ValueError(
+            f"{path.parent.name}/{path.name} is not a PNG image, as Space Ranger "
+            "writes them; --no-images converts the folder without the images."
+        ) from None
+    with opened as image:
         image.load()
         width, height = image.size
         out = None

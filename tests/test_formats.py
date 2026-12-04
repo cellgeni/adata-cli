@@ -268,6 +268,83 @@ def test_image_import_creates_intermediate_groups(store, png):
         assert root["uns"]["spatial"]["sample"]["hires"].shape == (2, 2, 3)
 
 
+#: A PostScript file, which Pillow's EPS plugin renders through Ghostscript.
+EPS = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\nshowpage\n%%EOF\n"
+
+
+@pytest.fixture
+def ghostscript(monkeypatch):
+    """The calls Pillow's EPS plugin makes to Ghostscript, which it is then
+    refused, rather than run."""
+    from PIL import EpsImagePlugin
+
+    calls = []
+
+    def refuse(*args, **kwargs):
+        calls.append(args)
+        raise OSError("Ghostscript was reached")
+
+    monkeypatch.setattr(EpsImagePlugin, "Ghostscript", refuse)
+    return calls
+
+
+@pytest.mark.parametrize("disguise", ["EPS", "GIF", "BMP", "PPM"])
+def test_import_image_decodes_only_png_jpeg_and_tiff(store, temp_dir, ghostscript, disguise):
+    """F182: the image was opened with every one of Pillow's plugins, which
+    picks one from the file's first bytes whatever the file's name, so a
+    PostScript file named tissue.png reached the EPS plugin, which hands it
+    to Ghostscript. The help and the docs name PNG, JPEG and TIFF."""
+    from PIL import Image
+
+    source = temp_dir / "tissue.png"
+    if disguise == "EPS":
+        source.write_bytes(EPS)
+    else:
+        Image.fromarray(np.zeros((4, 4, 3), dtype="uint8")).save(source, format=disguise)
+    with Image.open(source) as image:
+        assert image.format == disguise  # what Pillow, unrestricted, makes of it
+
+    path, opener = store
+    with opener("a") as root:
+        with pytest.raises(ValueError, match=r"tissue\.png is not a PNG, JPEG or TIFF image\."):
+            import_image(root, "uns/img", source, console)
+    with opener("r") as root:
+        assert "img" not in root["uns"]
+    assert ghostscript == []
+
+
+@pytest.mark.parametrize("fmt,suffix", [("PNG", ".png"), ("JPEG", ".jpg"), ("TIFF", ".tif"), ("TIFF", ".png")])
+def test_import_image_reads_the_formats_it_names_whatever_the_suffix(store, temp_dir, fmt, suffix):
+    """F182: restricting the decoders keeps PNG, JPEG and TIFF, told apart by
+    their content as before: a TIFF named .png still reads, as Pillow reads it."""
+    from PIL import Image
+
+    pixels = (np.arange(4 * 6 * 3) % 256).astype("uint8").reshape(4, 6, 3)
+    source = temp_dir / f"img{suffix}"
+    Image.fromarray(pixels).save(source, format=fmt)
+    path, opener = store
+    with opener("a") as root:
+        import_image(root, "uns/img", source, console)
+    with opener("r") as root, Image.open(source) as image:
+        assert np.array_equal(root["uns"]["img"][...], np.asarray(image))
+
+
+@pytest.mark.parametrize("mode", ["1", "L", "LA", "P", "RGB", "RGBA", "I;16", "I", "F", "CMYK"])
+def test_an_images_shape_read_from_its_header_is_the_shape_of_its_pixels(temp_dir, mode):
+    """F181: `import image` checks the image's shape against the store before
+    the copy, from the header alone, so it must be the shape numpy gives
+    the decoded pixels, as the import writes them."""
+    from PIL import Image
+
+    from adata.formats.image import image_shape
+
+    fmt = {"CMYK": "JPEG", "I": "TIFF", "F": "TIFF"}.get(mode, "PNG")
+    source = temp_dir / f"img.{fmt.lower()}"
+    Image.new(mode, (6, 4)).save(source, format=fmt)
+    with Image.open(source) as image:
+        assert image_shape(source) == np.asarray(image).shape
+
+
 # ---------------------------------------------------------------------------
 # dense arrays
 

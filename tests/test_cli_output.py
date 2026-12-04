@@ -354,3 +354,263 @@ def test_main_given_arguments_raises_on_failure_rather_than_ending_the_process(m
         cli.main(["view", "/no/such/store.h5ad"])
     assert done.value.code == 2
     assert left == []
+
+
+# ---------------------------------------------------------------------------
+# F183, F186: control characters in names
+
+
+#: Every character a terminal may take as a command: C0, DEL and C1.
+CONTROLS = [chr(c) for c in (*range(0x20), *range(0x7F, 0xA0))]
+_CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
+
+#: A member name that sets the window's title (OSC), clears the screen
+#: (CSI 2J), and opens a CSI in its one-byte C1 form.
+STEERING = "col\x1b]0;TITLE-SET\x07\x1b[2J\x9b31mred"
+
+
+def test_literal_shows_every_control_character_as_an_escape():
+    """F183: `literal` escaped only Rich's markup, and Rich drops only BEL,
+    BS, VT, FF and CR, so an ESC in a member name reached the terminal:
+    `\\x1b]0;...\\x07` set the window's title and `\\x1b[2J` cleared the screen."""
+    from rich.text import Text
+
+    from adata.util.markup import literal
+
+    for char in CONTROLS:
+        shown = Text.from_markup(f"[cyan]{literal('a' + char + 'b')}[/]").plain
+        assert shown == "a" + repr(char)[1:-1] + "b", repr(char)  # as Python spells it
+        assert not _CONTROL.search(shown), repr(char)
+    assert Text.from_markup(literal(STEERING)).plain == repr(STEERING)[1:-1]
+
+
+def _steering_store(path: Path) -> Path:
+    adata = ad.AnnData(np.ones((2, 2), dtype="float32"))
+    adata.uns[STEERING] = np.arange(3)
+    adata.write_h5ad(path)
+    with h5py.File(path, "r") as f:
+        assert list(f["uns"]) == [STEERING]  # the name, as h5py reads it back
+    return path
+
+
+def test_names_from_a_store_cannot_steer_the_terminal(tmp_path):
+    """F183: `ls`, `view` and the messages that name a member printed its
+    escape sequences raw, so opening a store from elsewhere could set the
+    window's title, clear the screen or rewrite what was printed before."""
+    from adata.util.markup import visible
+
+    store = _steering_store(tmp_path / "names.h5ad")
+    entry = f"uns/{STEERING}"
+    for argv, expect in (
+        (["ls", store], 0),
+        (["ls", "--long", store, "uns"], 0),
+        (["view", "--tree", store], 0),
+        (["view", store, entry], 0),
+        (["view", store, entry + "-missing"], 1),
+        (["export", "dict", store, entry + "-missing"], 1),
+    ):
+        code, out, err = _run_redirected([str(a) for a in argv], tmp_path)
+        assert code == expect, (argv, out, err)
+        assert not _CONTROL.search((out + err).replace("\n", "")), (argv, out + err)
+        assert visible(STEERING) in out + err, (argv, out + err)
+
+
+def test_ls_plain_writes_every_member_on_a_line_of_its_own(tmp_path):
+    """F186: `ls --plain` wrote each name as it is, so a member `uns/obs\\nX`
+    came out as the two paths `uns/obs` and `X`, and a pipeline then acted
+    on the real top-level obs and X."""
+    from adata.util.markup import visible
+
+    store = tmp_path / "names.h5"
+    names = ["obs\nX", "tab\there", "cr\rhere", "nel\x85here", "fs\x1chere", STEERING]
+    with h5py.File(store, "w") as f:
+        uns = f.create_group("uns")
+        for name in names:
+            uns.create_dataset(name, data=np.arange(2))
+        members = []
+        f.visit(members.append)  # h5py's own walk: the oracle
+    assert len(members) == 1 + len(names)
+
+    code, out, err = _run_redirected(["ls", "-1", str(store)], tmp_path)
+    assert code == 0, err
+    lines = out.split("\n")
+    assert lines.pop() == ""
+    assert sorted(lines) == sorted(visible(m) for m in members)
+    assert "X" not in lines and "uns/obs" not in lines
+    assert not _CONTROL.search(out.replace("\n", ""))
+
+
+# ---------------------------------------------------------------------------
+# F184: a reader that stops early
+
+
+def _clean_env() -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in ("FORCE_COLOR", "COLUMNS", "NO_COLOR")}
+    env["TERM"] = "xterm-256color"
+    return env
+
+
+def _read_then_close(argv, cwd, take=None):
+    """Run the CLI in `cwd` with stdout a pipe that is closed after its
+    first line (`take` None) or `take` bytes, as `| head` closes it; the
+    exit code, what was read, and stderr. Nothing more is read after closing."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "from adata.cli import main; main()", *map(str, argv)],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_clean_env(),
+    )
+    try:
+        head = proc.stdout.readline() if take is None else proc.stdout.read(take)
+        proc.stdout.close()
+        err = proc.stderr.read()
+        return proc.wait(timeout=120), head, err.decode()
+    finally:
+        proc.kill()
+
+
+def _wide_store(path: Path, n: int = 2000) -> Path:
+    """A plain HDF5 file whose listing outgrows any pipe's buffer, so the
+    writes go on after the reader has gone."""
+    with h5py.File(path, "w") as f:
+        for i in range(n):
+            f.create_dataset(f"d{i:05d}_{'x' * 100}", data=[i])
+    return path
+
+
+@pytest.mark.parametrize("plain", [True, False], ids=["plain", "tree"])
+def test_ls_piped_into_head_ends_quietly_with_exit_0(tmp_path, plain):
+    """F184: `adata ls store -1 | head -1` printed the line, then
+    `Error: [Errno 32] Broken pipe` with exit 1, failing a `pipefail`
+    script; only `export` ended quietly (#91)."""
+    store = _wide_store(tmp_path / "wide.h5")
+    with h5py.File(store, "r") as f:
+        first = sorted(f)[0]
+
+    code, head, err = _read_then_close(["ls", store.name] + (["-1"] if plain else []), tmp_path)
+    assert (code, err) == (0, "")
+    assert head.decode().strip() == (first if plain else store.name)
+
+
+def test_export_image_piped_into_head_ends_quietly_with_exit_0(tmp_path):
+    """F184: `adata export image store img | head -c 8` ended with
+    `Error: [Errno 32] Broken pipe` and exit 1, where every other export
+    ended quietly (#91)."""
+    from PIL import PngImagePlugin
+
+    store = tmp_path / "img.h5ad"
+    adata = ad.AnnData(np.ones((2, 2), dtype="float32"))
+    adata.uns["img"] = np.random.default_rng(0).integers(0, 255, (600, 600, 3), dtype=np.uint8)
+    adata.write_h5ad(store)
+
+    code, head, err = _read_then_close(["export", "image", store, "uns/img"], tmp_path, take=8)
+    assert (code, err) == (0, "")
+    assert head == PngImagePlugin._MAGIC
+
+
+def test_a_short_listing_whose_reader_is_gone_still_ends_quietly(tmp_path):
+    """F184: a listing short enough to wait in stdout's buffer met the
+    closed pipe only at the interpreter's exit, which reported it as an
+    ignored BrokenPipeError and exited 120."""
+    store = tmp_path / "short.h5"
+    with h5py.File(store, "w") as f:
+        f.create_dataset("X", data=[[1.0]])
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "from adata.cli import main; main()", "ls", "-1", str(store)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_clean_env(),
+    )
+    proc.stdout.close()  # long before the interpreter has started, let alone listed
+    err = proc.stderr.read().decode()
+    assert (proc.wait(timeout=120), err) == (0, "")
+
+
+def test_a_closed_pipe_ends_view_quietly(monkeypatch, sample_h5ad_file):
+    """F184: `view` turned a closed pipe into `Error: Broken pipe` and exit 1."""
+
+    def closed(*args, **kwargs):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(cli, "show_info", closed)
+    result = runner.invoke(app, ["view", str(sample_h5ad_file)])
+    assert result.exit_code == 0
+    assert "Error" not in result.output
+
+
+def test_a_closed_pipe_with_stderr_gone_too_is_still_a_failure(monkeypatch):
+    """F184, the exception: with stderr's reader gone as well (`2>&1 | head`),
+    the write that failed may have been a message from a command that writes
+    a store and stopped part way, so exit 0 would report it written."""
+    silenced = []
+    monkeypatch.setattr(cli, "_silence", silenced.append)  # pytest's own capture holds fd 1
+    monkeypatch.setattr(cli, "_reader_gone", lambda stream: True)
+    assert cli._fail(BrokenPipeError(32, "Broken pipe")).exit_code == 1
+    assert silenced == []
+    monkeypatch.setattr(cli, "_reader_gone", lambda stream: False)
+    assert cli._fail(BrokenPipeError(32, "Broken pipe")).exit_code == 0
+    assert silenced == [sys.stdout]
+
+
+def test_a_pipe_whose_reader_has_gone_is_told_apart_without_writing_to_it():
+    """F184: `_reader_gone` asks the kernel, which says so for a pipe whose
+    reader closed and not for one still read, nor for a stream in memory."""
+    import io
+
+    read_end, write_end = os.pipe()
+    with os.fdopen(write_end, "w") as stream:
+        assert not cli._reader_gone(stream)
+        os.close(read_end)
+        assert cli._reader_gone(stream)
+    assert not cli._reader_gone(io.StringIO())
+
+
+# ---------------------------------------------------------------------------
+# F185: Python warnings
+
+
+def test_a_python_warning_prints_as_one_warning_line(tmp_path):
+    """F185: Python's own format printed a warning from the storage layer as
+    `.../storage/__init__.py:315: UserWarning: ...` and then that line of
+    source, where every other warning the CLI prints is a `Warning:` line."""
+    import warnings
+
+    store = tmp_path / "plain.h5"
+    with h5py.File(store, "w") as f:
+        f.create_dataset("X", data=[[1.0]])
+    python_style = warnings.formatwarning("m", UserWarning, "storage.py", 315)
+    assert re.match(r"storage\.py:315: UserWarning: m", python_style)  # what it used to print
+
+    code, out, err = _run_redirected(["view", str(store)], tmp_path)
+    assert code == 1
+    lines = err.splitlines()
+    assert len(lines) == 2, err
+    assert lines[0].startswith(f"Warning: Store '{store}' root has missing or invalid AnnData attrs")
+    assert lines[1].startswith("Error:")
+    assert not re.search(r"\.py:\d+: \w*Warning", err)
+
+
+def test_a_warning_is_escaped_and_main_puts_back_pythons_own_display(monkeypatch, capsys):
+    """F185: the warning's message is escaped as any other message is, and
+    `main` leaves `warnings.showwarning` as it found it, for an embedding
+    caller."""
+    import warnings
+
+    from adata.util.markup import visible
+
+    message = "kept [red]as is[/] " + STEERING
+    before = warnings.showwarning
+
+    def run(**_):
+        warnings.warn(message, UserWarning)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(cli, "app", run)
+    with pytest.raises(SystemExit):
+        cli.main(["view", "x.h5ad"])
+    assert warnings.showwarning is before
+    err = capsys.readouterr().err
+    assert err == f"Warning: {visible(message)}\n"

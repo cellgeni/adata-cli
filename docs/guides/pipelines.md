@@ -187,9 +187,18 @@ to stderr, so `adata export dataframe in.h5ad obs > obs.csv` is clean, and
 `2> adata.log` keeps the log. Written to a file or a pipe rather than a
 terminal, neither stream holds colour codes or a spinner, and a refusal or
 failure (exit code 1) is one line however long, so `grep '^Error:'
-adata.log` finds it whole. A usage error (exit code 2) is the argument
-parser's own message, in a box. An export piped to a reader that stops early,
-such as `head`, ends quietly with exit code 0.
+adata.log` finds it whole. A warning is one line too, starting `Warning:`,
+Python's own warnings included. A usage error (exit code 2) is the argument
+parser's own message, in a box. Any command piped to a reader that stops
+early, such as `head`, ends quietly with exit code 0, so this passes under
+`set -o pipefail`:
+
+```bash
+adata ls data.h5ad -1 | head -1
+```
+
+A name from a store that holds a control character prints it as an escape
+(`\n`, `\x1b`), so `ls -1` gives exactly one path a line.
 
 ## Zarr v2 and v3
 

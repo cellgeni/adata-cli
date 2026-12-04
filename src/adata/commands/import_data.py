@@ -19,10 +19,11 @@ from rich.console import Console
 
 from adata.formats.array import IMPORT_CHUNK_ELEMENTS, import_npy
 from adata.formats.dataframe import import_dataframe
-from adata.formats.image import import_image
+from adata.formats.image import image_shape, image_target, import_image
 from adata.formats.json_data import import_json
 from adata.formats.mtx import read_header
 from adata.formats.sparse import import_mtx
+from adata.formats.table import scan_table
 from adata.formats.validate import check_target, validate_dimensions
 from adata.storage import (
     check_zarr_contents,
@@ -44,21 +45,25 @@ EXTENSION_FORMAT = {
 }
 
 
-def _copy_source(
-    file: Path, temp: Path, output: Path, inplace: bool, console: Console
-) -> None:
-    """Copy `file` to `temp`, converting it if `output` is the other backend."""
+def _copy_source(file: Path, temp: Path, output: Path, inplace: bool) -> Optional[str]:
+    """Copy `file` to `temp`, converting it if `output` is the other backend.
+
+    Returns what to say about the copy once the import has succeeded, or
+    None for nothing: said straight away, `Copied in.h5ad → out.h5ad`
+    stood above the error of an import that then failed, for an output
+    that never appeared.
+    """
     src_backend = detect_backend(file)
     dst_backend = detect_backend(temp)
     if src_backend == dst_backend:
         copy_path(file, temp)
-        if not inplace:
-            console.print(f"[dim]Copied {literal(str(file))} → {literal(str(output))}[/]")
-        return
+        if inplace:
+            return None
+        return f"[dim]Copied {literal(str(file))} → {literal(str(output))}[/]"
 
     with open_store(file, "r") as src_store, open_store(temp, "w") as dst_store:
         copy_store_contents(src_store.root, dst_store.root)
-    console.print(
+    return (
         f"[dim]Converted {literal(str(file))} ({src_backend}) → {literal(str(output))} ({dst_backend})[/]"
     )
 
@@ -88,20 +93,44 @@ def _source_root(file: Path) -> Iterator[Any]:
         yield handle
 
 
-def _precheck(file: Path, obj: str, input_file: Path, kind: str) -> None:
-    """The refusals an import makes from its input's header, made first.
+def _precheck(
+    file: Path,
+    obj: str,
+    input_file: Path,
+    kind: str,
+    *,
+    index_column: Optional[str] = None,
+) -> None:
+    """The refusals an import makes of its target and its input's shape,
+    made first.
 
-    Against the source, before it is copied: a matrix of the wrong shape
-    used to be found only after a copy of the whole store, which can take
-    as long, and as much room, as the store is large. The same checks, in
-    the same order, as the import itself, so the message is the same.
+    Against the source, before it is copied: a target the layout forbids,
+    or an input of the wrong shape, used to be found only after a copy of
+    the whole store, which can take as long, and as much room, as the store
+    is large. `kind` is the subcommand: "array", "sparse", "dataframe",
+    "dict" or "image". The shape is read as the import reads it: from a
+    .npy's, an MTX's or an image's header, and from a CSV's rows, in a scan
+    of its own (`index_column` is the import's), since a CSV has no header
+    that counts them. The target and the shape are checked with the
+    import's own functions, in its order, so the message is the same; the
+    rest of what the input holds (a JSON value, a CSV's column names) is
+    checked by the import itself.
     """
-    obj = check_target(obj, kind)
-    if kind == "sparse":
-        header = read_header(input_file)
-        shape: Optional[Tuple[int, ...]] = (header.n_rows, header.n_cols)
+    shape: Optional[Tuple[int, ...]]
+    if kind == "image":
+        obj = image_target(obj)
+        shape = image_shape(input_file)
     else:
-        shape = _npy_shape(input_file)
+        obj = check_target(obj, kind)
+        if kind == "sparse":
+            header = read_header(input_file)
+            shape = (header.n_rows, header.n_cols)
+        elif kind == "array":
+            shape = _npy_shape(input_file)
+        elif kind == "dataframe":
+            shape = (scan_table(input_file, index=index_column, distinct=False).n_rows,)
+        else:  # dict: a JSON value sets no axis's length
+            shape = None
     if shape is None:
         return
     with _source_root(file) as root:
@@ -118,27 +147,31 @@ def import_into(
     input_file: Optional[Path] = None,
     obj: Optional[str] = None,
     kind: Optional[str] = None,
+    index_column: Optional[str] = None,
     space_check: bool = True,
 ) -> Path:
     """Copy `file`, call `write` on the copy's path, and move it into place.
 
     The destination is `output`, or with `inplace` the source itself.
-    `kind` ("array" for a .npy, "sparse" for an MTX) has `obj`'s shape
-    checked against the source from `input_file`'s header before anything
-    is copied. Returns the path written.
+    `kind` names the subcommand (see `_precheck`), which has `obj` checked,
+    and its shape checked against the source from `input_file`, before
+    anything is copied; `index_column` is a CSV's, as the import reads it.
+    Returns the path written.
     """
     others = [input_file] if input_file is not None else []
     target = output_target(file, output, inplace, others=others)
     if kind is not None and obj is not None and input_file is not None:
-        _precheck(file, obj, input_file, kind)
+        _precheck(file, obj, input_file, kind, index_column=index_column)
     with staged_outputs([target]) as (temp,):
         check_free_space(
             target,
             lambda: disk_size(file) + (disk_size(input_file) if input_file else 0),
             check=space_check,
         )
-        _copy_source(file, temp, target, inplace, console)
+        copied = _copy_source(file, temp, target, inplace)
         write(temp)
+    if copied:
+        console.print(copied)
     return target
 
 
@@ -179,7 +212,8 @@ def import_object(
     import_into(
         file, output_file, inplace, write, console,
         input_file=input_file, obj=obj,
-        kind={"npy": "array", "mtx": "sparse"}.get(fmt),
+        kind={"npy": "array", "mtx": "sparse", "csv": "dataframe", "json": "dict"}[fmt],
+        index_column=index_column,
     )
 
 

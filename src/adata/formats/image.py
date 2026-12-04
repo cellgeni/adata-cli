@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence, Tuple
 
 import numpy as np
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 from rich.console import Console
 
 from adata.elements.write import write_dense, write_mapping
@@ -19,6 +19,43 @@ from adata.util.path import norm_path
 #: Formats Pillow writes a channel of 16 bits to (mode "I;16"), for an
 #: image of one channel; a colour image it writes with 8 bits a channel.
 SIXTEEN_BIT = frozenset({"PNG", "TIFF"})
+
+#: The formats `import image` reads, as Pillow names them: the ones its
+#: help and the docs name. An image is untrusted input, and Pillow left to
+#: itself picks a decoder from the file's first bytes, whatever its name,
+#: among all of its plugins, some of which hand the file to another program.
+IMPORT_FORMATS = ("PNG", "JPEG", "TIFF")
+
+
+def open_image(path: Path, formats: Sequence[str] = IMPORT_FORMATS) -> Image.Image:
+    """`path` opened by Pillow as one of `formats` and no other, its header
+    read and its pixels not yet decoded; anything else is refused."""
+    try:
+        return Image.open(path, formats=list(formats))
+    except UnidentifiedImageError:
+        names = ", ".join(formats[:-1]) + (" or " if len(formats) > 1 else "") + formats[-1]
+        raise ValueError(f"{Path(path).name} is not a {names} image.") from None
+
+
+def image_shape(path: Path) -> Tuple[int, ...]:
+    """The shape `import_image` gives the pixels of `path`, read from its
+    header alone: (H, W) for one band, (H, W, C) for more, as numpy has it."""
+    with open_image(path) as image:
+        bands = len(image.getbands())
+        return (image.height, image.width) + ((bands,) if bands > 1 else ())
+
+
+def image_target(obj: str) -> str:
+    """`obj` normalised, once it is known that an image may be written
+    there; before the image is opened, as is every check of the path."""
+    obj = norm_path(obj)
+    if obj in DATAFRAME_PATHS:
+        raise ValueError(
+            f"'{obj}' must hold a dataframe; writing an image there would "
+            "corrupt the store. Images belong somewhere unstructured, such as "
+            "'uns/spatial/hires'."
+        )
+    return check_target(obj, "array")
 
 
 def export_image(
@@ -123,20 +160,14 @@ def import_image(root: Any, obj: str, input_file: Path, console: Console) -> Non
 
     Kept as raw pixels (H, W) or (H, W, C) with no encoding beyond `array`,
     which is how spatial tooling stores tissue images under uns/spatial.
+    The file is read only as one of `IMPORT_FORMATS`.
     """
-    obj = norm_path(obj)
-    arr = np.asarray(Image.open(input_file))
+    obj = image_target(obj)
+    with open_image(input_file) as image:
+        arr = np.asarray(image)
 
     if arr.ndim not in (2, 3):
         raise ValueError(f"Expected a 2D or 3D image; got shape {arr.shape}.")
-
-    if obj in DATAFRAME_PATHS:
-        raise ValueError(
-            f"'{obj}' must hold a dataframe; writing an image there would "
-            "corrupt the store. Images belong somewhere unstructured, such as "
-            "'uns/spatial/hires'."
-        )
-    obj = check_target(obj, "array")
 
     # An image's height is not an axis, so a path that implies one is almost
     # certainly a mistake -- but check it rather than assume.

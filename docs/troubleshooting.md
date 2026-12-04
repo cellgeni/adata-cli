@@ -188,6 +188,12 @@ and `var` are dataframes, and `obsm`, `layers` or `uns` hold one element per
 key. Name the entry instead, such as `obsm/X_pca` or `uns/params`, or use
 `import dataframe` for a table. See [Commands](reference/commands.md#import).
 
+### `tissue.png is not a PNG, JPEG or TIFF image.`
+
+`import image` reads those three formats, by what the file holds rather
+than by its name. Convert the image to one of them first, or keep it
+outside the store.
+
 ### `Cannot subset obsm/ragged: it is a group encoded as awkward-array, which subset cannot narrow.`
 
 `subset` and `split` narrow every element to the rows kept, and this one
@@ -237,6 +243,12 @@ Ranger 3 output have bins or spots only; leave `--cells` out.
 
 The GeoJSON was cut short, usually by a copy that did not finish. Copy it
 again from the Space Ranger output.
+
+### `spatial/tissue_hires_image.png is not a PNG image, as Space Ranger writes them; --no-images converts the folder without the images.`
+
+The tissue images are read only as PNG. The file was replaced, or saved in
+another format under the PNG's name. Put Space Ranger's own image back, or
+convert with `--no-images`.
 
 ### `This matrix holds 2 libraries (A1, B1), as spaceranger aggr writes`
 
@@ -442,7 +454,9 @@ Imports keep Cell Ranger's integer counts, where scanpy makes them float32.
 
 ## Warnings worth reading
 
-Warnings go to stderr and do not change the exit code.
+Warnings go to stderr, one line each starting `Warning:`, and do not change
+the exit code. That holds for a warning from Python or a library too, which
+is printed without the source file and line Python adds.
 
 | Warning | Meaning |
 |---|---|

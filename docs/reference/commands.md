@@ -17,6 +17,13 @@ adata export dataframe data.h5ad obs 2>/dev/null | head
 adata ls data.h5ad -1 | grep spatial
 ```
 
+A command whose reader stops early (`| head`) ends quietly, with exit code
+0. Names from a store print as the store spells them, but for control
+characters (a newline, a tab, an escape), which print as escapes such as
+`\n` and `\x1b`: a name cannot break a line, or reach the terminal as a
+command. A warning is one line on stderr starting `Warning:`, Python's own
+warnings included.
+
 Run `adata <command> --help` for the authoritative flag list. Each format
 `convert` reads or writes has its own page under [Formats](formats/index.md).
 
@@ -72,7 +79,7 @@ adata ls data.h5ad -1 | grep spatial  # bare paths, for piping
 |---|---|
 | `--depth N`, `-d` | Maximum depth to descend |
 | `--long`, `-l` | Show each entry's type, shape, dtype and encoding |
-| `-1`, `--plain` | One bare path per line, with no tree, for piping |
+| `-1`, `--plain` | One bare path per line, with no tree, for piping; a control character in a name is written as an escape (`\n`, `\x1b`), so every line is one path |
 
 ## `subset`
 
@@ -479,7 +486,7 @@ Omit `--output` to write to stdout; `export image` writes PNG there, and
 otherwise takes its format from the output's extension. `export dataframe`,
 `export array` and `export sparse` stream in chunks, to a file or to stdout
 alike. An export whose reader stops early (`| head`) ends quietly, with exit
-code 0.
+code 0, as every command does.
 
 `export dataframe` checks `--columns` before it writes anything, and ends
 each line in `\n` alone. On `export dataframe` and `export sparse`,
@@ -549,9 +556,12 @@ adata import image     data.h5ad uns/spatial/hires tissue.png --inplace
 | `--chunk`, `-C` | `array` | Elements a block (below) |
 
 Dimensions are validated against the existing obs/var where the path implies
-an axis. For `array` and `sparse` that is done from the file's header,
-before the store is copied, so a matrix of the wrong shape is refused at
-once rather than after a copy of a large store.
+an axis. Every subcommand checks its target, and the input's shape, before
+the store is copied, so a target the layout forbids or an input of the
+wrong shape is refused at once rather than after a copy of a large store.
+The shape is read from the header of a `.npy`, an MTX file or an image, and
+from a CSV's rows, which takes a pass over the CSV of its own. What a JSON
+file holds is checked as it is written.
 
 An element of a kind the AnnData layout does not allow where it would go is
 refused before anything is written, since anndata could not then read the
@@ -601,6 +611,10 @@ mixes types, or is ragged, is kept as its JSON text. A key holding `null` is
 left out, with a warning, as anndata 0.8 to 0.11 leave out `None`: they
 cannot read the `null` encoding, and would refuse the whole store. A whole
 number past 64 bits is refused.
+
+For `image`: PNG, JPEG and TIFF files are read, told apart by what they
+hold rather than by their names; a file of any other format is refused.
+The pixels are kept as the file holds them, (H, W) or (H, W, C).
 
 Names, of a CSV's columns or a JSON object's keys, may not be empty, `.` or
 `..`, hold `/`, or be one of Zarr's metadata files (`.zarray`, `.zattrs`,
