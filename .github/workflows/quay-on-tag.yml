@@ -1,9 +1,9 @@
 name: Build & Push Docker image (tag)
 
-# Called by publish.yml once a tag has passed the suite, matched
-# pyproject.toml and reached PyPI; nothing triggers it on its own. Up to
-# 0.17.4 it ran on every tag by itself, so a tag whose tests failed, or that
-# named the wrong version, still pushed an image and moved :latest.
+# Called by publish.yml once a tag has passed publish.yml's checks and the
+# suite and reached PyPI; nothing triggers it on its own. Up to 0.17.4 it
+# ran on every tag by itself, so a tag whose tests failed, or that named the
+# wrong version, still pushed an image and moved :latest.
 on:
   workflow_call:
     inputs:
@@ -23,6 +23,11 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Quay's credentials are secrets of this environment, which the
+    # repository's settings limit to release tags. publish.yml passes them
+    # by name: a called workflow gets an environment's secret only that way,
+    # and the environment's value wins over a repository secret's.
+    environment: quay
     permissions:
       contents: read
 
