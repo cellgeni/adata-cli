@@ -378,6 +378,33 @@ def _big(path: Path, n: int = 600_000, chunks=(30_001,)) -> np.ndarray:
     return values
 
 
+@pytest.mark.skipif(not hasattr(os, "O_DIRECT"), reason="no O_DIRECT here (macOS)")
+def test_on_linux_requests_go_past_the_page_cache(tmp_path, monkeypatch):
+    """What CI's Linux runners check: aligned requests are read with
+    O_DIRECT, and give what h5py gives."""
+    path = tmp_path / "a.h5"
+    values = _big(path)
+    probe = rawio._open_direct(str(path))
+    if probe is None:
+        pytest.skip(f"{tmp_path} refuses O_DIRECT")
+    os.close(probe)
+    real = os.preadv
+    used = []
+
+    def preadv(fd, buffers, offset):
+        used.append(fd)
+        return real(fd, buffers, offset)
+
+    monkeypatch.setattr(rawio.os, "preadv", preadv)
+    with direct(path) as handle:
+        source = handle._adata_engine.source
+        assert source.direct
+        same(handle["c"][5:599_000], values[5:599_000])
+        same(handle["k"][5:599_000], values[5:599_000])
+        assert source.direct, "the filesystem refused O_DIRECT on read"
+        assert used.count(source.direct_fd) >= 2
+
+
 def test_without_o_direct_the_reader_reads_through_the_page_cache(tmp_path, monkeypatch):
     values = _big(tmp_path / "a.h5")
     monkeypatch.delattr(os, "O_DIRECT", raising=False)
