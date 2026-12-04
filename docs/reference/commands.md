@@ -743,7 +743,9 @@ the same either way. It is opt-in until it has been measured on the farm;
 Its memory is one budget for the run, `ADATA_IO_BUFFER`: 256M by default,
 or 128M on NFS, given in bytes or with `K`, `M` or `G` (at least `1M`).
 Reads in flight, chunks waiting to be put in place, and the next block read
-ahead all fit in it together, whatever the size of the input. The block a
+ahead all fit in it together, whatever the size of the input; where each
+chunk lies takes at most 64 MiB more, for every input together (a dataset
+that would need more is read by h5py). The block a
 command asks for is on top, as with h5py; while the reader is on, a block
 of a sparse matrix holds at least half the buffer, so that each keeps its
 requests in flight. A command that reads through it says so once, on

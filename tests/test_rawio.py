@@ -144,6 +144,75 @@ def test_chunks_stored_out_of_order_are_put_in_place(tmp_path):
     check_slices(path, "v")
 
 
+def test_a_chunk_map_holds_runs_of_the_file_not_every_possible_chunk(tmp_path):
+    """The map held an int64 for every chunk a dataset could have, written
+    or not: 8 GB for a (10**12,) dataset in chunks of 1,000, to read a
+    few rows of it."""
+    path = tmp_path / "a.h5"
+    with h5py.File(path, "w") as f:
+        huge = f.create_dataset("huge", shape=(10**12,), dtype="f4", chunks=(1000,), fillvalue=2)
+        huge[5_000_000_000 : 5_000_002_500] = 7
+        f.create_dataset("v", data=np.arange(400_000, dtype="i4"), chunks=(1000,))
+    with h5py.File(path, "r") as ref, direct(path) as handle:
+        cmap = handle._adata_engine.chunk_map(handle["huge"])
+        assert cmap.runs.nbytes <= 2 * rawio.RUN_BYTES
+        for a, b in ((0, 10), (4_999_999_000, 5_000_003_000), (10**12 - 5, 10**12)):
+            same(handle["huge"][a:b], ref["huge"][a:b])
+        # 400 chunks written in order: a handful of runs, not 400.
+        cmap = handle._adata_engine.chunk_map(handle["v"])
+        assert len(cmap.runs) < 40
+        check_slices(path, "v")
+    assert rawio._MAPS["bytes"] == 0
+
+
+def test_a_dataset_whose_chunk_map_would_not_fit_is_left_to_h5py(tmp_path, monkeypatch):
+    path = tmp_path / "a.h5"
+    with h5py.File(path, "w") as f:
+        v = f.create_dataset("v", shape=(10000,), dtype="i4", chunks=(1000,))
+        for k in range(9, -1, -1):  # ten runs of one chunk
+            v[k * 1000 : (k + 1) * 1000] = np.arange(k * 1000, (k + 1) * 1000)
+        f.create_dataset("w", data=np.arange(10000, dtype="i4"), chunks=(1000,))
+    monkeypatch.setattr(rawio, "MAP_BYTES", 5 * rawio.RUN_BYTES)
+    with h5py.File(path, "r") as ref, direct(path) as handle:
+        engine = handle._adata_engine
+        assert engine.chunk_map(handle["v"]) is None
+        same(handle["v"][3:9000], ref["v"][3:9000])
+        assert engine.chunk_map(handle["w"]) is not None
+        assert rawio._MAPS["bytes"] == engine.chunk_map(handle["w"]).runs.nbytes
+    assert rawio._MAPS["bytes"] == 0
+
+
+@pytest.mark.parametrize("layout", ["tiles", "reversed"])
+def test_a_chunk_larger_than_a_request_is_read_in_parts(tmp_path, monkeypatch, layout):
+    """A chunk was read whole into one buffer: with a 1 MiB buffer and 2 MiB
+    chunks, each buffer was 2 MiB while the budget counted 512 KiB."""
+    path = tmp_path / "a.h5"
+    values = np.arange(2000 * 1500, dtype="f8").reshape(2000, 1500)
+    with h5py.File(path, "w") as f:
+        if layout == "tiles":
+            f.create_dataset("m", data=values, chunks=(512, 512))
+        else:
+            m = f.create_dataset("m", shape=(2000, 1500), dtype="f8", chunks=(200, 1500))
+            for k in range(9, -1, -1):
+                m[k * 200 : (k + 1) * 200] = values[k * 200 : (k + 1) * 200]
+    monkeypatch.setenv("ADATA_IO_BUFFER", "1M")
+    sizes, asked = [], []
+    real_aligned, real_request = rawio._aligned, rawio._read_request
+    monkeypatch.setattr(rawio, "_aligned", lambda n: sizes.append(n) or real_aligned(n))
+    monkeypatch.setattr(
+        rawio, "_read_request", lambda source, view, *a: asked.append(view.nbytes)
+        or real_request(source, view, *a)
+    )
+    with h5py.File(path, "r") as ref, direct(path) as handle:
+        assert handle._adata_engine.profile.request_bytes == 512 * KiB
+        same(handle["m"][10:12], ref["m"][10:12])
+        # Two rows of three tiles, not three 2 MiB tiles.
+        assert sum(asked) <= 3 * 2 * 512 * 8 + 6 * rawio.ALIGN or layout != "tiles"
+        for a, b in ((0, 2000), (37, 1203), (1999, 2000), (400, 401)):
+            same(handle["m"][a:b], ref["m"][a:b])
+    assert sizes and max(sizes) <= 512 * KiB
+
+
 def test_values_at_an_unaligned_file_offset_come_back_aligned(tmp_path):
     """HDF5 put this dataset at byte 2051; numpy, and what it hands arrays
     to, expects float64 on an 8-byte boundary."""
@@ -526,8 +595,12 @@ def test_an_error_placing_a_chunk_reaches_the_caller(tmp_path, monkeypatch):
         f.create_dataset("m", data=np.ones((1000, 50)), chunks=(100, 10))
     with direct(path) as handle:
         cmap = handle._adata_engine.chunk_map(handle["m"])
-        monkeypatch.setattr(cmap, "chunks", (100, 11))  # tiles no longer fit
-        with pytest.raises(ValueError):
+
+        def broken(*args):
+            raise ValueError("could not place it")
+
+        monkeypatch.setattr(cmap, "_put", broken)
+        with pytest.raises(ValueError, match="could not place it"):
             handle["m"][0:1000]
     assert rawio._BUDGET.used == 0
 

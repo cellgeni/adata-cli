@@ -3139,8 +3139,9 @@ def test_a_block_read_directly_is_asked_for_in_whole_requests(tmp_path, monkeypa
     that are one run of the file (sparse `data` and `indices`) take at most
     ceil((block + 2 chunks) / request). Anything else -- tiles narrower than
     the matrix, chunks with HDF5's index between them -- is read in pieces
-    of whole chunks, each over `request - chunk - GAP_BYTES` bytes but the
-    last, within the file span of the block's chunks."""
+    of the rows each chunk holds, each over `request - chunk - GAP_BYTES`
+    bytes (less two pages of alignment) but the last, within the file span
+    of the block's chunks."""
     import math
     import threading
 
@@ -3185,13 +3186,15 @@ def test_a_block_read_directly_is_asked_for_in_whole_requests(tmp_path, monkeypa
         chunk = 0 if cmap.contiguous else cmap.chunk_bytes
         if not cmap.contiguous:
             height = cmap.chunks[0]
-            at = cmap.addr[start // height : (stop - 1) // height + 1].reshape(-1)
+            at = cmap.addresses(start // height * cmap.across,
+                                ((stop - 1) // height + 1) * cmap.across)
             one_run = cmap.full_width and (np.diff(at) == chunk).all()
         if cmap.contiguous or one_run:
             bound = math.ceil((nbytes + 2 * chunk) / step)
         else:
             span = int(at.max()) + chunk - int(at.min())
-            bound = math.ceil(span / (step - chunk - rawio.GAP_BYTES))
+            piece = step - 2 * rawio.ALIGN - chunk - rawio.GAP_BYTES
+            bound = math.ceil(span / piece)
         assert made <= bound, (
             f"{cmap.name}[{start}:{stop}]: {nbytes} bytes in {made} requests, "
             f"more than {bound} of {step} bytes"

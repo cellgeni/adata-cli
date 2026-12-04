@@ -15,9 +15,10 @@ them: a dtype of kind `b`, `i`, `u` or `f` whose file type is the one numpy
 would write (big-endian included), no filters, contiguous or chunked, one or
 two dimensions, in a file opened `"r"` with HDF5's default driver and no
 userblock. The file positions of its chunks are mapped once per dataset
-(`ChunkMap`, from `chunk_iter` or `get_offset`); a chunk never written reads
-as the dataset's fill value. Anything else raises `Unsupported`, and h5py
-reads it as before.
+(`ChunkMap`, from `chunk_iter` or `get_offset`), as runs of chunks that lie
+one after another in the file, within `MAP_BYTES` for every open file
+together; a chunk never written reads as the dataset's fill value.
+Anything else raises `Unsupported`, and h5py reads it as before.
 
 How it reads
 ------------
@@ -29,7 +30,8 @@ rows lie in are coalesced into runs of adjacent file bytes, the runs cut into
 offsets and lengths aligned to 4 KiB, as O_DIRECT needs. Where the rows are
 one run in order (a contiguous dataset, a 1-D chunked one written in order,
 a 2-D one chunked across its full width), the buffer is the result and
-nothing is copied; otherwise each chunk is copied into place as its bytes
+nothing is copied; otherwise the rows of each chunk the block holds are
+read in segments of at most a request, and copied into place as they
 arrive. Without O_DIRECT (macOS, or a filesystem that refuses it) the same
 requests go through the page cache.
 
@@ -38,8 +40,9 @@ Memory
 The reader's own memory is one fixed budget for the process,
 `buffer_bytes` (256 MiB on Lustre, `ADATA_IO_BUFFER` to change it): reads in
 flight, chunks waiting to be copied into place, and read-ahead waiting to be
-used, together, whatever the size of the input. The block a command asked
-for is on top of it, as it is with h5py.
+used, together, whatever the size of the input; no buffer of its own is
+larger than a request. The chunk maps are apart, within `MAP_BYTES`. The
+block a command asked for is on top of both, as it is with h5py.
 
 Read-ahead
 ----------
@@ -86,6 +89,17 @@ MIN_BUFFER_BYTES = 1 * MiB
 #: 2-D dataset) after every few dozen chunks; on Lustre another request
 #: costs far more than reading past one.
 GAP_BYTES = 256 * 1024
+
+#: The most bytes the chunk maps of every open file hold together. A map
+#: keeps one run (`RUN_BYTES`) for each stretch of chunks that lie one
+#: after another in the file, so what it holds follows how the file was
+#: written, not how large the dataset is: a dataset written in order is a
+#: few runs, one of chunks never written none. A dataset whose map would
+#: not fit is left to h5py.
+MAP_BYTES = 64 * 1024 * 1024
+RUN_BYTES = 24
+_MAPS = {"bytes": 0}
+_MAP_LOCK = threading.Lock()
 
 #: Threads that run read-ahead. Each waits on the I/O pool, so they are
 #: kept apart from it: an I/O thread never waits on another.
@@ -570,32 +584,95 @@ class ChunkMap:
             raise Unsupported("compact or virtual layout")
 
     def _map_chunks(self, ds: h5py.Dataset) -> None:
+        """Runs of chunks adjacent in the file: `(first, address, count)`,
+        `first` a chunk's index in the grid read row by row."""
         chunks = tuple(int(c) for c in ds.chunks)
         grid = tuple(-(-n // c) for n, c in zip(self.shape, chunks))
         chunk_bytes = _prod(chunks) * self.itemsize
-        addr = np.full(grid, -1, dtype=np.int64)
-        odd: List[Any] = []
+        across = grid[1] if len(grid) > 1 else 1
+        with _MAP_LOCK:
+            room = (MAP_BYTES - _MAPS["bytes"]) // RUN_BYTES
+        runs = np.empty((min(max(room, 1), 1024), 3), dtype=np.int64)
+        state = {"n": 0, "first": -1, "at": -1, "count": 0, "refused": None}
 
-        def visit(info: Any) -> None:
+        def flush() -> bool:
+            n = state["n"]
+            if state["count"] == 0:
+                return True
+            if n >= room:
+                state["refused"] = "its chunk map would not fit in MAP_BYTES"
+                return False
+            nonlocal runs
+            if n == runs.shape[0]:
+                runs = np.concatenate([runs, np.empty_like(runs)])[: min(2 * n, room)]
+            runs[n] = (state["first"], state["at"], state["count"])
+            state["n"] = n + 1
+            return True
+
+        def visit(info: Any) -> Optional[bool]:
             if info.size != chunk_bytes or info.filter_mask:
-                odd.append(info)
-                return
+                state["refused"] = "a chunk of an unexpected size"
+                return True
             index = tuple(o // c for o, c in zip(info.chunk_offset, chunks))
-            if all(i < g for i, g in zip(index, grid)):
-                addr[index] = info.byte_offset
+            if not all(i < g for i, g in zip(index, grid)):
+                return None  # beyond the dataset's extent
+            linear = index[0] * across + (index[1] if len(index) > 1 else 0)
+            count = state["count"]
+            if (
+                count
+                and linear == state["first"] + count
+                and info.byte_offset == state["at"] + count * chunk_bytes
+            ):
+                state["count"] = count + 1
+                return None
+            if not flush():
+                return True
+            state.update(first=linear, at=info.byte_offset, count=1)
+            return None
 
-        if addr.size:
+        if all(grid):
             ds.id.chunk_iter(visit)
-        if odd:
-            raise Unsupported("a chunk of an unexpected size")
+        if state["refused"] is None:
+            flush()
+        if state["refused"] is not None:
+            raise Unsupported(state["refused"])
+        runs = runs[: state["n"]]
+        runs = runs[np.argsort(runs[:, 0], kind="stable")].copy()
+        with _MAP_LOCK:
+            if _MAPS["bytes"] + runs.nbytes > MAP_BYTES:
+                raise Unsupported("its chunk map would not fit in MAP_BYTES")
+            _MAPS["bytes"] += runs.nbytes
+        self.map_bytes = runs.nbytes
+        self.runs = runs
         self.chunks = chunks
         self.grid = grid
+        self.across = across
         self.chunk_bytes = chunk_bytes
-        self.addr = addr
         self.fill = ds.fillvalue
         # Rows run on from one chunk into the next only where a chunk is
         # the full width of the array.
         self.full_width = len(chunks) == 1 or chunks[1] == self.shape[1]
+
+    def addresses(self, first: int, last: int) -> np.ndarray:
+        """The file address of each chunk `first` to `last - 1`, in the
+        grid read row by row; -1 for one never written."""
+        out = np.full(max(0, last - first), -1, dtype=np.int64)
+        if not self.runs.size or last <= first:
+            return out
+        starts = self.runs[:, 0]
+        i0 = max(0, int(np.searchsorted(starts, first, side="right")) - 1)
+        i1 = int(np.searchsorted(starts, last, side="left"))
+        for begin, at, count in self.runs[i0:i1].tolist():
+            lo, hi = max(begin, first), min(begin + count, last)
+            if hi > lo:
+                out[lo - first : hi - first] = at + (np.arange(lo, hi) - begin) * self.chunk_bytes
+        return out
+
+    def release(self) -> None:
+        """Give the map's bytes back to `MAP_BYTES`."""
+        with _MAP_LOCK:
+            _MAPS["bytes"] -= getattr(self, "map_bytes", 0)
+        self.map_bytes = 0
 
     def result_bytes(self, start: int, stop: int) -> int:
         return max(0, stop - start) * self.row_bytes
@@ -612,7 +689,7 @@ class ChunkMap:
         height = self.chunks[0]
         k0, k1 = start // height, (stop - 1) // height
         if self.full_width:
-            run = self.addr[k0 : k1 + 1].reshape(-1)
+            run = self.addresses(k0, k1 + 1)
             if (run >= 0).all() and (run.size == 1 or (np.diff(run) == self.chunk_bytes).all()):
                 row_bytes = self.chunks[1] * self.itemsize if len(self.chunks) > 1 else self.itemsize
                 begin = int(run[0]) + (start - k0 * height) * row_bytes
@@ -628,65 +705,97 @@ class ChunkMap:
         return values if values.flags.aligned else values.copy()
 
     def _assemble(self, start: int, stop: int, shape: tuple, k0: int, k1: int) -> np.ndarray:
-        """Rows from chunks out of order, or tiles: each chunk copied into
-        place as its bytes arrive."""
+        """Rows from chunks out of order, or tiles: each chunk's part copied
+        into place as its bytes arrive.
+
+        Only the rows of each chunk that the block holds are read, a
+        contiguous stretch of it, in segments of at most a request, and
+        segments near each other in the file are read together. No buffer
+        is larger than a request, whatever the size of a chunk, so what
+        the budget counts is what is held.
+        """
         out = np.empty(shape, dtype=self.dtype)
         height = self.chunks[0]
-        width = self.chunks[1] if len(self.chunks) > 1 else None
-        block = self.addr[k0 : k1 + 1]
-        if block.ndim == 1:
-            block = block[:, None]
-
-        def region(kr: int, kc: int) -> Tuple[tuple, tuple]:
-            lo, hi = max(start, kr * height), min(stop, (kr + 1) * height)
-            rows_out = slice(lo - start, hi - start)
-            rows_tile = slice(lo - kr * height, hi - kr * height)
-            if width is None:
-                return (rows_out,), (rows_tile,)
-            left = kc * width
-            right = min(self.shape[1], left + width)
-            return (rows_out, slice(left, right)), (rows_tile, slice(0, right - left))
-
-        chunks = []
+        width = self.chunks[1] if len(self.chunks) > 1 else 1
+        span = self.engine.profile.request_bytes - 2 * ALIGN
+        most = max(1, span // self.itemsize)  # elements a segment
+        block = self.addresses(k0 * self.across, (k1 + 1) * self.across).reshape(-1, self.across)
+        segments = []
         for (i, kc), where in np.ndenumerate(block):
             kr = k0 + i
+            lo, hi = max(start, kr * height), min(stop, (kr + 1) * height)
             if where < 0:
-                out[region(kr, kc)[0]] = self.fill
-            else:
-                chunks.append((int(where), kr, kc))
-        chunks.sort()
-        # Pieces of whole chunks, in file order, of at most a request each
-        # (a chunk larger than a request on its own), reading through any
-        # gap of up to `GAP_BYTES` between one chunk and the next.
-        step = self.engine.profile.request_bytes
+                rows = slice(lo - start, hi - start)
+                if len(self.chunks) == 1:
+                    out[rows] = self.fill
+                else:
+                    out[rows, kc * width : min(self.shape[1], (kc + 1) * width)] = self.fill
+                continue
+            first, last = (lo - kr * height) * width, (hi - kr * height) * width
+            for a in range(first, last, most):
+                b = min(a + most, last)
+                where = int(where)
+                segments.append((where + a * self.itemsize, where + b * self.itemsize, kr, kc, a))
+        segments.sort()
+        # Pieces of segments in file order, spanning at most a request,
+        # reading through any gap of up to `GAP_BYTES` between them.
         pieces: List[List[tuple]] = []
-        for chunk in chunks:
+        for segment in segments:
             piece = pieces[-1] if pieces else None
             if (
                 piece is not None
-                and chunk[0] - (piece[-1][0] + self.chunk_bytes) <= GAP_BYTES
-                and chunk[0] + self.chunk_bytes - piece[0][0] <= step
+                and segment[0] - piece[-1][1] <= GAP_BYTES
+                and segment[1] - piece[0][0] <= span
             ):
-                piece.append(chunk)
+                piece.append(segment)
             else:
-                pieces.append([chunk])
+                pieces.append([segment])
 
         def place(index: int, data: np.ndarray) -> None:
             piece = pieces[index]
-            first = piece[0][0]
-            for where, kr, kc in piece:
-                at = where - first
-                tile = data[at : at + self.chunk_bytes].view(self.dtype).reshape(self.chunks)
-                into, take = region(kr, kc)
-                out[into] = tile[take]
+            origin = piece[0][0]
+            for begin, end, kr, kc, element in piece:
+                values = data[begin - origin : end - origin].view(self.dtype)
+                self._put(out, values, kr, kc, element, start)
 
         if pieces:
             read_runs(
-                self.engine.source,
-                [(p[0][0], p[-1][0] + self.chunk_bytes) for p in pieces],
-                on_run=place,
+                self.engine.source, [(p[0][0], p[-1][1]) for p in pieces], on_run=place
             )
         return out
+
+    def _put(
+        self, out: np.ndarray, values: np.ndarray, kr: int, kc: int, element: int, start: int
+    ) -> None:
+        """Put `values`, a chunk's elements from `element` on in the order
+        they are stored, where they belong in `out`, whose first row is
+        `start`."""
+        height = self.chunks[0]
+        base = kr * height - start
+        if len(self.chunks) == 1:
+            out[base + element : base + element + values.size] = values
+            return
+        width = self.chunks[1]
+        left = kc * width
+        valid = min(self.shape[1], left + width) - left
+        row, column = divmod(element, width)
+        at = 0
+        if column:
+            # The rest of a row a segment before began.
+            part = values[: width - column]
+            hi = min(column + part.size, valid)
+            if hi > column:
+                out[base + row, left + column : left + hi] = part[: hi - column]
+            at, row = part.size, row + 1
+        whole = (values.size - at) // width
+        if whole:
+            tile = values[at : at + whole * width].reshape(whole, width)
+            out[base + row : base + row + whole, left : left + valid] = tile[:, :valid]
+            at, row = at + whole * width, row + whole
+        if at < values.size:
+            part = values[at:]
+            hi = min(part.size, valid)
+            out[base + row, left : left + hi] = part[:hi]
 
 
 class _Stream:
@@ -799,6 +908,9 @@ class Engine:
             wait(list(self.outstanding))
             self.outstanding.clear()
             self.streams.clear()
+            for cmap in self.maps.values():
+                if cmap is not None:
+                    cmap.release()
             self.maps.clear()
         self.source.close()
 
