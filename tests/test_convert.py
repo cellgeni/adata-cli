@@ -289,6 +289,91 @@ def test_converting_onto_the_input_is_refused(tmp_path, backend):
     assert _read(source).shape == (30, 12)
 
 
+def test_an_external_link_is_refused_before_a_sniffer_follows_it(tmp_path):
+    """F166: convert told an input's format before the HDF5 guard ran, and
+    the loom sniffer opened /matrix through its external link: one to a
+    FIFO hung the run for good, where the guard would have refused the
+    link. The guard now runs on every input before anything else opens it.
+    Run as the command, in a process that can be killed if it hangs."""
+    import os
+    import signal
+    import subprocess
+
+    fifo = tmp_path / "pipe.h5"
+    os.mkfifo(fifo)
+    src = tmp_path / "in.loom"
+    with h5py.File(src, "w") as f:
+        f["matrix"] = h5py.ExternalLink(str(fifo), "/m")
+        f.create_group("row_attrs")
+        f.create_group("col_attrs")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "from adata.cli import main; main()",
+         "convert", str(src), "-o", str(tmp_path / "out.h5ad")],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=True,
+    )
+    try:
+        _, err = proc.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        try:  # let go of a reader still waiting on the FIFO
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+        proc.wait()
+        pytest.fail("convert hung opening the FIFO an external link names")
+    assert proc.returncode == 1, err
+    assert "/matrix is an external link into another file" in " ".join(err.split())
+    assert not (tmp_path / "out.h5ad").exists()
+
+
+def _folder_source(kind: str, tmp_path: Path) -> Path:
+    """A folder of outputs as the tool that writes it lays it out."""
+    from tests import conftest
+
+    if kind == "visium":
+        return conftest.write_visium_outs(tmp_path / "run").outs
+    if kind == "xenium":
+        return conftest.write_xenium_bundle(tmp_path / "xenium").bundle
+    if kind == "parse":
+        return conftest.write_parse_run(tmp_path / "parse").root
+    counts = np.random.default_rng(0).poisson(1.0, (20, 5))
+    return conftest.write_10x_mtx(
+        tmp_path / "mtx", counts, barcodes=[f"c{i}-1" for i in range(20)],
+        ids=[f"g{i}" for i in range(5)], names=[f"G{i}" for i in range(5)],
+    )
+
+
+@pytest.mark.parametrize("kind", ["visium", "xenium", "10x-mtx", "parse"])
+def test_a_folder_source_is_checked_for_free_space(tmp_path, kind, monkeypatch):
+    """F168: the free-space check ran only for a file or a Zarr source, so
+    a Space Ranger outs/, a Xenium bundle, an MTX folder or a Parse run
+    converted to .h5ad was written however little room the disk had, where
+    a full disk can abort the HDF5 library past any cleanup. A folder is
+    measured by the files its conversion reads, its matrix and tables:
+    a BAM beside them, which no conversion reads, is not counted."""
+    from collections import namedtuple
+
+    import adata.util.staging as staging
+
+    folder = _folder_source(kind, tmp_path)
+    (folder / "possorted_genome_bam.bam").write_bytes(bytes(8 << 20))
+    usage = namedtuple("usage", "total used free")
+    out = tmp_path / "out.h5ad"
+
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda p: usage(10**12, 10**12 - 1, 1))
+    result = runner.invoke(app, ["convert", str(folder), "-o", str(out)])
+    assert result.exit_code == 1, _out(result)
+    assert "Not enough free space" in _out(result) and "--no-space-check" in _out(result)
+    assert not out.exists()
+
+    # Room for what is read, not for the BAM.
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda p: usage(10**12, 0, 4 << 20))
+    result = runner.invoke(app, ["convert", str(folder), "-o", str(out)])
+    assert result.exit_code == 0, _out(result)
+    assert _read(out).n_obs > 0
+
+
 def test_a_failure_part_way_leaves_the_old_output_and_no_debris(
     h5ad, tmp_path, monkeypatch
 ):

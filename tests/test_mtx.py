@@ -555,6 +555,24 @@ def test_export_overwrites_an_existing_folder_only_when_asked(cr3, tmp_path):
     )
 
 
+@pytest.mark.parametrize("version", [2, 3])
+def test_a_folder_output_inside_the_zarr_input_is_refused(cr3, tmp_path, version):
+    """F173: an MTX output skipped the output check every store output
+    passes, so `--to 10x-mtx -o in.zarr/mtx --force` wrote matrix.mtx and
+    its tables among the chunks of the store being read, exit 0. The check
+    that refuses an output inside a Zarr input covers a folder of files
+    too."""
+    store = tmp_path / "in.zarr"
+    _ok(cr3, "-o", store, "--zarr-format", str(version))
+    before = sorted(p.relative_to(store).as_posix() for p in store.rglob("*"))
+
+    result = _convert(store, "--to", "10x-mtx", "-o", store / "mtx", "--force")
+    assert result.exit_code == 1, _out(result)
+    assert "Output path is the input" in _out(result)
+    assert sorted(p.relative_to(store).as_posix() for p in store.rglob("*")) == before
+    assert np.array_equal(_read(store).X.toarray(), _counts())
+
+
 @pytest.mark.parametrize(
     "args,message",
     [
