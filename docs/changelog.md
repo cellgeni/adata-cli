@@ -8,6 +8,35 @@ nav_order: 7
 Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 `v` prefix.
 
+## 0.17.9
+
+A security fix: upgrade if you open Zarr stores that someone else wrote. A
+Zarr v2 store can tell zarr to decode any text array with numcodecs'
+`pickle` codec, which unpickles each chunk and so runs whatever code the
+store's author put there. `subset`, `split`, `concat`, `recast`, `convert`
+and `export` read such a store as asked and ran that code, and `subset` to
+Zarr carried the codec into its output. Every release that reads Zarr did.
+A store is now checked when it is opened, and one naming a codec `adata`
+does not decode is refused before any chunk is read.
+
+### Fixed
+
+- **A Zarr store naming the `pickle` codec, or any codec adata does not
+  decode, is refused** ([#PR](https://github.com/cellgeni/adata-cli/pull/PR)).
+  zarr decodes a chunk with whatever codecs its array's metadata names, and
+  zarr-python and anndata run a pickled chunk the same way. Each store is
+  checked through the metadata a read uses: the consolidated index when it
+  is read through one, the hierarchy on disk when it is written to, and both
+  when it is copied as files. A codec outside the list of those that
+  compress or transform bytes, numbers and text refuses the store, naming
+  the array and the codec, before anything is read or copied. `json2` and
+  `msgpack2`, which build Python objects in a shape the chunk names, are
+  refused too; anndata writes none of them. The
+  [Zarr specification](https://cellgeni.github.io/adata-cli/reference/spec-zarr/#codecs-read)
+  lists the codecs read, and
+  [troubleshooting](https://cellgeni.github.io/adata-cli/troubleshooting/)
+  what to do with a store that is refused.
+
 ## 0.17.8
 
 Faster on a cluster's shared filesystem. A sparse matrix is read at least

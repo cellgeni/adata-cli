@@ -7,6 +7,7 @@ moves; the plan of record for the current item is in the section below.
 
 | Version | What | Issues |
 |---|---|---|
+| 0.17.9 | A Zarr store naming a codec adata does not decode is refused when opened: numcodecs' `pickle`, which a v2 store could name for any text array, ran its author's code on the first read | #PR |
 | 0.17.8 | Sparse matrices read at least 32 MiB at a time (`subset` of a narrow matrix on Lustre in a quarter of the time); no numpy huge pages, which stalled writes on nodes with fragmented memory; Performance on cluster storage page and the `benchmarks/lustre/` probe | #129, #130 |
 | 0.17.7 | `import dataframe --categorical` keeps numeric-looking labels (leiden's 0, 1, 10) as categoricals of their text; `convert --feature-type` / `--split-feature-types` take a 10x input with no feature types (Cell Ranger 2) as gene expression; every tag gets its GitHub release from the changelog | #124, #127, #114 |
 | 0.17.6 | Audit fixes, waves 3 and 4 (streaming): reads and writes follow the source's chunks and Zarr v3 shards, each shard written once; `recast` checks and converts in `--chunk` blocks; `split`'s memory no longer grows with its groups; pickle arrays checked before use; 16-bit images export as they are; plain-line logs and names printed as stored; h5py >= 3.16 | #96, #97, #101, #103 |
@@ -28,10 +29,13 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
-Nothing. The fixes from the October 2026 audit (epic #87, 164 findings in 16
-batches) finished with 0.17.6; the sub-issues (#88–#103) are all done and
-ticked in #87. The batch names in the follow-ups below (B1 to B10) are
-theirs.
+The December 2026 audit of 0.17.8 (85 findings). Its hotfix, B0, is 0.17.9;
+the epic with the other batches is filed once 0.17.9 is out, and the
+follow-ups it covers move there.
+
+The fixes from the October 2026 audit (epic #87, 164 findings in 16 batches)
+finished with 0.17.6; the sub-issues (#88–#103) are all done and ticked in
+#87. The batch names in the follow-ups below (B1 to B10) are theirs.
 
 ## Follow-ups noticed
 
@@ -110,8 +114,8 @@ theirs.
     base image to Debian trixie; a Codecov token (B9).
   - Repository settings: the default workflow token can write, and the
     `pypi` environment has no protection rules (B9).
-  - Zarr stores need a counterpart to the HDF5 hardening in 0.17.5, outside
-    that fix's scope (B5).
+  - Zarr stores: their codecs are checked since 0.17.9; the rest of the
+    counterpart to the HDF5 hardening in 0.17.5 is in the December audit.
   - Flex's `target_sets` group is not carried, and `--make-unique` names
     export with their suffixes (B8a).
   - `formats/textio.py` does not unquote a field that starts with `"`, as
