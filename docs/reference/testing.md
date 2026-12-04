@@ -60,6 +60,9 @@ inside every release before PyPI has it.
 | `test_elements.py` | The element layer — encodings, string dtypes, readers and writers — run against HDF5, Zarr v2 and Zarr v3 |
 | `test_storage.py` | Backend detection, copying, Zarr versions, consolidated metadata |
 | `test_storage_root_attrs.py` | The root's AnnData attributes: written when a store is opened for writing, and a warning on reading a store that lacks them, though not for anndata 0.7's layout, which never had them |
+| `test_rawio.py` | The direct-I/O reader (`--io direct`) against h5py byte for byte, dtype and byte order included: contiguous and chunked layouts, chunks not a whole number of pages, edge chunks, unwritten chunks read as the fill value, 2-D tiles with ragged edges, chunks out of file order, random slices; what goes to h5py instead (filters, text, compound, fancy indexing, a file opened `"r+"`); no O_DIRECT, short reads, an error on a reader thread, read-ahead hit and miss, its memory budget |
+| `test_fsinfo.py` | `storage/fsinfo.py`: mount tables with escapes, nested mounts, NFS over an automounter's placeholder, Lustre; and which filesystems the direct reader is used on |
+| `test_direct_io_cli.py` | `subset`, `split`, `convert` to Zarr and to a 10x matrix, `export sparse`, `export dataframe`, `concat` and `recast`, each run with `ADATA_IO=direct` and with h5py on HDF5, Zarr v2 and Zarr v3 inputs: the same output both ways, and the one anndata computes |
 | `test_staging.py` | `util/staging.py` on its own: write beside and rename into place, several outputs together, a failed swap put back, leftovers refused rather than deleted |
 | `test_write_safety.py` | Every way a command used to destroy or corrupt a store while reporting success, or leave a half-written one: outputs that alias the input, failed selections, `--inplace`, failed closes, a full disk, two runs on one output, SIGTERM |
 | `test_formats.py` | `.npy`, `.mtx`, image and JSON export/import, including their failure modes |
@@ -169,6 +172,12 @@ h5py 3.16.0 and zarr 3.4.1:
 | `zarr.Array.__setitem__`, `zarr.Group.create_array` | Zarr writes (bytes only) |
 | `zarr.storage.LocalStore.get` | chunk and metadata fetches |
 | `LocalStore.set` / `.delete` | write storms |
+| `adata.storage.rawio.read_rows` | the direct-I/O reader's reads (`--io direct`), counted as reads like h5py's |
+| `adata.storage.rawio._read_request` | that reader's requests of the file (`direct_requests`, `direct_request_bytes`) |
+
+The guards above the direct reader's own measure h5py's path: the file pins
+`ADATA_IO=h5py` for each test (`_h5py_reader`), so they keep measuring it
+whatever the run's environment says.
 
 Both write seams are needed. `create_dataset(name, data=...)` writes its payload
 during creation and never touches `__setitem__`, so hooking only the latter leaves
@@ -407,6 +416,7 @@ should scale with, scale only that, and hold everything else fixed.
 | sparse `subset` | n_obs; CSR, CSC, a gene in every cell | the **largest read** about `--chunk` rows of entries |
 | `convert` of a matrix chunked (n_obs, 8) | n_obs | the **largest read** a tile within the budget |
 | `split` | 128 against 512 groups | **resident memory** flat past 128 outputs a pass |
+| `subset` through the direct reader (`--io direct`) | n_obs | each dataset's chunks **mapped once**; a block asked for in **whole requests**, at most ceil((block + 2 chunks) / request); **no h5py read** of `X/data`, `X/indices` or a dense layer |
 
 The `slow` marker is on the guards that build a 65,536-row store or run `peak_rss`;
 they still gate merges, and `-m "not slow"` skips them locally. `perf` is on

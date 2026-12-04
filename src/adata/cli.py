@@ -1,5 +1,6 @@
 """CLI for AnnData stores (.h5ad / .zarr) with export and import subcommands."""
 
+from enum import Enum
 from pathlib import Path
 from typing import Any, List, Optional, Sequence
 
@@ -26,6 +27,7 @@ from adata.commands import (
 )
 
 from adata.commands import export_image as export_image_cmd
+from adata.storage import rawio
 from adata.util.markup import literal
 
 # Help text is Rich markup on every typer the floor allows: typer 0.21 made
@@ -100,6 +102,41 @@ def _chunk_option(default: int, help: str, *aliases: str, hidden: bool = False):
     )
 
 
+class IOChoice(str, Enum):
+    """How `--io` reads HDF5 inputs."""
+
+    auto = "auto"
+    direct = "direct"
+    h5py = "h5py"
+
+
+def _io_option():
+    """`--io`, for every command that reads a store, and `ADATA_IO`."""
+    return typer.Option(
+        IOChoice.h5py,
+        "--io",
+        envvar="ADATA_IO",
+        case_sensitive=False,
+        help="How to read HDF5 inputs: h5py; adata's direct reader (direct); "
+        "or the direct reader on Lustre and NFS only (auto). Its buffer is "
+        "ADATA_IO_BUFFER, 256M by default",
+    )
+
+
+def _use_io(choice: IOChoice) -> None:
+    """Read this run's HDF5 inputs as `--io` says; refuse a malformed
+    `ADATA_IO_BUFFER` before anything is opened."""
+    try:
+        rawio.set_mode(choice.name)
+        rawio.buffer_override()
+    except ValueError as error:
+        raise _fail(error)
+
+
+def _report_io(message: str) -> None:
+    console.print(f"[dim]{literal(message)}[/]")
+
+
 def _space_check_option():
     """`--no-space-check`, for the commands that check free space first."""
     return typer.Option(
@@ -121,6 +158,11 @@ def _root(
     ),
 ) -> None:
     """Streaming CLI for huge AnnData .h5ad and .zarr stores."""
+    # Each run starts from ADATA_IO alone: `--io`, where a command takes
+    # it, sets it again (`_use_io`). The reader says once a run that it is
+    # in use.
+    rawio.set_mode(None)
+    rawio.set_reporter(_report_io)
 
 
 # ============================================================================
@@ -383,6 +425,7 @@ def subset(
         help="Zarr spec version to write (defaults to the source store's)",
     ),
     no_space_check: bool = _space_check_option(),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Subset an AnnData store by obs and/or var.
@@ -397,6 +440,7 @@ def subset(
         adata subset data.h5ad -o out.h5ad -q "n_counts > 1000 and cluster in A,B"
         adata subset data.h5ad -o out.h5ad --var-query "highly_variable == True"
     """
+    _use_io(io_engine)
     if zarr_format is not None and zarr_format not in (2, 3):
         console.print("[bold red]Error:[/] --zarr-format must be 2 or 3.")
         raise typer.Exit(code=1)
@@ -485,6 +529,7 @@ def concat(
         help="Zarr spec version to write (defaults to the inputs' when they agree)",
     ),
     no_space_check: bool = _space_check_option(),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Concatenate stores along the obs axis.
@@ -498,6 +543,7 @@ def concat(
         adata concat *.h5ad -o merged.h5ad --join outer --label sample
         adata concat a.h5ad b.h5ad -o m.h5ad --keys a,b --index-unique - --uns-merge same
     """
+    _use_io(io_engine)
     if zarr_format is not None and zarr_format not in (2, 3):
         console.print("[bold red]Error:[/] --zarr-format must be 2 or 3.")
         raise typer.Exit(code=1)
@@ -862,6 +908,7 @@ def convert(
     in_memory: bool = typer.Option(False, "--in-memory", hidden=True),
     chunk_rows: int = _chunk_option(1024, "Row chunk size", hidden=True),
     no_space_check: bool = _space_check_option(),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Convert a store to another format.
@@ -932,6 +979,7 @@ def convert(
         adata convert scenicplus.h5mu -o rna.h5ad --mod scRNA_counts
         adata convert multiome.h5ad -o multiome.h5mu
     """
+    _use_io(io_engine)
     entries = list(ctx.args)
 
     try:
@@ -1109,6 +1157,7 @@ def recast(
         help="Zarr spec version to write (defaults to the source store's)",
     ),
     no_space_check: bool = _space_check_option(),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Change a matrix's dtype, layout or density.
@@ -1130,6 +1179,7 @@ def recast(
         adata recast data.h5ad X --inplace --dtype float32 --indices-dtype int32
         adata recast data.h5ad --all -o out.h5ad --dtype float32
     """
+    _use_io(io_engine)
     if layout is not None and layout not in LAYOUTS:
         console.print(
             f"[bold red]Error:[/] --layout must be one of: {', '.join(LAYOUTS)}."
@@ -1204,6 +1254,7 @@ def split(
         help="Zarr spec version to write (defaults to the source store's)",
     ),
     no_space_check: bool = _space_check_option(),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Split a store into one file per distinct value of a column.
@@ -1215,6 +1266,7 @@ def split(
         adata split data.h5ad --by cell_type -o clusters/ --dry-run
         adata split data.h5ad --by cluster -o out/ --min-size 50
     """
+    _use_io(io_engine)
     if axis not in ("obs", "var"):
         console.print("[bold red]Error:[/] --axis must be 'obs' or 'var'.")
         raise typer.Exit(code=1)
@@ -1273,6 +1325,7 @@ def export_dataframe(
     head: Optional[int] = typer.Option(
         None, "--head", "-n", help="Output only the first n entries"
     ),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Export any dataframe-encoded group to CSV.
@@ -1285,6 +1338,7 @@ def export_dataframe(
         adata export dataframe data.h5ad var --columns gene_id,mean
         adata export dataframe data.h5ad raw/var --head 100
     """
+    _use_io(io_engine)
 
     col_list: Optional[List[str]] = None
     if columns:
@@ -1327,6 +1381,7 @@ def export_array(
     chunk_elements: int = _chunk_option(
         100_000, "Number of elements to read per chunk"
     ),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Export a dense array or matrix to NumPy .npy format.
@@ -1339,6 +1394,7 @@ def export_array(
         adata export array data.h5ad X -o matrix.npy
         adata export array data.h5ad obsm/X_umap > umap.npy
     """
+    _use_io(io_engine)
 
     try:
         export_npy(
@@ -1385,6 +1441,7 @@ def export_sparse(
         "-m",
         help="Load the entire sparse matrix into memory before exporting (may be faster for small matrices)",
     ),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Export a sparse matrix (CSR/CSC) to Matrix Market (.mtx) format.
@@ -1394,6 +1451,7 @@ def export_sparse(
         adata export sparse data.h5ad layers/counts -o counts.mtx
         adata export sparse data.h5ad X --head 100
     """
+    _use_io(io_engine)
 
     try:
         export_mtx(
@@ -1434,6 +1492,7 @@ def export_dict(
     include_attrs: bool = typer.Option(
         False, "--include-attrs", help="Include the elements' attributes in the JSON"
     ),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Export a dict/group or scalar to JSON format.
@@ -1442,6 +1501,7 @@ def export_dict(
         adata export dict data.h5ad uns metadata.json
         adata export dict data.h5ad uns/colors colors.json
     """
+    _use_io(io_engine)
 
     try:
         out_path = output if output is not None else output_arg
@@ -1480,6 +1540,7 @@ def export_image(
         help="Stretch the values onto 0-255 (smallest to 0, largest to 255), "
         "for values an image cannot keep as they are",
     ),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Export an image-like array to PNG/JPG/TIFF format.
@@ -1495,6 +1556,7 @@ def export_image(
         adata export image data.h5ad uns/spatial/image > tissue.png
         adata export image data.h5ad uns/spatial/morphology -o morphology.png --scale
     """
+    _use_io(io_engine)
 
     try:
         export_image_cmd(file=file, obj=entry, out=output, console=console, scale=scale)
@@ -1552,6 +1614,7 @@ def import_dataframe(
         "--auto-categorical/--no-auto-categorical",
         help="Make text columns that repeat a value categoricals, as anndata does",
     ),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Import a CSV file as a dataframe.
@@ -1566,6 +1629,7 @@ def import_dataframe(
         adata import dataframe data.h5ad var genes.csv --inplace -i gene_id
         adata import dataframe data.h5ad obs cells.csv --inplace --categorical batch
     """
+    _use_io(io_engine)
     from adata.commands.import_data import _import_csv, import_into
 
     try:
@@ -1628,6 +1692,7 @@ def import_array(
         IMPORT_CHUNK_ELEMENTS, "Number of elements to copy per chunk"
     ),
     no_space_check: bool = _space_check_option(),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Import a NumPy .npy file as a dense array.
@@ -1638,6 +1703,7 @@ def import_array(
         adata import array data.h5ad obsm/X_pca pca.npy -o output.h5ad
         adata import array data.h5ad X matrix.npy --inplace
     """
+    _use_io(io_engine)
     from adata.commands.import_data import _import_npy, import_into
 
     try:
@@ -1688,6 +1754,7 @@ def import_sparse(
         help="Replace the source; the new store is written beside it first",
     ),
     no_space_check: bool = _space_check_option(),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Import a Matrix Market (.mtx) file as a CSR sparse matrix.
@@ -1698,6 +1765,7 @@ def import_sparse(
         adata import sparse data.h5ad X matrix.mtx -o output.h5ad
         adata import sparse data.h5ad layers/counts counts.mtx --inplace
     """
+    _use_io(io_engine)
     from adata.commands.import_data import _import_mtx, import_into
 
     try:
@@ -1746,6 +1814,7 @@ def import_dict(
         help="Replace the source; the new store is written beside it first",
     ),
     no_space_check: bool = _space_check_option(),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Import a JSON file into uns or other dict-like groups.
@@ -1754,6 +1823,7 @@ def import_dict(
         adata import dict data.h5ad uns/metadata config.json -o output.h5ad
         adata import dict data.h5ad uns settings.json --inplace
     """
+    _use_io(io_engine)
     from adata.commands.import_data import _import_json, import_into
 
     try:
@@ -1798,6 +1868,7 @@ def import_image_cmd(
         False, "--inplace", help="Replace the source; the new store is written beside it first"
     ),
     no_space_check: bool = _space_check_option(),
+    io_engine: IOChoice = _io_option(),
 ) -> None:
     """
     Import an image file as a dense array.
@@ -1805,6 +1876,7 @@ def import_image_cmd(
     Examples:
         adata import image data.h5ad uns/spatial/hires tissue.png --inplace
     """
+    _use_io(io_engine)
     from adata.commands.import_data import _import_image, import_into
 
     try:

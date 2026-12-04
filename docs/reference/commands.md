@@ -34,6 +34,7 @@ Run `adata <command> --help` for the authoritative flag list. Each format
 - [import](#import)
 - [Query expressions](query.md), on their own page
 - [Writing outputs](#writing-outputs): what every command that writes checks
+- [Reading HDF5 inputs](#reading-hdf5-inputs): `--io`, `ADATA_IO` and `ADATA_IO_BUFFER`
 - [Zarr format selection](#zarr-format-selection)
 
 ---
@@ -96,6 +97,7 @@ adata subset data.h5ad --inplace --obs barcodes.txt
 | `--chunk`, `-C` | Rows per block, of a dense or a sparse matrix (at least 1) |
 | `--zarr-format` | Zarr version to write; defaults to the source's |
 | `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
+| `--io` | How to read HDF5 inputs: `h5py` (default), `direct` or `auto`; see [Reading HDF5 inputs](#reading-hdf5-inputs) |
 
 `raw/` is carried over and matched against its **own** var axis, which usually
 holds more genes than the main object.
@@ -166,6 +168,7 @@ adata convert multiome.h5ad -o multiome.h5mu
 | `--overwrite` | Replace an existing output |
 | `--force` | Convert despite a lossy, inflating or placeholder result |
 | `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
+| `--io` | How to read HDF5 inputs: `h5py` (default), `direct` or `auto`; see [Reading HDF5 inputs](#reading-hdf5-inputs) |
 
 | Format | Extension | Read | Write |
 |---|---|---|---|
@@ -234,6 +237,7 @@ adata recast data.h5ad layers/counts -o out.h5ad --layout dense --force
 | `--chunk`, `-C` | Row chunk size for dense matrices (at least 1) |
 | `--zarr-format` | Zarr version to write; defaults to the source's |
 | `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
+| `--io` | How to read HDF5 inputs: `h5py` (default), `direct` or `auto`; see [Reading HDF5 inputs](#reading-hdf5-inputs) |
 
 Two things are refused before anything is written. A cast that would not
 round-trip -- checked by casting every value and casting it back, not by
@@ -297,6 +301,7 @@ adata split data.h5ad --by cluster -o out/ --min-size 50
 | `--chunk`, `-C` | Rows per block, of a dense or a sparse matrix (at least 1) |
 | `--zarr-format` | Zarr version to write; defaults to the source's |
 | `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
+| `--io` | How to read HDF5 inputs: `h5py` (default), `direct` or `auto`; see [Reading HDF5 inputs](#reading-hdf5-inputs) |
 
 Labels are sanitised for use as filenames, and a label that is a safe
 filename already keeps it. Collisions get a numeric suffix, and so do labels
@@ -340,6 +345,7 @@ adata concat a.h5ad b.h5ad -o m.h5ad --keys a,b --index-unique - --uns-merge sam
 | `--chunk`, `-C` | Row chunk size while streaming (at least 1) |
 | `--zarr-format` | Zarr version to write; defaults to the inputs' when they agree, otherwise v3 |
 | `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
+| `--io` | How to read HDF5 inputs: `h5py` (default), `direct` or `auto`; see [Reading HDF5 inputs](#reading-hdf5-inputs) |
 
 Inputs are matched by var name, so each input's var names must be unique.
 Repeated names are refused before anything is written, and the error names
@@ -474,6 +480,7 @@ adata export dict data.h5ad uns -o metadata.json
 | `--max-elements` | `dict` | Refuse an array larger than this (100,000 elements) |
 | `--include-attrs` | `dict` | Write the elements' attributes too |
 | `--scale` | `image` | Stretch the values onto 0-255 (below) |
+| `--io` | all | How to read an HDF5 input: `h5py` (default), `direct` or `auto`; see [Reading HDF5 inputs](#reading-hdf5-inputs) |
 
 Omit `--output` to write to stdout; `export image` writes PNG there, and
 otherwise takes its format from the output's extension. `export dataframe`,
@@ -547,6 +554,7 @@ adata import image     data.h5ad uns/spatial/hires tissue.png --inplace
 | `--categorical` | `dataframe` | Comma separated columns to read as text and make categoricals |
 | `--auto-categorical / --no-auto-categorical` | `dataframe` | Make text columns that repeat a value categoricals (default on) |
 | `--chunk`, `-C` | `array` | Elements a block (below) |
+| `--io` | all | How to read an HDF5 source: `h5py` (default), `direct` or `auto`; see [Reading HDF5 inputs](#reading-hdf5-inputs) |
 
 Dimensions are validated against the existing obs/var where the path implies
 an axis. For `array` and `sparse` that is done from the file's header,
@@ -700,6 +708,53 @@ whole one at a time:
   block as `--chunk` rows hold on average, in either layout; a column of a
   CSC matrix holding more, a gene expressed in every cell, is read in parts.
 - A Zarr v3 shard's index is read once per command, not once a read.
+
+## Reading HDF5 inputs
+
+Every command that reads a store (`subset`, `split`, `concat`, `convert`,
+`recast`, `export` and `import`) takes `--io`, which chooses how it reads an
+`.h5ad`, or another HDF5 input of `convert`. The environment variable
+`ADATA_IO` sets it too, for every command of a pipeline; `--io` on the
+command line wins.
+
+| `--io` | Reads HDF5 inputs with |
+|---|---|
+| `h5py` | h5py, a chunk at a time through the page cache. The default |
+| `direct` | adata's direct reader, with the settings measured on Lustre, wherever the input is |
+| `auto` | adata's direct reader on Lustre and NFS; h5py on any other filesystem |
+
+```bash
+adata subset data.h5ad -o out.h5ad --obs barcodes.txt --io auto
+adata convert data.h5ad -o data.zarr --io direct
+```
+
+The direct reader reads the bytes of an uncompressed numeric dataset itself.
+Where each of the dataset's chunks lies in the file is looked up once, and
+a block of rows is then read in large requests (16 MiB on Lustre), sixteen
+at once, past the page cache (O_DIRECT), rather than one chunk of a few
+hundred kilobytes at a time. On Lustre that one-chunk-at-a-time pattern is
+what holds every library to a few hundred MB/s, where plain reads of the
+same file reach 4-5 GB/s ([Performance on cluster
+storage](cluster-storage.md)). A compressed dataset, text, and anything else
+it does not handle are read by h5py as they always were, and the output is
+the same either way. It is opt-in until it has been measured on the farm;
+`auto` is meant to become the default then.
+
+Its memory is one budget for the run, `ADATA_IO_BUFFER`: 256M by default,
+or 128M on NFS, given in bytes or with `K`, `M` or `G` (at least `1M`).
+Reads in flight, chunks waiting to be put in place, and the next block read
+ahead all fit in it together, whatever the size of the input. The block a
+command asks for is on top, as with h5py; while the reader is on, a block
+of a sparse matrix holds at least half the buffer, so that each keeps its
+requests in flight. A command that reads through it says so once, on
+stderr:
+
+```text
+Reading HDF5 with adata's direct reader: O_DIRECT, 16 MiB requests, 16 in flight, 256 MiB buffer (filesystem: lustre)
+```
+
+Where there is no O_DIRECT (macOS), or the filesystem refuses it, the same
+requests go through the page cache, and the line says `buffered`.
 
 ## Zarr format selection
 

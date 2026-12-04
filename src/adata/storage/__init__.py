@@ -16,6 +16,7 @@ except Exception:  # pragma: no cover - optional dependency
 import numpy as np
 
 from adata.elements import spec
+from adata.storage import rawio
 from adata.util.path import is_zarr_path  # noqa: F401 - re-exported
 
 
@@ -285,7 +286,12 @@ def open_store(
             zarr_format=zarr_format_of(root),
             consolidate=writable,
         )
-    root = h5py.File(path, mode, rdcc_nbytes=chunk_cache)
+    if mode == "r":
+        # Read through the direct-I/O reader when `--io` asks for it and it
+        # applies; otherwise, and for any other mode, h5py as it is.
+        root = rawio.open_file(path, rdcc_nbytes=chunk_cache)
+    else:
+        root = h5py.File(path, mode, rdcc_nbytes=chunk_cache)
     if mode not in ("w", "w-", "x"):
         # Anything opened for its contents, read or appended to (--inplace).
         try:
@@ -298,6 +304,14 @@ def open_store(
     elif require_anndata:
         warn_if_missing_anndata_root_attrs(root, path=path)
     return Store(backend="hdf5", root=root, path=path)
+
+
+def open_hdf5(path: Path, **kwargs: Any) -> h5py.File:
+    """An HDF5 file opened `"r"` for its datasets to be read in bulk, as
+    `h5py.File(path, "r")`: through the direct-I/O reader (`rawio`) when
+    `--io` asks for it and it applies to the file. For converters that read
+    a source which is not an AnnData store."""
+    return rawio.open_file(path, **kwargs)
 
 
 class ExternalDataError(ValueError):

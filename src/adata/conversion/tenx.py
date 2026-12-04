@@ -72,6 +72,7 @@ from adata.storage import (
     copy_dataset,
     has_valid_anndata_root_attrs,
     is_dataset,
+    open_hdf5,
     open_store,
 )
 from adata.util.markup import literal
@@ -408,7 +409,7 @@ class TenxImport(Converter):
         dst_format: str,
         options: Options,
     ) -> ConversionPlan:
-        with h5py.File(source, "r") as handle:
+        with open_hdf5(source) as handle:
             matrix, outputs, targets, warnings = plan_matrix_import(
                 handle, output, options
             )
@@ -439,7 +440,7 @@ class TenxImport(Converter):
         matrix: _Matrix = detail["matrix"]
         targets: List[Target] = detail["targets"]
 
-        with h5py.File(plan.source, "r") as handle, ExitStack() as stack:
+        with open_hdf5(plan.source) as handle, ExitStack() as stack:
             group = handle[matrix.group]
             roots = [
                 stack.enter_context(

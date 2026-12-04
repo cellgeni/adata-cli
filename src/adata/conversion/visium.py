@@ -81,7 +81,7 @@ from adata.formats.json_data import write_json_value
 from adata.formats.parquet import ParquetTable, open_table, require_pyarrow
 from adata.formats.table import TableScan, column_values, create_columns, scan_table
 from adata.formats.textio import open_binary
-from adata.storage import create_dataset, is_zarr_path, open_store
+from adata.storage import create_dataset, is_zarr_path, open_hdf5, open_store
 from adata.elements import spec
 from adata.util.markup import literal
 
@@ -380,7 +380,7 @@ class VisiumImport(Converter):
         if lacking:
             raise ValueError(f"{outs} has no {' and no '.join(lacking)} beside the matrix.")
 
-        with h5py.File(matrix_path, "r") as handle:
+        with open_hdf5(matrix_path) as handle:
             if not tenx.sniff(matrix_path):
                 raise ValueError(f"{matrix_path.name} is not a 10x HDF5 matrix.")
             matrix, outputs, targets, warnings = tenx.plan_matrix_import(handle, output, options)
@@ -469,7 +469,7 @@ class VisiumImport(Converter):
                 "gives the cells' areas in µm²."
             )
 
-        with h5py.File(matrix_path, "r") as handle:
+        with open_hdf5(matrix_path) as handle:
             if not tenx.sniff(matrix_path):
                 raise ValueError(f"{matrix_path.name} is not a 10x HDF5 matrix.")
             matrix, outputs, targets, warnings = tenx.plan_matrix_import(handle, output, options)
@@ -530,7 +530,7 @@ class VisiumImport(Converter):
         detail: _Plan = plan.detail
         matrix = detail.matrix
 
-        with h5py.File(detail.matrix_path, "r") as handle, ExitStack() as stack:
+        with open_hdf5(detail.matrix_path) as handle, ExitStack() as stack:
             group = handle[matrix.group]
             roots = [
                 stack.enter_context(open_store(path, "w", zarr_format=detail.zarr_format)).root

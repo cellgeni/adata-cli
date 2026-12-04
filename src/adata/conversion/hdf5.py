@@ -29,7 +29,7 @@ from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.dense import write_dense_matrix
 from adata.conversion.features import STRING_STEP, Target, write_obs_index, write_var
 from adata.elements.write import ensure_anndata_skeleton, set_column_order, write_mapping, write_scalar
-from adata.storage import COMPRESSIONS, open_store
+from adata.storage import COMPRESSIONS, open_hdf5, open_store
 from adata.util.markup import literal
 from adata.util.names import count_duplicates, make_index_unique
 
@@ -118,7 +118,7 @@ class Hdf5Import(Converter):
             )
         name = Path(source).name
         warnings: List[str] = []
-        with h5py.File(source, "r") as handle:
+        with open_hdf5(source) as handle:
             key = options.key
             if key is None:
                 raise ValueError(
@@ -212,7 +212,7 @@ class Hdf5Import(Converter):
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console
     ) -> None:
         detail: _Import = plan.detail
-        with h5py.File(plan.source, "r") as handle, open_store(
+        with open_hdf5(plan.source) as handle, open_store(
             staged[0], "w", zarr_format=detail.zarr_format
         ) as store:
             root = store.root

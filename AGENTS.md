@@ -81,8 +81,10 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
   - Commands parse options, validate cheap things such as `--zarr-format`, call
     into `commands/`, and turn exceptions into `Error:` plus exit code 1.
   - Shared options are defined once and reused: `_chunk_option` gives every
-    `--chunk` its `min=1`, and `_space_check_option` is `--no-space-check`.
-    A new command that takes either uses these, not its own `typer.Option`.
+    `--chunk` its `min=1`, `_space_check_option` is `--no-space-check`, and
+    `_io_option` is `--io` (with `ADATA_IO`). A new command that takes any
+    of them uses these, not its own `typer.Option`; one that reads a store
+    takes `--io` and calls `_use_io` first.
   - `console` writes to **stderr**. Only `out_console` and data go to stdout,
     so output pipes cleanly. Rich asks each stream whether it is a terminal:
     off one, as in a log file or a pipe, it writes no colour, cursor or
@@ -127,6 +129,19 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     Without that, anndata reads a stale index and new members look missing.
   - Use the `is_group`/`is_dataset`/`create_dataset`/`copy_tree` helpers here
     rather than branching on the backend yourself.
+  - `rawio.py` is the opt-in direct-I/O reader for HDF5 inputs (`--io`,
+    `ADATA_IO`, default `h5py`). Opened `"r"` by `open_store`, or by
+    `open_hdf5` in a converter, an HDF5 file is then a `DirectFile`: an
+    `h5py.File` whose groups hand out `DirectDataset`s, which send a step-1
+    slice of rows (every other axis whole) of an uncompressed numeric
+    dataset to `read_rows`. That maps the dataset's chunks once
+    (`ChunkMap`), reads them in `request_bytes` requests on a module-level
+    thread pool with `os.preadv` (O_DIRECT where the system allows), reads
+    the next block ahead, and holds at most `ADATA_IO_BUFFER` of its own.
+    Anything else goes to h5py.
+  - `fsinfo.py`: `filesystem(path)` from `/proc/self/mountinfo`, and
+    `io_profile(fstype)`, the reader's settings for Lustre and NFS (None,
+    h5py, for the rest). `--io auto` uses them.
 - **`conversion/`**: `adata convert`. AnnData is the hub, so each format has an
   importer, an exporter, or both, and there are no converters between pairs of
   other formats. To add a format:
@@ -236,6 +251,11 @@ These are easy to break without any test noticing straight away:
   Changing them is `recast`'s job, or that of an explicit flag. Zarr v3
   shards are kept too: `fit_chunks` clamps them with the chunk, and given
   `itemsize` cuts a unit too large to hold along its rows.
+- **Read HDF5 datasets in bulk as `ds[a:b]`, from a file `open_store` or
+  `open_hdf5` opened.** With `--io` on, that is what goes through the
+  direct reader; a fancy index, a step, a column slice, `read_direct` or
+  `np.asarray(ds)` goes to h5py a chunk at a time. Open a source with
+  `h5py.File(path, "r")` yourself only to sniff it.
 - **Write a streamed output through `storage.RowWriter`**, and `flush()` it
   after the last block. A write to part of a Zarr shard rewrites the whole
   shard, and to part of a chunk Zarr keeps no cache, so writing a `--chunk`

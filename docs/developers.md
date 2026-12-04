@@ -69,9 +69,10 @@ element faithfully).
   given and raises `SystemExit` for the caller; run as the command, a failed
   run ends the process at once. For the run it turns off numpy's requests
   for huge pages, which stall on a node with fragmented memory, unless
-  `NUMPY_MADVISE_HUGEPAGE` is set. `--chunk` and `--no-space-check` are
-  defined once, as `_chunk_option` and `_space_check_option`; a new command
-  reuses them.
+  `NUMPY_MADVISE_HUGEPAGE` is set. `--chunk`, `--no-space-check` and `--io`
+  are defined once, as `_chunk_option`, `_space_check_option` and
+  `_io_option`; a new command reuses them, and one that reads a store takes
+  `--io` and calls `_use_io` first.
 - **`commands/`** orchestrates one command: what to read, what to refuse, what
   to write where, and which Zarr version.
 - **`core/`** holds the algorithms that stream. `subset.py`'s writer serves
@@ -87,6 +88,15 @@ element faithfully).
 - **`storage/`** hides the backend. `open_store(path, mode, zarr_format=...)`
   returns a `Store`; use its `is_group`, `is_dataset`, `create_dataset` and
   `copy_tree` rather than branching on h5py or zarr.
+
+`storage/rawio.py` is the opt-in direct-I/O reader for HDF5 inputs (`--io`,
+`ADATA_IO`). Opened `"r"` through `open_store`, or through `open_hdf5` by a
+converter, an HDF5 file is then a `DirectFile`, an `h5py.File` whose
+datasets read a slice of rows of an uncompressed numeric dataset in large
+requests on a pool of threads, with O_DIRECT where the system has it, and
+leave everything else to h5py. Its memory is one budget for the process,
+`ADATA_IO_BUFFER`. `storage/fsinfo.py` says which filesystem a path is on,
+from `/proc/self/mountinfo`, and which settings (`IOProfile`) suit it.
 
 ### Adding a format to `convert`
 
@@ -172,6 +182,12 @@ before changing anything that writes:
   defined once in `cli.py` (`_chunk_option`, with `min=1`); reuse it.
 - **A writable Zarr store rewrites its consolidated metadata on close.**
   anndata trusts that index, and new members are invisible without it.
+- **Read HDF5 datasets in bulk as `ds[a:b]`, from a file `open_store` or
+  `open_hdf5` opened.** When `--io` turns the direct reader on, a step-1
+  slice of rows with every other axis whole (`ds[a:b]`, `ds[a:b, ...]`,
+  `ds[:]`) goes through it; a fancy index, a step, a column slice,
+  `read_direct` or `np.asarray(ds)` goes to h5py, a chunk at a time. Open a
+  source with `h5py.File` yourself only to sniff it.
 
 ## Tests
 

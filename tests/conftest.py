@@ -14,6 +14,18 @@ import h5py
 import numpy as np
 
 
+@pytest.fixture(autouse=True)
+def _reader_left_as_found():
+    """Each test starts with no `--io` chosen. The CLI chooses the reader
+    for the process (`rawio.set_mode`), and CliRunner runs commands in
+    this one, so a choice would otherwise outlive the test that made it."""
+    yield
+    from adata.storage import rawio
+
+    rawio.set_mode(None)
+    rawio.set_reporter(None)
+
+
 @pytest.fixture
 def temp_dir():
     """Create a temporary directory for test files."""

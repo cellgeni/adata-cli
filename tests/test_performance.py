@@ -77,6 +77,14 @@ sparse = pytest.importorskip("scipy.sparse")
 
 QUIET = Console(quiet=True)
 
+
+@pytest.fixture(autouse=True)
+def _h5py_reader(monkeypatch):
+    """The guards measure h5py's path, whatever `ADATA_IO` the run was
+    given: the direct reader (`--io direct`) has guards of its own, at the
+    end of this file, and they ask for it."""
+    monkeypatch.setenv("ADATA_IO", "h5py")
+
 #: Only Python executed inside the package counts towards the CPU proxy.
 SOURCE_PREFIX = str(pathlib.Path(__file__).resolve().parent.parent / "src" / "adata")
 
@@ -3052,3 +3060,163 @@ def test_split_memory_stops_growing_with_the_group_count(tmp_path):
         f"split into 320 groups added {many / 1e6:.0f} MB of RSS against "
         f"{few / 1e6:.0f} MB into 128: memory follows the number of groups"
     )
+
+
+# ---------------------------------------------------------------------------
+# The direct-I/O reader (`--io direct`, `storage/rawio.py`)
+#
+# What it costs is requests of the file rather than elements: each block is
+# asked for in requests of `request_bytes`, not a chunk at a time, and each
+# dataset's chunks are mapped once.
+
+
+def _direct_store(path: Path, n_obs: int, n_var: int = 64, density: float = 0.25) -> Path:
+    """A CSR X as anndata writes it (chunked `data` and `indices`), and a
+    dense layer of tiles narrower than the matrix."""
+    import h5py
+
+    x = sparse.random(n_obs, n_var, density=density, format="csr", dtype=np.float32,
+                      random_state=0)
+    obj = ad.AnnData(
+        X=x,
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(n_obs)]),
+        var=pd.DataFrame(index=[f"g{i}" for i in range(n_var)]),
+    )
+    obj.write_h5ad(path)
+    with h5py.File(path, "a") as f:
+        dense = f["layers"].create_dataset("dense", data=x.toarray(), chunks=(64, 16))
+        dense.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0"})
+    return path
+
+
+def _keep_every_other(tmp_path: Path, n_obs: int) -> Path:
+    keep = tmp_path / f"keep{n_obs}.txt"
+    keep.write_text("\n".join(f"c{i}" for i in range(0, n_obs, 2)) + "\n")
+    return keep
+
+
+def _direct(monkeypatch, buffer: str = "1M") -> None:
+    from adata.core import subset as subset_module
+
+    monkeypatch.setenv("ADATA_IO", "direct")
+    monkeypatch.setenv("ADATA_IO_BUFFER", buffer)
+    monkeypatch.setattr(subset_module, "SPARSE_BLOCK_BYTES", 1)
+
+
+def test_the_direct_reader_maps_each_dataset_once(tmp_path, monkeypatch):
+    """A chunk map walks the dataset's whole chunk index: built once a
+    block, it would cost as much as the reads it saves."""
+    from adata.storage import rawio
+
+    _direct(monkeypatch)
+    built: List[tuple] = []
+    real = rawio.ChunkMap.__init__
+
+    def init(self, ds, engine):
+        real(self, ds, engine)
+        built.append((id(engine), ds.name))
+
+    monkeypatch.setattr(rawio.ChunkMap, "__init__", init)
+
+    def measure(n: int) -> int:
+        source = _direct_store(tmp_path / f"m{n}.h5ad", n_obs=n)
+        built.clear()
+        with count_io() as io:
+            subset_h5ad(source, tmp_path / f"om{n}.h5ad", _keep_every_other(tmp_path, n),
+                        None, console=QUIET)
+        assert len(built) == len(set(built)), f"a chunk map was built twice: {built}"
+        assert {"/X/data", "/X/indices", "/layers/dense"} <= {name for _, name in built}
+        assert io.direct_calls > len(built), "the store was not read in blocks"
+        return len(built)
+
+    assert_independent_of(measure, what="chunk maps built", axis="n_obs",
+                          sizes=(20_000, 80_000), tolerance=1.0)
+
+
+def test_a_block_read_directly_is_asked_for_in_whole_requests(tmp_path, monkeypatch):
+    """Each block is read in requests of `request_bytes`, never a chunk at a
+    time, which is what held every library to 260-500 MB/s on Lustre. Rows
+    that are one run of the file (sparse `data` and `indices`) take at most
+    ceil((block + 2 chunks) / request). Anything else -- tiles narrower than
+    the matrix, chunks with HDF5's index between them -- is read in pieces
+    of whole chunks, each over `request - chunk - GAP_BYTES` bytes but the
+    last, within the file span of the block's chunks."""
+    import math
+    import threading
+
+    from adata.storage import rawio
+
+    _direct(monkeypatch)
+    monkeypatch.setattr("adata.core.subset.SPARSE_BLOCK_BYTES", 4 << 20)
+    # Read-ahead off, so the requests made during a read are its own.
+    monkeypatch.setattr(rawio._Stream, "read_ahead", lambda self, cmap, start, stop: None)
+    lock = threading.Lock()
+    requests = [0]
+    blocks: List[tuple] = []
+    real_request, real_rows = rawio._read_request, rawio.read_rows
+
+    def request(*args):
+        with lock:
+            requests[0] += 1
+        return real_request(*args)
+
+    def rows(cmap, start, stop):
+        before = requests[0]
+        result = real_rows(cmap, start, stop)
+        blocks.append((cmap, start, stop, result.nbytes, requests[0] - before))
+        return result
+
+    monkeypatch.setattr(rawio, "_read_request", request)
+    monkeypatch.setattr(rawio, "read_rows", rows)
+
+    n = 100_000
+    source = _direct_store(tmp_path / "r.h5ad", n_obs=n)
+    subset_h5ad(source, tmp_path / "out.h5ad", _keep_every_other(tmp_path, n), None,
+                console=QUIET)
+
+    step = 512 << 10  # half of ADATA_IO_BUFFER
+    assert {cmap.name for cmap, *_ in blocks} >= {"/X/data", "/X/indices", "/layers/dense"}
+    many = 0
+    for cmap, start, stop, nbytes, made in blocks:
+        assert cmap.engine.profile.request_bytes == step
+        if not nbytes:
+            continue
+        assert made >= math.ceil(nbytes / step), f"{cmap.name}: requests were not counted"
+        chunk = 0 if cmap.contiguous else cmap.chunk_bytes
+        if not cmap.contiguous:
+            height = cmap.chunks[0]
+            at = cmap.addr[start // height : (stop - 1) // height + 1].reshape(-1)
+            one_run = cmap.full_width and (np.diff(at) == chunk).all()
+        if cmap.contiguous or one_run:
+            bound = math.ceil((nbytes + 2 * chunk) / step)
+        else:
+            span = int(at.max()) + chunk - int(at.min())
+            bound = math.ceil(span / (step - chunk - rawio.GAP_BYTES))
+        assert made <= bound, (
+            f"{cmap.name}[{start}:{stop}]: {nbytes} bytes in {made} requests, "
+            f"more than {bound} of {step} bytes"
+        )
+        many += made > 2
+    assert many, "no block was large enough to take several requests"
+
+
+def test_no_read_of_x_reaches_h5py_when_the_direct_reader_is_on(tmp_path, monkeypatch):
+    def x_reads(mode: str) -> tuple:
+        monkeypatch.setenv("ADATA_IO", mode)
+        source = _direct_store(tmp_path / f"{mode}.h5ad", n_obs=20_000)
+        with count_io() as io:
+            subset_h5ad(source, tmp_path / f"o{mode}.h5ad",
+                        _keep_every_other(tmp_path, 20_000), None, console=QUIET)
+        return io
+
+    _direct(monkeypatch)
+    io = x_reads("direct")
+    for name in ("/X/data", "/X/indices", "/layers/dense"):
+        assert name not in io.h5_by_name, f"h5py read {io.h5_by_name.get(name)} of {name}"
+        assert io.by_name.get(name), f"nothing read {name}"
+    assert io.direct_requests and io.direct_request_bytes >= io.largest_by_name["/X/data"]
+
+    # And the probe sees h5py's reads where the reader is off.
+    io = x_reads("h5py")
+    assert io.h5_by_name.get("/X/data") and not io.direct_calls
+

@@ -62,7 +62,7 @@ from adata.elements.write import (
     write_string_array,
 )
 from adata.formats.mtx import EntryMap, iter_matrix_entries
-from adata.storage import create_dataset, open_store
+from adata.storage import create_dataset, open_hdf5, open_store
 from adata.util.markup import literal
 
 #: Datasets of a 0.2 matrix group that are the matrix, not a latent.
@@ -289,7 +289,7 @@ def _plan_raw(
             f"--raw {path.name} is not a 10x HDF5 matrix; it must be the "
             "raw_feature_bc_matrix.h5 CellBender was run on."
         )
-    with h5py.File(path, "r") as handle:
+    with open_hdf5(path) as handle:
         raw = tenx._read_matrix(handle, options.genome)
         same = (
             raw.n_features == matrix.n_features
@@ -365,7 +365,7 @@ def _write_raw(
         )]
         for t, root in enumerate(roots)
     ]
-    with h5py.File(raw.path, "r") as handle:
+    with open_hdf5(raw.path) as handle:
         group = handle[raw.group]
         source = Matrix(
             tenx._AsCsr(group, (raw.n_barcodes, n_features)), spec.CSR_MATRIX,
@@ -454,7 +454,7 @@ class CellbenderImport(Converter):
         dst_format: str,
         options: Options,
     ) -> ConversionPlan:
-        with h5py.File(source, "r") as handle:
+        with open_hdf5(source) as handle:
             if not _has_latents(handle):
                 # Named with --from: without latents it is a plain 10x
                 # matrix, and calling it CellBender's would invent a result.
@@ -536,7 +536,7 @@ class CellbenderImport(Converter):
         matrix, latents, out_rows = detail.matrix, detail.latents, detail.out_rows
         n_out = matrix.n_barcodes if out_rows is None else out_rows.size
 
-        with h5py.File(plan.source, "r") as handle, ExitStack() as stack:
+        with open_hdf5(plan.source) as handle, ExitStack() as stack:
             group = handle[matrix.group]
             roots = [
                 stack.enter_context(

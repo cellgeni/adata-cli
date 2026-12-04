@@ -61,7 +61,7 @@ from adata.elements import spec
 from adata.elements.read import decode_str_array
 from adata.elements.write import ensure_anndata_skeleton, set_column_order
 from adata.formats.table import column_values, create_columns, drop_unused
-from adata.storage import create_dataset, is_zarr_path, open_store
+from adata.storage import create_dataset, is_zarr_path, open_hdf5, open_store
 
 _CENTROIDS = ("x_centroid", "y_centroid")
 _CELL_TABLES = ("cells.csv.gz", "cells.csv")
@@ -168,7 +168,7 @@ class XeniumImport(Converter):
             analysis = Path(unpacked.name)
             packed_but_empty = not any(analysis.rglob("*.csv"))
         warnings: List[str] = []
-        with h5py.File(matrix_path, "r") as handle:
+        with open_hdf5(matrix_path) as handle:
             if not tenx.sniff(matrix_path):
                 raise ValueError(f"{matrix_path.name} is not a 10x HDF5 matrix.")
             matrix, outputs, targets, warnings = tenx.plan_matrix_import(handle, output, options)
@@ -219,7 +219,7 @@ class XeniumImport(Converter):
         detail: _Plan = plan.detail
         matrix = detail.matrix
 
-        with h5py.File(detail.matrix_path, "r") as handle, ExitStack() as stack:
+        with open_hdf5(detail.matrix_path) as handle, ExitStack() as stack:
             group = handle[matrix.group]
             roots = [
                 stack.enter_context(open_store(path, "w", zarr_format=detail.zarr_format)).root

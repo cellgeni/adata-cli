@@ -173,6 +173,24 @@ allocation wait while it tries to free a huge page, and a step that takes
 seconds can take hours, nearly all of it system time. adata turns the
 request off for its run. To keep it, set `NUMPY_MADVISE_HUGEPAGE=1`.
 
+## Reading on Lustre and NFS
+
+`ADATA_IO=auto` reads `.h5ad` inputs on Lustre and NFS with adata's own
+direct-I/O reader, in large requests many at once, instead of h5py's one
+chunk at a time; elsewhere it keeps h5py. `ADATA_IO=direct` uses the reader
+on any filesystem. Set either once for a pipeline's environment, or give
+`--io` to one command. The output is the same whichever reads it.
+
+```bash
+export ADATA_IO=auto
+export ADATA_IO_BUFFER=512M   # the reader's own memory; 256M by default
+```
+
+Its memory is the fixed budget `ADATA_IO_BUFFER`, whatever the size of the
+input, on top of the blocks `--chunk` sets; give a job that much more. It
+is opt-in, and `h5py` the default, until it has been measured on the farm.
+See [Reading HDF5 inputs](../reference/commands.md#reading-hdf5-inputs).
+
 ## Exit codes and output streams
 
 | Exit code | Meaning |
