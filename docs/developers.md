@@ -258,9 +258,10 @@ uv run python -m benchmarks.run --tier smoke --case concat-inner --out results.j
 uv run python -m benchmarks.report results.json
 ```
 
-The `Benchmark` workflow runs the `ci` tier on every tag and commits the
-results to [Benchmarks](reference/benchmarks.md) and `docs/benchmarks/<tag>.json`.
-It reports and never gates; the complexity guards gate.
+`publish.yml` starts the `Benchmark` workflow once a release is out. It runs
+the `ci` tier and pushes the results, [Benchmarks](reference/benchmarks.md)
+and `docs/benchmarks/<tag>.json`, to a branch `benchmark/<tag>` for a pull
+request into `main`. It reports and never gates; the complexity guards gate.
 
 ## Releases
 
@@ -270,17 +271,27 @@ It reports and never gates; the complexity guards gate.
 3. Add a `## X.Y.Z` section at the top of `docs/changelog.md`: a summary
    paragraph, then whichever of `### Added`, `### Changed` and `### Fixed`
    apply, each entry led by a bold line and an issue link.
-4. Merge, then push a tag with no `v` prefix. The tag runs `publish.yml`,
-   which checks the tag against `pyproject.toml` and `docs/changelog.md`,
-   tests (`tests.yml`, including a build and smoke test of the image),
-   publishes to PyPI. Then, side by side, it calls `quay-on-tag.yml` to
-   build the image, check that it runs, and push that image, and creates
-   the GitHub release from the changelog section. If the tests fail or a check does not pass,
-   nothing is published. `:latest` moves only to the highest `X.Y.Z` tag.
-   Don't create the release by hand. The tag also runs `benchmark.yml` (the
-   benchmark page, which it also appends to the release notes), whose
-   measuring job has a read-only token; the job that commits the results
-   installs nothing.
+4. Merge, then tag the merge with no `v` prefix. The tag runs
+   `publish.yml`, which checks that the tag is on `main` and agrees with
+   `pyproject.toml` and `docs/changelog.md`, tests (`tests.yml`, including
+   a build and smoke test of the image), and publishes to PyPI once you
+   approve the `pypi` deployment. Then, side by side, it calls
+   `quay-on-tag.yml` to build the image, check that it runs, and push that
+   image, and creates the GitHub release from the changelog section, each
+   wrapped paragraph joined into one line. If the tests fail or a check
+   does not pass, nothing is published. `:latest` and GitHub's Latest move
+   only to the highest `X.Y.Z` tag. Don't create the release by hand.
+5. Last, `publish.yml` starts `benchmark.yml`, which pushes the benchmark
+   page to a branch `benchmark/<tag>` and appends a summary to the release
+   notes. Open the pull request its run's summary links. Its measuring job
+   has a read-only token; the job that pushes the results installs
+   nothing.
+
+One `Publish` run goes at a time and none is cancelled, so push one tag at a
+time. The gate is in the repository's settings, since a workflow runs as the
+tagged commit has it: only an admin can push a tag, and the `pypi` and `quay`
+environments take only `X.Y.Z` tags, `pypi` after your approval. Quay's
+secrets belong to the `quay` environment.
 
 A manual `Publish` dispatch to TestPyPI publishes there alone, from any ref;
 one to PyPI publishes, pushes the image and creates the release, only when
@@ -288,6 +299,10 @@ run from a tag, and fails from a branch.
 Workflows pin third-party actions by commit SHA, with the version in a
 comment, and pass tags and inputs to scripts through `env:`.
 `tests/test_release_pipeline.py` and the `workflow lint` job check both.
+Dependabot proposes new pins monthly, for the actions, `uv.lock` and the
+image's base. Vulnerabilities are reported privately, as
+[SECURITY.md](https://github.com/cellgeni/adata-cli/blob/main/SECURITY.md)
+says.
 
 `h5ad` as a command name, `info` and `convert` with `recast`'s flags are
 deprecated and stay until 1.0.0.

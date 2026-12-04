@@ -1,12 +1,13 @@
 """The workflows test what they say, publish only what passed, and hold no
 token they do not need.
 
-Three of the four workflows run only on a tag, so a mistake in them shows up
-at a release and nowhere earlier. These tests read the workflow files and the
-Dockerfile as GitHub and Docker would, and check the properties that matter
-at the next tag: which jobs can publish in which run, which hold a write
-token, and what each runs. The `workflows` job in tests.yml lints the same
-files with actionlint and zizmor.
+Three of the four workflows run only for a release, so a mistake in them
+shows up at a release and nowhere earlier. These tests read the workflow
+files, the Dockerfile and Dependabot's config as GitHub and Docker would, and
+check the properties that matter at the next tag: which jobs can publish in
+which run, which hold a write token, and what each runs. Their scripts run
+here against real git repositories and stand-ins for `gh`. The `workflows`
+job in tests.yml lints the same files with actionlint and zizmor.
 """
 
 from __future__ import annotations
@@ -18,8 +19,9 @@ from pathlib import Path
 
 import pytest
 # Not importorskip: a missing parser must fail these, not skip them. PyYAML
-# comes with zarr (through donfig).
+# comes with zarr (through donfig), and markdown-it-py with rich.
 import yaml
+from markdown_it import MarkdownIt
 
 ROOT = Path(__file__).parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -142,6 +144,48 @@ def test_each_run_publishes_exactly_what_passed(event, ref, target, failing, pub
         assert results[job] == "failure", f"{job} must run, so the run goes red"
 
 
+@pytest.mark.parametrize(
+    "event, target, failing, starts",
+    [
+        ("push", None, (), True),
+        ("workflow_dispatch", "pypi", (), True),
+        ("workflow_dispatch", "testpypi", (), False),
+        ("push", None, ("check-version",), False),
+        ("push", None, ("test",), False),
+        ("push", None, ("publish-pypi",), False),
+        ("push", None, ("github-release",), False),
+        # PyPI and the release page have the version, so it is measured.
+        ("push", None, ("image",), True),
+    ],
+    ids=[
+        "tag", "pypi-dispatch", "testpypi-dispatch", "tag-refused", "tests-fail",
+        "pypi-upload-fails", "release-fails", "image-fails",
+    ],
+)
+def test_the_benchmark_starts_only_once_the_release_is_out(
+    tmp_path, event, target, failing, starts
+):
+    """F195: up to 0.17.10 every tag pushed started benchmark.yml, beside
+    publish.yml, and its results were committed to main even for a tag that
+    publish.yml refused. Now only publish.yml starts it, once PyPI has the
+    version and the release page exists, by a dispatch from the tag."""
+    assert set(_load("benchmark.yml")["on"]) == {"workflow_dispatch"}
+    inputs = {"target": target} if target else {}
+    results = _run(_load("publish.yml"), event, TAG, inputs, failing)
+    assert (results["benchmark"] == "success") == starts
+
+    calls = tmp_path / "calls"
+    done = _bash(
+        _script("publish.yml", "benchmark", "start"), tmp_path,
+        PATH=_stand_in(tmp_path, "gh", 'echo "$*" >> "$CALLS"\n'),
+        CALLS=str(calls), TAG="0.17.5",
+    )
+    assert done.returncode == 0, done.stderr
+    assert calls.read_text() == (
+        "workflow run benchmark.yml --ref 0.17.5 -f tier=ci -f publish=true\n"
+    )
+
+
 def _script(workflow, job, step_id):
     steps = _load(workflow)["jobs"][job]["steps"]
     return next(step for step in steps if step.get("id") == step_id)["run"]
@@ -183,6 +227,82 @@ def test_check_version_passes_only_a_tag_that_names_the_version(
     assert (done.returncode == 0) == ok, done.stdout + done.stderr
     if ok:
         assert output.read_text() == f"version={declared}\n"
+
+
+#: git kept apart from the user's and the system's configuration (a signing
+#: key, hooks), with an identity of its own.
+GIT = {
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_AUTHOR_NAME": "adata-cli tests",
+    "GIT_AUTHOR_EMAIL": "tests@example.org",
+    "GIT_COMMITTER_NAME": "adata-cli tests",
+    "GIT_COMMITTER_EMAIL": "tests@example.org",
+}
+
+
+def _git(cwd, *args):
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env={**os.environ, **GIT},
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _release_history(repo):
+    """main is A, B. A release branch makes R off A; M merges it into main,
+    and S is what a squash merge would have put on main instead."""
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "A")
+    a = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "B")
+    b = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "-q", "-c", "release/0.17.5", a)
+    (repo / "pyproject.toml").write_text('[project]\nversion = "0.17.5"\n')
+    _git(repo, "add", "pyproject.toml")
+    _git(repo, "commit", "-q", "-m", "Release 0.17.5")
+    r = _git(repo, "rev-parse", "HEAD")
+    tree = f"{r}^{{tree}}"
+    m = _git(repo, "commit-tree", tree, "-p", b, "-p", r, "-m", "Merge release/0.17.5")
+    s = _git(repo, "commit-tree", tree, "-p", b, "-m", "Release 0.17.5 (squashed)")
+    return {"A": a, "B": b, "R": r, "M": m, "S": s}
+
+
+@pytest.mark.parametrize(
+    "tagged, main, ok",
+    [
+        ("B", "B", True),
+        ("A", "B", True),
+        ("R", "M", True),
+        ("R", "B", False),
+        ("R", "S", False),
+        ("B", None, False),
+    ],
+    ids=[
+        "main", "earlier-on-main", "merged-release-branch", "unmerged-release-branch",
+        "squash-merged-release-branch", "main-not-fetched",
+    ],
+)
+def test_a_release_tag_must_be_on_main(tmp_path, tagged, main, ok):
+    """F193: release tags were not restricted to commits on main. The
+    repository's settings are the gate now; check-version adds the check
+    that the tagged commit is one main has, as git itself answers it, so a
+    tag pushed by mistake on an unmerged or squashed branch publishes
+    nothing."""
+    job = _load("publish.yml")["jobs"]["check-version"]
+    checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["fetch-depth"] == 0, "check-version needs main's history"
+
+    commits = _release_history(tmp_path)
+    _git(tmp_path, "checkout", "-q", "--detach", commits[tagged])
+    if main:
+        _git(tmp_path, "update-ref", "refs/remotes/origin/main", commits[main])
+    done = _bash(
+        _script("publish.yml", "check-version", "on-main"), tmp_path,
+        GITHUB_REF_NAME="0.17.5", **GIT,
+    )
+    assert (done.returncode == 0) == ok, done.stdout + done.stderr
+    if not ok:
+        assert "::error::" in done.stdout
 
 
 @pytest.mark.parametrize(
@@ -238,6 +358,71 @@ def test_the_real_changelog_gives_notes_for_its_newest_release(tmp_path):
     assert notes.strip() and "\n## " not in notes
 
 
+def _rendered_on_the_site(markdown):
+    """As the changelog's page shows it: a newline inside a paragraph is a
+    space."""
+    md = MarkdownIt("commonmark").enable("table")
+    md.add_render_rule("softbreak", lambda *args, **kwargs: " ")
+    return md.render(markdown)
+
+
+def _rendered_on_github(markdown):
+    """As GitHub shows a release's notes: every newline inside a paragraph
+    is a line break."""
+    return MarkdownIt("commonmark", {"breaks": True}).enable("table").render(markdown)
+
+
+def _notes(tmp_path, changelog, tag):
+    """The changelog section, and the notes github-release makes of it."""
+    (tmp_path / "docs").mkdir(exist_ok=True)
+    (tmp_path / "docs" / "changelog.md").write_text(changelog)
+    done = _bash(_script("publish.yml", "github-release", "notes"), tmp_path, TAG=tag)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return (tmp_path / "section.md").read_text(), (tmp_path / "notes.md").read_text()
+
+
+def test_the_release_notes_read_as_the_changelog_does(tmp_path):
+    """F197: GitHub shows each newline in a release's notes as a line break,
+    and the notes were the changelog's section as wrapped, so every release
+    page from 0.17.7 showed its paragraphs ragged. Every section of the real
+    changelog now gives notes that GitHub shows as the site shows the
+    section; markdown-it, set as each of them renders, is the oracle."""
+    changelog = (ROOT / "docs" / "changelog.md").read_text()
+    tags = re.findall(r"^## (\S+)$", changelog, re.M)
+    assert len(tags) > 20
+    for tag in tags:
+        section, notes = _notes(tmp_path, changelog, tag)
+        assert _rendered_on_github(notes) == _rendered_on_the_site(section), tag
+    # What the oracle tells apart: the newest section as it was published.
+    section, _ = _notes(tmp_path, changelog, tags[0])
+    assert _rendered_on_github(section) != _rendered_on_the_site(section)
+
+
+def test_the_release_notes_keep_the_lines_markdown_keeps(tmp_path):
+    """F197: unwrapping must join only what Markdown joins. A heading, a
+    list item, a numbered item, a quote, a table row, a fence's lines and a
+    hard break keep their own lines; a wrapped line that only looks like a
+    list item (`0.`) or a heading (`#139`) joins the line before it."""
+    section = (
+        "\nA paragraph wrapped\nacross three lines, as the\nchangelog wraps it.\n"
+        "### Fixed\n\n"
+        "- **A lead** ([#1](https://example.org/1)). The text wraps, and the\n"
+        "  command exited\n  0.\n"
+        "  - A nested item that\n    wraps too.\n"
+        "- An item that names\n  #139 at the start of a line, and breaks here\\\n"
+        "  on purpose.\n\n"
+        "1. A numbered item\n   that wraps.\n2. The next one.\n\n"
+        "> A quote.\n\n"
+        "| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+        "```bash\nadata view a.h5ad\nadata ls a.h5ad\n```\n\n"
+        "A paragraph after\na fence.\n"
+    )
+    _, notes = _notes(tmp_path, f"# Changelog\n\n## 0.17.5\n{section}## 0.17.4\n", "0.17.5")
+    assert _rendered_on_github(notes) == _rendered_on_the_site(section)
+    assert "adata view a.h5ad\nadata ls a.h5ad\n" in notes
+    assert "| a | b |\n|---|---|\n" in notes
+
+
 def test_the_image_is_pushed_only_from_publish():
     """F143: quay-on-tag.yml ran on every tag by itself until 0.17.4."""
     assert set(_load("quay-on-tag.yml")["on"]) == {"workflow_call"}
@@ -246,18 +431,50 @@ def test_the_image_is_pushed_only_from_publish():
     assert "inherit" not in str(image.get("secrets")), "pass Quay's secrets by name"
 
 
-def _stand_in_git(tmp_path, tags, *, fails=False):
-    """A `git` on PATH that answers `ls-remote --tags` with these tags."""
+def test_every_job_that_publishes_runs_in_an_environment():
+    """F193: the publishing environment was not restricted. Every job that
+    can publish now runs in an environment, which is where the repository's
+    settings restrict it (release tags only, and for PyPI the maintainer's
+    approval): PyPI's token comes only to a job in `pypi` or `testpypi`, and
+    Quay's secrets only to a job in `quay`."""
+    jobs = {
+        (name, job_name): job
+        for name in _workflows()
+        for job_name, job in _load(name)["jobs"].items()
+    }
+    assert jobs["publish.yml", "publish-pypi"]["environment"] == "pypi"
+    assert jobs["publish.yml", "publish-testpypi"]["environment"] == "testpypi"
+    assert jobs["quay-on-tag.yml", "docker"]["environment"] == "quay"
+    for (name, job_name), job in jobs.items():
+        if "uses" in job:
+            continue  # its called workflow's jobs are checked here
+        if (job.get("permissions") or {}).get("id-token") == "write":
+            assert job.get("environment") in {"pypi", "testpypi"}, f"{name}: {job_name}"
+        if "secrets.QUAY_" in str(job):
+            assert job.get("environment") == "quay", f"{name}: {job_name}"
+
+
+def _stand_in(tmp_path, name, body):
+    """A `name` on PATH, ahead of the real one, that runs this shell body."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    listing = "".join(f"{'0' * 40}\trefs/tags/{tag}\n" for tag in tags)
-    body = "exit 128\n" if fails else f"cat <<'EOF'\n{listing}EOF\n"
-    (bin_dir / "git").write_text("#!/bin/sh\n" + body)
-    (bin_dir / "git").chmod(0o755)
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / name).write_text("#!/bin/sh\n" + body)
+    (bin_dir / name).chmod(0o755)
     return f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
 
 
-@pytest.mark.parametrize(
+def _stand_in_git(tmp_path, tags, *, fails=False):
+    """A `git` on PATH that answers `ls-remote --tags` with these tags."""
+    listing = "".join(f"{'0' * 40}\trefs/tags/{tag}\n" for tag in tags)
+    body = "exit 128\n" if fails else f"cat <<'EOF'\n{listing}EOF\n"
+    return _stand_in(tmp_path, "git", body)
+
+
+#: quay.io's :latest and GitHub's Latest are decided by the same test, each
+#: in the job that acts on it.
+LATEST_STEPS = [("quay-on-tag.yml", "docker"), ("publish.yml", "github-release")]
+
+LATEST_CASES = pytest.mark.parametrize(
     "version, tags, latest",
     [
         ("0.17.5", ["0.9.0", "0.17.4", "0.17.5"], "true"),
@@ -268,6 +485,9 @@ def _stand_in_git(tmp_path, tags, *, fails=False):
     ],
     ids=["newest", "by-number", "backport", "rc", "hyphenated-pre-release"],
 )
+
+
+@LATEST_CASES
 def test_latest_moves_only_to_the_newest_final_release(tmp_path, version, tags, latest):
     """F143: up to 0.17.4 :latest moved for any tag without a hyphen, so
     1.0.0rc1, or a 0.16.x backport tagged after 0.17.0, would have taken it.
@@ -286,13 +506,59 @@ def test_latest_moves_only_to_the_newest_final_release(tmp_path, version, tags, 
     assert output.read_text() == f"latest={latest}\n"
 
 
-def test_a_failed_tag_lookup_fails_the_image_job(tmp_path):
-    """F143: GitHub runs a `run:` script as `bash -e`, without pipefail, so a
-    failed `git ls-remote` read as "no release is newer" and the job went on
-    to push with :latest left behind."""
+@LATEST_CASES
+def test_a_release_is_marked_latest_only_when_it_is_the_newest(
+    tmp_path, version, tags, latest
+):
+    """F198: `gh release create` marks a new release Latest unless told
+    otherwise, so a 0.16.x backport tagged after 0.17.0 would have become
+    GitHub's Latest release while quay.io's :latest stayed on 0.17. The
+    release now asks for Latest exactly when :latest would move: the same
+    test, run against a stand-in for `git ls-remote`, and what the release
+    step then asks of a stand-in `gh`."""
+    assert _script("publish.yml", "github-release", "latest") == _script(
+        "quay-on-tag.yml", "docker", "latest"
+    ), "the two decisions must be the same test"
+
     output = tmp_path / "output"
     done = _bash(
-        _script("quay-on-tag.yml", "docker", "latest"), tmp_path,
+        _script("publish.yml", "github-release", "latest"), tmp_path,
+        PATH=_stand_in_git(tmp_path, tags), VERSION=version,
+        GITHUB_OUTPUT=str(output),
+    )
+    assert done.returncode == 0, done.stderr
+    assert output.read_text() == f"latest={latest}\n"
+
+    # No release yet, so the step creates one, with what the step above put out.
+    calls = tmp_path / "calls"
+    gh = 'echo "$*" >> "$CALLS"\n[ "$1 $2" = "release view" ] && exit 1\nexit 0\n'
+    done = _bash(
+        _script("publish.yml", "github-release", "create"), tmp_path,
+        PATH=_stand_in(tmp_path, "gh", gh), CALLS=str(calls),
+        TAG=version, LATEST=output.read_text().strip().split("=")[1],
+    )
+    assert done.returncode == 0, done.stderr
+    create = calls.read_text().splitlines()[-1]
+    assert create == (
+        f"release create {version} --verify-tag --title {version} "
+        f"--notes-file notes.md --latest={latest}"
+    )
+    step = next(
+        s for s in _load("publish.yml")["jobs"]["github-release"]["steps"]
+        if s.get("id") == "create"
+    )
+    assert step["env"]["LATEST"] == "${{ steps.latest.outputs.latest }}"
+
+
+@pytest.mark.parametrize("workflow, job", LATEST_STEPS, ids=["image", "release"])
+def test_a_failed_tag_lookup_fails_the_job(tmp_path, workflow, job):
+    """F143: GitHub runs a `run:` script as `bash -e`, without pipefail, so a
+    failed `git ls-remote` read as "no release is newer" and the job went on
+    to push with :latest left behind. The release's step is the same test,
+    and fails the same way."""
+    output = tmp_path / "output"
+    done = _bash(
+        _script(workflow, job, "latest"), tmp_path,
         PATH=_stand_in_git(tmp_path, [], fails=True), VERSION="0.17.5",
         GITHUB_OUTPUT=str(output),
     )
@@ -340,32 +606,107 @@ def test_the_lint_runs_on_pull_requests_and_not_inside_a_release():
 
 
 @pytest.mark.parametrize(
-    "event, ref, publish, measured, commits",
+    "ref, publish, measured, pushes",
     [
-        ("push", TAG, None, "true", True),
-        ("push", TAG, None, "", False),
-        ("workflow_dispatch", TAG, False, "true", False),
-        ("workflow_dispatch", TAG, True, "true", True),
-        ("workflow_dispatch", "refs/heads/main", True, "true", True),
-        ("workflow_dispatch", "refs/heads/main", False, "true", False),
+        # What publish.yml dispatches once a release is out.
+        (TAG, True, "true", True),
+        (TAG, True, "", False),
+        (TAG, False, "true", False),
+        ("refs/heads/main", True, "true", True),
+        ("refs/heads/main", False, "true", False),
     ],
     ids=[
-        "tag", "tag-not-measured", "dispatch-from-tag", "dispatch-from-tag-publish",
+        "release", "release-not-measured", "dispatch-from-tag",
         "dispatch-from-branch-publish", "dispatch-from-branch",
     ],
 )
-def test_benchmark_results_are_committed_only_when_measured_and_asked_for(
-    event, ref, publish, measured, commits
+def test_benchmark_results_are_pushed_only_when_measured_and_asked_for(
+    ref, publish, measured, pushes
 ):
     """F084, F085: the job that can push runs only after a measurement, and
     a dispatch from a tag that did not ask to publish no longer overwrites
     that release's results with another tier."""
-    inputs = {"publish": publish} if publish is not None else {}
     results = _run(
-        _load("benchmark.yml"), event, ref, inputs,
+        _load("benchmark.yml"), "workflow_dispatch", ref, {"publish": publish},
         outputs={"benchmark": {"measured": measured}},
     )
-    assert (results["publish"] == "success") == commits
+    assert (results["publish"] == "success") == pushes
+
+
+#: `python3 -m benchmarks.report RESULTS --out FILE` writes the summary, and
+#: `... --docs DIR --publish` the page and the run's raw numbers.
+REPORT = """\
+case "$4" in
+  --out) echo "summary" > "$5" ;;
+  --docs)
+    mkdir -p "$5/reference" "$5/benchmarks"
+    cat "$3" > "$5/reference/benchmarks.md"
+    cp "$3" "$5/benchmarks/0.17.5.json" ;;
+esac
+"""
+
+
+def test_benchmark_results_go_to_a_branch_for_a_pull_request(tmp_path):
+    """F195: up to 0.17.10 the benchmark committed its results to main
+    itself, unreviewed, with `[skip ci]`; a ruleset on main refuses that
+    push, and a pull request from a `[skip ci]` commit gets no checks. The
+    step now pushes a branch off main, which a re-run replaces, and links
+    the pull request to open. git is the oracle for what reached the
+    remote."""
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _git(seed, "init", "-q", "-b", "main")
+    _git(seed, "commit", "-q", "--allow-empty", "-m", "main")
+    _git(tmp_path, "clone", "-q", "--bare", str(seed), str(origin))
+    main = _git(origin, "rev-parse", "refs/heads/main")
+
+    for run, numbers in enumerate(["first run\n", "re-run\n"]):
+        checkout = tmp_path / f"checkout{run}"
+        _git(tmp_path, "clone", "-q", "--branch", "main", str(origin), str(checkout))
+        results = tmp_path / "runner" / "results" / "results.json"
+        results.parent.mkdir(parents=True, exist_ok=True)
+        results.write_text(numbers)
+        summary = tmp_path / f"summary{run}.md"
+        done = _bash(
+            _script("benchmark.yml", "publish", "push"), checkout,
+            PATH=_stand_in(tmp_path, "python3", REPORT),
+            REF_NAME="0.17.5", RUNNER_TEMP=str(tmp_path / "runner"),
+            GITHUB_SERVER_URL="https://github.com",
+            GITHUB_REPOSITORY="cellgeni/adata-cli",
+            GITHUB_STEP_SUMMARY=str(summary), **GIT,
+        )
+        assert done.returncode == 0, done.stdout + done.stderr
+
+        assert _git(origin, "rev-parse", "refs/heads/main") == main, "main moved"
+        branch = "refs/heads/benchmark/0.17.5"
+        assert _git(origin, "rev-parse", f"{branch}^") == main
+        assert _git(origin, "show", f"{branch}:docs/benchmarks/0.17.5.json") == numbers.strip()
+        assert _git(origin, "log", "-1", "--format=%s", branch) == "Benchmark results for 0.17.5"
+        link = "https://github.com/cellgeni/adata-cli/compare/main...benchmark/0.17.5?expand=1"
+        assert link in summary.read_text() and link in done.stdout
+
+
+def test_one_release_runs_at_a_time_and_none_is_cancelled():
+    """F196: two tags pushed together ran two releases at once, which raced
+    to move quay.io's :latest and GitHub's Latest. publish.yml now has one
+    concurrency group for every run, whatever its ref, and never cancels a
+    run in progress: one stopped after PyPI has the version would leave it
+    with no image or release page."""
+    concurrency = _load("publish.yml")["concurrency"]
+    assert "${{" not in concurrency["group"], "one group for every tag"
+    assert concurrency["cancel-in-progress"] is False
+
+
+@pytest.mark.parametrize("name", _workflows())
+def test_every_job_has_a_timeout(name):
+    """F196: publish.yml's jobs had no timeout, so a hung step could hold a
+    release run, and the tokens it was given, for GitHub's default of six
+    hours. A job that calls a workflow takes no timeout of its own; the
+    called workflow's jobs are checked here too."""
+    for job_name, job in _load(name)["jobs"].items():
+        if "uses" not in job:
+            assert 0 < job.get("timeout-minutes", 0) <= 90, f"{name}: {job_name}"
 
 
 LEVELS = {"none": 0, "read": 1, "write": 2}
@@ -510,3 +851,43 @@ def test_every_workflow_installs_the_same_uv():
                     versions.add(str((step.get("with") or {}).get("version")))
     assert len(versions) == 1, versions
     assert re.fullmatch(r"\d+\.\d+\.\d+", versions.pop())
+
+
+def test_dependabot_watches_everything_this_repository_pins():
+    """F194: nothing proposed updates to what the repository pins. The
+    actions are pinned by commit, so without Dependabot they never moved,
+    not even for an advisory, and neither did the lock or the image's base.
+    Each ecosystem is checked against the files Dependabot reads for it."""
+    config = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text())
+    assert config["version"] == 2
+    updates = {update["package-ecosystem"]: update for update in config["updates"]}
+    assert set(updates) == {"github-actions", "uv", "docker"}
+    assert all(update["directory"] == "/" for update in updates.values())
+    for update in updates.values():
+        assert update["schedule"]["interval"] in {"daily", "weekly", "monthly"}
+        assert update["cooldown"]["default-days"] >= 7
+
+    # github-actions reads .github/workflows, where every action is pinned
+    # by commit with its version in a comment, which Dependabot keeps.
+    assert _workflows()
+    # uv reads uv.lock, and moves only it: pyproject.toml's lower bounds
+    # are the floors that CI tests, and move by hand.
+    assert (ROOT / "uv.lock").is_file()
+    assert updates["uv"]["versioning-strategy"] == "lockfile-only"
+    # docker reads the Dockerfile, and moves a digest only with the tag that
+    # names its version.
+    base = re.findall(r"^FROM\s+(\S+)", (ROOT / "Dockerfile").read_text(), re.M)
+    assert base and all(re.fullmatch(r"[^@\s]+:[^@\s]+@sha256:[0-9a-f]{64}", b) for b in base)
+
+
+def test_a_vulnerability_has_a_private_way_to_be_reported():
+    """F194: there was no SECURITY.md, so whoever found a file that made
+    adata run its code had no private way to say so, and the obvious public
+    one. It points to GitHub's private vulnerability reporting for this
+    repository, the one pyproject.toml names."""
+    policy = (ROOT / "SECURITY.md").read_text()
+    repository = re.search(
+        r'^Repository = "(.+)"$', (ROOT / "pyproject.toml").read_text(), re.M
+    )[1]
+    assert f"{repository}/security/advisories/new" in policy
+    assert f"{repository}/issues" not in policy

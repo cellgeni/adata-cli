@@ -1,0 +1,43 @@
+# Dependabot opens pull requests that move what this repository pins: the
+# actions in .github/workflows (pinned by commit, with the version in a
+# comment, which Dependabot keeps), the lock, and the image's base. These
+# version updates come monthly, one pull request per ecosystem. With
+# Dependabot security updates on (a repository setting), a pull request
+# also comes as soon as an advisory names a version pinned here.
+#
+# Each waits a week after a release before proposing it: a release that
+# was compromised, or broken, is usually pulled within days.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # uv.lock alone. pyproject.toml's lower bounds are floors that CI installs
+  # and tests (the floors job), so they move by hand, with a reason.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: monthly
+    versioning-strategy: lockfile-only
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]
+
+  # The Dockerfile's base image, tag and digest together. Its tag names the
+  # uv it ships, so this moves the image's uv too; the uv the workflows
+  # install is setup-uv's `version`, which Dependabot does not read.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
