@@ -178,9 +178,18 @@ The ordering operators compare numbers. For text, use `==`, `!=` or `in`. See
 ### `First dimension mismatch: input has 2000 rows, but obs has 2688 cells.`
 
 `import` checks an array's length against the axis its path implies:
-`obsm/...` and obs's columns against obs, `varm/...` and var's columns
-against var, `X` and layers against both, and `raw/...` against raw's own
-variables. The input belongs to another store, or is transposed.
+`obsm/...`, `obsp/...` and obs's columns against obs; `varm/...`, `varp/...`
+and var's columns against var; `X`, layers and `raw/X` against obs (and
+their columns against var, or raw's variables); `raw/varm/...` against raw's
+own variables. The input belongs to another store, or is transposed.
+
+### `Row count mismatch: input has 2 rows, but raw has 4 variables.`
+
+A table imported as a whole frame, or an array imported as a column of one,
+has a row for each of the frame's: obs's cells, var's features, raw's own
+variables for `raw/var`, which are usually more than var's, and for a frame
+elsewhere, such as one in `uns`, its own rows (`... but 'uns/table' has 4
+rows.`).
 
 ### `'obs' must hold a dataframe; writing an array there would leave a store anndata cannot read.`
 

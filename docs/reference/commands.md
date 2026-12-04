@@ -520,8 +520,9 @@ back exactly.
 ## `import`
 
 Write data into a store at any path of the AnnData layout: in `X`, `obs`,
-`var`, `obsm`, `varm`, `obsp`, `varp`, `layers`, `uns` or `raw`. All
-subcommands need `--output`/`-o` or `--inplace`, and refuse both at once.
+`var`, `obsm`, `varm`, `obsp`, `varp`, `layers`, `uns` or `raw` (and, in a
+MuData `.h5mu`, its own `mod`, `obsmap` and `varmap`). All subcommands need
+`--output`/`-o` or `--inplace`, and refuse both at once.
 
 An import never edits a store in place. The source is copied beside the
 destination (beside itself with `--inplace`), the element is written into
@@ -561,8 +562,7 @@ store.
 An element of a kind the AnnData layout does not allow where it would go is
 refused before anything is written, since anndata could not then read the
 store: anything outside the layout's top level, such as `variance_explained`
-(put it in `uns`), since anndata cannot read a store holding a top-level
-element it does not know; an array, a matrix, an image or JSON in place of
+(put it in `uns`); an array, a matrix, an image or JSON in place of
 `obs`, `var` or `raw/var`; anything in place of the whole of `obsm`, `varm`,
 `obsp`, `varp` or `layers`, or of `uns` but a JSON object; JSON or a
 dataframe as `X`; an array that is not 1-D as a column of a dataframe. Name
@@ -573,8 +573,8 @@ An array written into a dataframe, such as `obs/score` (or a column of
 `var`, of `raw/var`, or of a frame in `obsm` or `uns`), is a column of it:
 it is added to the frame's `column-order`, from which anndata reads a
 frame's columns, and a column it replaces keeps its place. It is refused if
-it is not as long as the frame or the store has no such frame, and if it is
-named as the frame's index, which it would replace, or `_index` or
+it is not as long as the frame, if the store holds no such dataframe, or if
+it is named as the frame's index, which it would replace, or `_index` or
 `__categories`, which anndata keeps for a frame's index and, in older
 stores, its categories.
 

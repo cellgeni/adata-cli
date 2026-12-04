@@ -80,7 +80,7 @@ def test_correct_shapes_are_accepted(root, path, shape):
         ("raw/X", (N_OBS,), "raw/X requires 2D"),
         ("raw/varm/PCs", (99, 3), "raw has 5 variables"),
         ("obs/score", (99,), "obs has 3 cells"),
-        ("obs/score", (N_OBS, 2), "which holds 1-D arrays, but the input's shape is 3x2"),
+        ("obs/score", (N_OBS, 2), "which holds 1-D arrays, but the input's shape is 3×2"),
         ("raw/var/score", (N_VAR,), "raw has 5 variables"),
         ("obsm/s", (), "'obsm/s' needs one row per cell (3), but the input is a scalar"),
         ("varm/s", (), "'varm/s' needs one row per feature (2), but the input is a scalar"),
@@ -157,8 +157,12 @@ def test_a_top_level_name_outside_the_layout_is_refused(path):
         check_target(path, "array")
 
 
-@pytest.mark.parametrize("path", [*TOP_LEVEL[:-1], "raw/X", "raw/varm/PCs", "uns/anything/deep"])
+@pytest.mark.parametrize(
+    "path", [*TOP_LEVEL[:-1], "raw/X", "raw/varm/PCs", "uns/anything/deep", "mod/rna/obsm/X_umap", "obsmap/rna"]
+)
 def test_every_name_of_the_layout_is_still_a_target(path):
+    """A MuData store's own groups (`mod/rna/...`) are written to as before:
+    an .h5mu is an HDF5 file like any other here."""
     kind = "dataframe" if path in DATAFRAME_PATHS else "dict" if path == "uns" else "array"
     if path in ("obsm", "varm", "obsp", "varp", "layers"):
         path = f"{path}/entry"
@@ -183,7 +187,44 @@ def test_a_column_of_a_frame_outside_obs_and_var_is_measured_against_its_index(n
         ew.write_dataframe_header(root["uns"], "table", ["a", "b", "c", "d"], [])
     with opener("r") as root:
         validate_dimensions(root, "uns/table/score", (4,), console)
-        with pytest.raises(ValueError, match="input has 3 rows, but 'uns/table' has 4"):
+        with pytest.raises(ValueError, match="input has 3 rows, but 'uns/table' has 4 rows"):
             validate_dimensions(root, "uns/table/score", (3,), console)
         with pytest.raises(ValueError, match="is the index of 'uns/table'"):
             validate_dimensions(root, "uns/table/_index", (4,), console)
+
+
+@pytest.mark.parametrize("path", ["raw/var/ft/categories", "raw/var/sub/col"])
+@pytest.mark.parametrize("shape", [(2,), ()], ids=["two", "scalar"])
+def test_a_path_inside_a_column_of_raw_var_is_not_measured_as_a_column(root, path, shape, capsys):
+    """F200's check measures the columns of raw/var, not paths inside one: a
+    categorical's two labels were refused because raw has 5 variables, and
+    a scalar there failed with 'tuple index out of range'."""
+    validate_dimensions(root, path, shape, console)
+    assert "No dimension validation" in capsys.readouterr().err
+
+
+def test_a_frame_encoded_as_anything_but_a_dataframe_takes_no_column(new_store):
+    """F199: a column of a raw/var that 0.17.8 had made a dict (importing
+    into a store with no raw did) was written unmeasured and unlisted, and
+    anndata showed no column."""
+    path, opener = new_store()
+    with opener("a") as root:
+        ew.write_mapping(ew.write_mapping(root, "raw"), "var")
+    with opener("r") as root:
+        with pytest.raises(ValueError, match="which this store does not hold as a dataframe"):
+            validate_dimensions(root, "raw/var/other", (7,), console)
+
+
+def test_a_frame_with_no_encoding_takes_a_column(new_store):
+    """anndata reads an obs group with no encoding, as older writers left
+    it, with every member as a column, so such a frame takes one."""
+    path, opener = new_store()
+    with opener("a") as root:
+        for key in list(root["obs"].attrs):
+            if key != "_index":
+                del root["obs"].attrs[key]
+    with opener("r") as root:
+        assert "encoding-type" not in root["obs"].attrs
+        validate_dimensions(root, "obs/score", (N_OBS,), console)
+        with pytest.raises(ValueError, match="is the index of 'obs'"):
+            validate_dimensions(root, "obs/_index", (N_OBS,), console)

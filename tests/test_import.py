@@ -18,6 +18,7 @@ from rich.console import Console
 
 from adata.cli import app
 from tests.conftest import backend_path, backend_zarr_format
+from tests.reference_stores import legacy_store
 
 
 runner = CliRunner()
@@ -1144,6 +1145,35 @@ def test_a_replaced_column_keeps_its_place_and_is_listed_once(written, temp_dir)
     np.testing.assert_array_equal(obs["a"].to_numpy(), np.load(temp_dir / "a.npy"))
 
 
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
+def test_a_column_imported_into_a_store_anndata_0_7_wrote_is_listed(temp_dir, fmt):
+    """F199, in anndata 0.7's layout (frames of version 0.1.0, categoricals'
+    labels in `__categories`): the new column is listed after the others,
+    which read back as they did."""
+
+    def read(path):
+        # anndata warns that the layout is old; that is the point here.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return ad.read_h5ad(path) if fmt == "h5ad" else ad.read_zarr(path)
+
+    source = legacy_store(fmt, temp_dir / "legacy")
+    before = read(source).obs
+    np.save(temp_dir / "v.npy", np.arange(len(before), dtype="float64"))
+    out = temp_dir / f"out.{fmt}"
+
+    result = runner.invoke(
+        app, ["import", "array", str(source), "obs/imported", str(temp_dir / "v.npy"), "-o", str(out)]
+    )
+
+    assert result.exit_code == 0, _out(result)
+    after = read(out).obs
+    assert list(after.columns) == list(before.columns) + ["imported"]
+    for column in before.columns:
+        pd.testing.assert_series_equal(after[column], before[column])
+    np.testing.assert_array_equal(after["imported"].to_numpy(), np.load(temp_dir / "v.npy"))
+
+
 def test_a_column_of_a_frame_in_obsm_or_uns_is_listed_and_measured(temp_dir, backend):
     """F199: a column of any dataframe, not only obs's, was written without
     being listed, so anndata never read it. A frame in uns, which no axis
@@ -1173,7 +1203,7 @@ def test_a_column_of_a_frame_in_obsm_or_uns_is_listed_and_measured(temp_dir, bac
 
     result, out = _import("array", store, "uns/table/wrong", temp_dir / "rows.npy")
     assert result.exit_code == 1
-    assert "Row count mismatch: input has 6 rows, but 'uns/table' has 4." in _out(result)
+    assert "Row count mismatch: input has 6 rows, but 'uns/table' has 4 rows." in _out(result)
     assert not out.exists()
     assert list(_read(store).uns["table"].columns) == ["b"]
 
@@ -1200,11 +1230,10 @@ def test_a_column_named_as_the_index_is_refused(temp_dir, backend, index_name, e
     store = _write_as(obj, temp_dir, backend, "named")
     np.save(temp_dir / "v.npy", np.arange(N_OBS, dtype="float64"))
 
-    result, out = _import("array", store, entry, temp_dir / "v.npy")
+    result = runner.invoke(app, ["import", "array", str(store), entry, str(temp_dir / "v.npy"), "--inplace"])
 
     assert result.exit_code == 1
     assert message in _out(result)
-    assert not out.exists()
     kept = _read(store).obs
     assert list(kept.index) == [f"c{i}" for i in range(N_OBS)]
     assert list(kept.columns) == ["n"]
@@ -1257,12 +1286,11 @@ def test_an_input_without_the_dimensions_its_path_needs_is_refused_by_name(
     source = temp_dir / "v.npy"
     np.save(source, np.ones(shape))
 
-    result, out = _import("array", written, entry, source)
+    result = runner.invoke(app, ["import", "array", str(written), entry, str(source), "--inplace"])
 
     assert result.exit_code == 1
     assert message in _out(result)
     assert "tuple index" not in _out(result)
-    assert not out.exists()
     kept = _read(written)
     assert set(kept.obsm) == {"X_pca"} and set(kept.obsp) == {"distances"}
 
@@ -1287,26 +1315,96 @@ def test_a_top_level_key_outside_the_layout_is_refused_for_what_it_is(
     np.save(temp_dir / "v.npy", np.arange(7, dtype="float64"))
     (temp_dir / "p.json").write_text('{"a": 1}')
 
-    result, out = _import(kind, written, entry, temp_dir / source)
+    result = runner.invoke(app, ["import", kind, str(written), entry, str(temp_dir / source), "--inplace"])
 
     assert result.exit_code == 1
     assert f"'{entry}' is outside the AnnData layout" in _out(result)
     assert f"Put it in uns, such as 'uns/{entry}'" in _out(result)
     assert "features" not in _out(result)
-    assert not out.exists()
     assert _read(written).shape == (N_OBS, 3)
 
 
-def test_anndata_cannot_read_a_store_holding_a_top_level_key_outside_its_layout(temp_dir):
+def test_anndata_cannot_read_a_store_holding_a_top_level_key_outside_its_layout(written, backend):
     """F202's oracle: anndata hands every top-level member to `AnnData()`,
     so one it does not know leaves the whole store unreadable. That is why
     `import` refuses such a key, where the audit expected it written."""
-    path = temp_dir / "extra.h5ad"
-    ad.AnnData(X=np.zeros((2, 3), dtype="float32")).write_h5ad(path)
-    with h5py.File(path, "a") as handle:
-        extra = handle.create_dataset("variance_explained", data=np.arange(3.0))
-        extra.attrs["encoding-type"] = "array"
-        extra.attrs["encoding-version"] = "0.2.0"
+    from adata.elements.write import write_dense
+    from adata.storage import open_store
+
+    with open_store(written, "a", zarr_format=backend_zarr_format(backend)) as store:
+        write_dense(store.root, "variance_explained", np.arange(3.0))
 
     with pytest.raises(TypeError, match="variance_explained"):
-        _read(path)
+        _read(written)
+
+
+def test_a_text_column_goes_into_a_frame_that_had_none(temp_dir, backend):
+    """F199 for text, into a frame with no columns, whose `column-order` is
+    empty (on HDF5, an empty array of floats): anndata lists the column."""
+    obj = ad.AnnData(
+        X=np.zeros((N_OBS, 2), dtype="float32"),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(N_OBS)]),
+    )
+    store = _write_as(obj, temp_dir, backend, "bare")
+    labels = np.array([f"type {i % 2}" for i in range(N_OBS)])
+    np.save(temp_dir / "labels.npy", labels)
+
+    result, out = _import("array", store, "obs/label", temp_dir / "labels.npy")
+
+    assert result.exit_code == 0, _out(result)
+    obs = _read(out).obs
+    assert list(obs.columns) == ["label"]
+    assert obs["label"].astype(str).tolist() == labels.tolist()
+
+
+def test_a_column_goes_into_an_obs_with_no_encoding_as_anndata_reads_one(temp_dir):
+    """anndata reads an obs group with no encoding, as some older writers
+    left it, with every member but `obs_names` as a column. Such a frame
+    takes a column, with no `column-order` to list it in, rather than
+    being refused as a frame encoded as something else is."""
+    store = temp_dir / "unencoded.h5ad"
+    with h5py.File(store, "w") as handle:
+        for axis, names in (("obs", [f"c{i}" for i in range(N_OBS)]), ("var", ["g1", "g2"])):
+            group = handle.create_group(axis)
+            group.attrs["_index"] = f"{axis}_names"
+            group.create_dataset(f"{axis}_names", data=np.array(names, dtype="S"))
+        handle["obs"].create_dataset("n", data=np.arange(N_OBS))
+        handle.create_dataset("X", data=np.zeros((N_OBS, 2), dtype="float32"))
+    np.save(temp_dir / "v.npy", np.arange(N_OBS) + 0.5)
+
+    result, out = _import("array", store, "obs/score", temp_dir / "v.npy")
+
+    assert result.exit_code == 0, _out(result)
+    with warnings.catch_warnings():
+        # anndata warns that the store has no encoding; that is the point.
+        warnings.simplefilter("ignore")
+        got = ad.read_h5ad(out)
+    assert list(got.obs_names) == [f"c{i}" for i in range(N_OBS)]
+    assert sorted(got.obs.columns) == ["n", "score"]
+    np.testing.assert_array_equal(got.obs["score"].to_numpy(), np.load(temp_dir / "v.npy"))
+
+
+def test_a_modality_of_an_h5mu_is_still_a_target(temp_dir):
+    """`import` takes a MuData `.h5mu` as the HDF5 file it is, and its
+    modalities are AnnData: `mod/rna/obsm/X_new` is written as before,
+    though `mod` is no part of AnnData's own top level."""
+    obj = ad.AnnData(
+        X=np.ones((N_OBS, 3), dtype="float32"),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(N_OBS)]),
+        var=pd.DataFrame(index=["g1", "g2", "g3"]),
+    )
+    obj.write_h5ad(temp_dir / "one.h5ad")
+    result = runner.invoke(app, ["convert", str(temp_dir / "one.h5ad"), "-o", str(temp_dir / "one.h5mu")])
+    assert result.exit_code == 0, _out(result)
+    np.save(temp_dir / "e.npy", np.full((N_OBS, 2), 3.0))
+
+    result = runner.invoke(
+        app,
+        ["import", "array", str(temp_dir / "one.h5mu"), "mod/rna/obsm/X_new", str(temp_dir / "e.npy"),
+         "-o", str(temp_dir / "out.h5mu")],
+    )
+
+    assert result.exit_code == 0, _out(result)
+    with h5py.File(temp_dir / "out.h5mu", "r") as handle:
+        rna = ad.io.read_elem(handle["mod/rna"])
+    np.testing.assert_array_equal(rna.obsm["X_new"], np.load(temp_dir / "e.npy"))

@@ -34,6 +34,11 @@ _ROW = {"obs": "cell", "var": "feature"}
 #: is a second raw.
 TOP_LEVEL = ("X", "obs", "var", "obsm", "varm", "obsp", "varp", "layers", "uns", "raw")
 
+#: A MuData store's own top-level groups, written to as they are: an .h5mu
+#: is an HDF5 file like any other here, and its modalities, such as
+#: `mod/rna/obsm/X_umap`, are AnnData.
+_MUDATA_TOP_LEVEL = ("mod", "obsmap", "varmap")
+
 #: Paths that must hold a dataframe, so writing an array there would corrupt
 #: the store rather than merely mis-size it.
 DATAFRAME_PATHS = frozenset({"obs", "var", "raw/var"})
@@ -109,7 +114,7 @@ def check_target(obj_path: str, kind: str) -> str:
             f"'{path or '/'}' is a group of elements, not one; name the entry "
             "to write, such as 'X', 'obsm/X_pca' or 'uns/params'."
         )
-    if path.split("/", 1)[0] not in TOP_LEVEL:
+    if path.split("/", 1)[0] not in TOP_LEVEL + _MUDATA_TOP_LEVEL:
         raise ValueError(
             f"'{path}' is outside the AnnData layout, whose top level holds only "
             f"{', '.join(TOP_LEVEL[:-1])} and {TOP_LEVEL[-1]}: writing {what} there "
@@ -238,6 +243,11 @@ def _validate_column(
     holds, and not the frame's index: written there, the array would
     replace the index. Nor is it `_index`, which anndata keeps for the
     index, or `__categories`, where anndata 0.7 kept categoricals' labels.
+
+    A frame with no encoding at all is one anndata reads every member of
+    as a column, as older writers left obs; a group encoded as anything but
+    a dataframe (such as the dict a column of a missing raw/var used to
+    make) takes no column anndata would read.
     """
     frame_path = _frame_of(root, path)
     if frame_path is None:
@@ -245,10 +255,11 @@ def _validate_column(
     if len(data_shape) != 1:
         raise ValueError(
             f"'{path}' would be a column of '{frame_path}', which holds 1-D arrays, "
-            f"but the input's shape is {'x'.join(map(str, data_shape)) or 'a scalar'}."
+            f"but the input's shape is {'×'.join(map(str, data_shape)) or 'a scalar'}."
         )
     frame = _member(root, frame_path)
-    if frame is None or not is_group(frame):
+    encoding = spec.encoding_type(frame) if frame is not None and is_group(frame) else None
+    if frame is None or not is_group(frame) or encoding not in (None, "", spec.DATAFRAME):
         raise ValueError(
             f"'{path}' would be a column of '{frame_path}', which this store "
             "does not hold as a dataframe."
@@ -288,6 +299,7 @@ def _validate_raw(root: Any, obj_path: str, data_shape: Tuple[int, ...]) -> bool
     rest = obj_path[len("raw/"):]
 
     if rest == "var":
+        _check_ndim(obj_path, data_shape, 1, n_raw_var, "variable of raw")
         if n_raw_var is not None and data_shape[0] != n_raw_var:
             raise ValueError(
                 f"Row count mismatch: input has {data_shape[0]} rows, but raw "
@@ -296,10 +308,11 @@ def _validate_raw(root: Any, obj_path: str, data_shape: Tuple[int, ...]) -> bool
             )
         return True
 
-    if rest.startswith("var/"):
+    if rest.startswith("var/") and "/" not in rest[len("var/"):]:
         # A column of raw/var, which `_validate_column` has found 1-D. It
         # used to pass unchecked, and a column of any length was written
-        # (F200).
+        # (F200). A path inside one, such as a categorical's `categories`,
+        # is no column: it is left to the note, as before.
         if n_raw_var is not None and data_shape[0] != n_raw_var:
             raise ValueError(
                 f"Row count mismatch: input has {data_shape[0]} rows, but raw "
@@ -343,20 +356,15 @@ def _validate_aligned(root: Any, path: str, data_shape: Tuple[int, ...]) -> bool
     n_obs = _get_axis_length(root, "obs")
     n_var = _get_axis_length(root, "var")
 
-    if path == "obs":
-        if n_obs is not None and data_shape[0] != n_obs:
-            raise ValueError(
-                f"Row count mismatch: input has {data_shape[0]} rows, "
-                f"but obs has {n_obs} cells."
-            )
-        return True
-    if path == "var":
-        if n_var is not None and data_shape[0] != n_var:
-            raise ValueError(
-                f"Row count mismatch: input has {data_shape[0]} rows, "
-                f"but var has {n_var} features."
-            )
-        return True
+    for frame, n in (("obs", n_obs), ("var", n_var)):
+        if path == frame:
+            _check_ndim(path, data_shape, 1, n, _ROW[frame])
+            if n is not None and data_shape[0] != n:
+                raise ValueError(
+                    f"Row count mismatch: input has {data_shape[0]} rows, "
+                    f"but {frame} has {n} {_ROW[frame]}s."
+                )
+            return True
 
     if path == "X" or path.startswith("layers/"):
         if len(data_shape) < 2:
@@ -407,10 +415,10 @@ def validate_dimensions(
 
     A path aligned to an axis is measured against it: X, layers, obsm,
     obsp and obs's columns against obs; varm, varp and var's columns
-    against var; raw's X, varm, var and var's columns against raw's own
-    variables. A column of any dataframe, obs's or one in obsm or uns, is
-    also 1-D, as long as the frame, and not named as its index. A path
-    none of this covers passes, with a note.
+    against var; raw's var, its columns and raw/varm against raw's own
+    variables, and raw/X against obs and them. A column of any dataframe,
+    obs's or one in obsm or uns, is also 1-D, as long as the frame, and not
+    named as its index. A path none of this covers passes, with a note.
     """
     path = norm_path(obj_path).strip("/")
     data_shape = tuple(data_shape)
@@ -424,7 +432,7 @@ def validate_dimensions(
         if rows is not None and data_shape[0] != rows:
             raise ValueError(
                 f"Row count mismatch: input has {data_shape[0]} rows, but "
-                f"'{frame_path}' has {rows}."
+                f"'{frame_path}' has {rows} rows."
             )
     elif not known:
         console.print(f"[dim]Note: No dimension validation for path '{literal(path)}'[/]")
