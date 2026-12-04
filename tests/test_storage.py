@@ -840,6 +840,351 @@ def test_a_reference_to_an_object_no_link_names_is_refused(temp_dir):
             categories_dataset(f["obs/kind"], f["obs"])
 
 
+def _h5ad_with(path, build):
+    """An h5ad as anndata writes it, with `build(file)` adding to it."""
+    import h5py
+
+    ad = pytest.importorskip("anndata")
+    obj = ad.AnnData(X=np.arange(6, dtype="float32").reshape(3, 2))
+    obj.obs_names = ["a", "b", "c"]
+    obj.var_names = ["g1", "g2"]
+    obj.write_h5ad(path)
+    with h5py.File(path, "a") as f:
+        build(f)
+    return path
+
+
+@pytest.mark.parametrize("form", ["record", "subarray", "sequence", "region"])
+def test_references_in_any_form_but_a_plain_one_are_refused_on_opening(temp_dir, form):
+    """F170: the guard followed references only where a dataset's own type
+    was one. A record with a reference field -- here to a dataset created
+    without a name, keeping its data in another file -- passed it, and
+    `subset` wrote out.h5ad with exit 0, the reference copied as an address
+    that points at nothing there. anndata writes no dataset holding
+    references in another form, and a copy cannot repoint them, so one is
+    refused before anything is read."""
+    import h5py
+    from typer.testing import CliRunner
+
+    from adata.cli import app
+    from adata.storage import ExternalDataError
+
+    secret = temp_dir / "secret.bin"
+    secret.write_bytes(b"SECRET-OUTSIDE-THE-FILE!")
+
+    def build(f):
+        hidden = f.create_dataset(None, shape=(24,), dtype="u1", external=[(str(secret), 0, 24)])
+        if form == "record":
+            dtype = np.dtype([("x", "i4"), ("r", h5py.ref_dtype)])
+            value = np.zeros(1, dtype=dtype)
+            value["r"][0] = hidden.ref
+        elif form == "subarray":
+            dtype = np.dtype([("r", h5py.ref_dtype, (2,))])
+            value = np.zeros(1, dtype=dtype)
+            value["r"][0] = [hidden.ref, h5py.Reference()]
+        elif form == "sequence":
+            dtype = h5py.vlen_dtype(h5py.ref_dtype)
+            value = np.empty(1, dtype=dtype)
+            value[0] = np.array([hidden.ref], dtype=h5py.ref_dtype)
+        else:
+            dtype = h5py.regionref_dtype
+            value = np.array([hidden.regionref[0:4]], dtype=dtype)
+        rec = f["uns"].create_dataset("rec", data=value, dtype=dtype)
+        rec.attrs.update({
+            "encoding-type": "rec-array" if form in ("record", "subarray") else "array",
+            "encoding-version": "0.2.0",
+        })
+
+    src = _h5ad_with(temp_dir / "in.h5ad", build)
+    with pytest.raises(ExternalDataError, match=r"/uns/rec holds (object|region) references"):
+        open_store(src, "r")
+    keep = temp_dir / "keep.txt"
+    keep.write_text("a\nb\n")
+    out = temp_dir / "out.h5ad"
+    result = CliRunner().invoke(app, ["subset", str(src), "--obs", str(keep), "-o", str(out)])
+    assert result.exit_code == 1, _cli_out(result)
+    assert "is refused" in _cli_out(result) and "a copy cannot repoint them" in _cli_out(result)
+    assert not out.exists()
+
+
+def test_references_in_an_attribute_are_refused_by_a_copy_alone(temp_dir):
+    """F170: references inside a compound or variable-length attribute --
+    where netCDF-4 and h5py keep a dimension scale's links -- were copied
+    by HDF5 as addresses in the source file, pointing at nothing in the
+    output, exit 0, and dataset by dataset h5py wrote them out the same
+    way. Nothing reads through them, so the input still opens; any copy of
+    the element holding them is refused."""
+    import re
+
+    import h5py
+    from typer.testing import CliRunner
+
+    from adata.cli import app
+
+    def build(f):
+        scale = f["uns"].create_dataset("t", data=np.arange(3.0))
+        scale.make_scale("t")
+        values = f["uns"].create_dataset("v", data=np.arange(3.0))
+        values.dims[0].attach_scale(scale)
+
+    src = _h5ad_with(temp_dir / "in.h5ad", build)
+    with open_store(src, "r") as store:
+        assert store.root["uns/v"].dims[0][0].name == "/uns/t"
+    runner = CliRunner()
+    assert runner.invoke(app, ["ls", str(src)]).exit_code == 0
+    for target, extra in [("out.h5ad", []), ("again.h5ad", ["--compression", "gzip"]), ("out.zarr", [])]:
+        result = runner.invoke(app, ["convert", str(src), "-o", str(temp_dir / target), *extra])
+        assert result.exit_code == 1, (target, _cli_out(result))
+        assert re.search(r"(DIMENSION_LIST|REFERENCE_LIST)", _cli_out(result)), _cli_out(result)
+        assert not (temp_dir / target).exists()
+
+
+def test_the_guard_reads_only_what_a_dataset_of_references_holds(temp_dir):
+    """F171: the guard read every dataset of references whole, as Python
+    objects: a file of a few kilobytes claiming 30 million unwritten
+    references made `adata ls` take 1.7 GB, and every other command as
+    much. It reads what the file holds, a chunk at a time, as addresses,
+    and follows each distinct address once; one to an object with no name,
+    deep in the last chunk, is still found."""
+    import tracemalloc
+
+    import h5py
+
+    from adata.storage import ExternalDataError, check_hdf5_contents
+
+    path = temp_dir / "refs.h5"
+    with h5py.File(path, "w") as f:
+        target = f.create_dataset("target", data=np.arange(3))
+        f.create_dataset(
+            "unwritten", shape=(30_000_000,), dtype=h5py.ref_dtype,
+            chunks=(1 << 16,), compression="gzip",
+        )
+        written = f.create_dataset(
+            "written", shape=(1 << 20,), dtype=h5py.ref_dtype,
+            chunks=(1 << 14,), compression="gzip",
+        )
+        written[...] = np.full(1 << 20, target.ref, dtype=h5py.ref_dtype)
+    tracemalloc.start()
+    try:
+        with h5py.File(path, "r") as f:
+            check_hdf5_contents(f, path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 16 << 20, f"the guard held {peak / 1e6:.0f} MB"
+
+    with h5py.File(path, "a") as f:
+        # A group linked to itself outlives its last name: what it holds is
+        # then reachable by reference only.
+        hidden = f.create_group("hidden")
+        h5py.h5o.link(hidden.id, hidden.id, b"self")
+        f["written"][(1 << 20) - 5] = hidden.create_dataset("labels", data=np.arange(3)).ref
+        del f["hidden"]
+    with pytest.raises(ExternalDataError, match="/written refers to an object with no name"):
+        open_store(path, "r", require_anndata=False)
+
+
+def test_a_dataset_of_references_in_chunks_too_large_to_read_is_refused(temp_dir):
+    """F171: reading any part of a chunk decompresses it whole, so a single
+    written chunk of 2**21 null references, a few kilobytes on disk, still
+    held 16 MB however little of it the guard read: a dataset of references
+    whose chunks hold more than it reads at once is refused."""
+    import h5py
+
+    from adata.storage import REFERENCE_BLOCK, ExternalDataError
+
+    path = temp_dir / "huge.h5"
+    with h5py.File(path, "w") as f:
+        target = f.create_dataset("target", data=np.arange(3))
+        huge = f.create_dataset(
+            "huge", shape=(2 * REFERENCE_BLOCK,), dtype=h5py.ref_dtype,
+            chunks=(2 * REFERENCE_BLOCK,), compression="gzip",
+        )
+        huge[0] = target.ref
+    with pytest.raises(ExternalDataError, match="/huge is a dataset of object references in chunks of 2,097,152"):
+        open_store(path, "r", require_anndata=False)
+
+
+@pytest.mark.perf
+def test_ls_of_a_file_claiming_millions_of_references_adds_no_memory(temp_dir):
+    """F171, as the audit measured it: `adata ls` of a file of a few
+    kilobytes, claiming 30 million unwritten references, added 1.7 GB."""
+    import h5py
+
+    from tests.perf_counters import peak_rss
+
+    path = temp_dir / "refs.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("small", data=np.arange(10))
+        f.create_dataset(
+            "refs", shape=(30_000_000,), dtype=h5py.ref_dtype,
+            chunks=(1 << 20,), compression="gzip",
+        )
+    assert path.stat().st_size < 100_000
+    rss = peak_rss(["ls", str(path)])
+    assert rss.added < 64e6, f"ls added {rss.added / 1e6:.0f} MB"
+
+
+# ---------------------------------------------------------------------------
+# Links in a Zarr store: read through as zarr reads them, never followed out
+
+
+def _zarr_written_by_anndata(path, version=2):
+    ad = pytest.importorskip("anndata")
+    obj = ad.AnnData(X=np.arange(12, dtype="float32").reshape(4, 3))
+    obj.obs_names = list("abcd")
+    obj.var_names = list("xyz")
+    obj.uns["k"] = 5
+    previous = ad.settings.zarr_write_format
+    ad.settings.zarr_write_format = version
+    try:
+        obj.write_zarr(path)
+    finally:
+        ad.settings.zarr_write_format = previous
+    return obj
+
+
+def _import_dict(src, out, tmp):
+    from typer.testing import CliRunner
+
+    from adata.cli import app
+
+    extra = tmp / "extra.json"
+    extra.write_text('{"a": 1}')
+    return CliRunner().invoke(app, ["import", "dict", str(src), "uns/extra", str(extra), "-o", str(out)])
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_a_store_kept_as_links_is_copied_as_the_store_they_link_to(temp_dir, version):
+    """F172, what stays: datalad, git-annex and DVC keep each file of a
+    store as a link into an object store outside it, and zarr reads through
+    them, as anndata does. import's copy of such a store holds the files the
+    links point at, and anndata reads it as it reads the store."""
+    import os
+
+    ad = pytest.importorskip("anndata")
+    src = temp_dir / "in.zarr"
+    obj = _zarr_written_by_anndata(src, version)
+    objects = temp_dir / ".git" / "annex" / "objects"
+    objects.mkdir(parents=True)
+    for i, file in enumerate(sorted(p for p in src.rglob("*") if p.is_file())):
+        kept = objects / f"key{i}"
+        file.rename(kept)
+        file.symlink_to(os.path.relpath(kept, file.parent))
+    np.testing.assert_array_equal(ad.read_zarr(src).X, obj.X)
+
+    out = temp_dir / "out.zarr"
+    result = _import_dict(src, out, temp_dir)
+    assert result.exit_code == 0, _cli_out(result)
+    assert not [p for p in out.rglob("*") if p.is_symlink()]
+    back = ad.read_zarr(out)
+    np.testing.assert_array_equal(back.X, obj.X)
+    assert list(back.obs_names) == list("abcd") and back.uns["extra"] == {"a": 1}
+
+
+def test_a_link_that_is_no_file_of_an_element_stays_a_link_in_a_copy(temp_dir):
+    """F172: copy_path copied with shutil.copytree, which follows every
+    link, so in.zarr/stolen, a link to a private file outside the store and
+    part of no element, came out in import's output as a regular file
+    holding that file's bytes. A link zarr does not read is copied as the
+    link it is, whether it lies beside the groups or in an array's folder."""
+    import os
+
+    ad = pytest.importorskip("anndata")
+    src = temp_dir / "in.zarr"
+    obj = _zarr_written_by_anndata(src)
+    secret = temp_dir / "secret.txt"
+    secret.write_text("SECRET-OUTSIDE-THE-STORE")
+    (src / "stolen").symlink_to(secret)
+    (src / "uns" / "notes.txt").symlink_to(os.path.relpath(secret, src / "uns"))
+    (src / "X" / "README").symlink_to(secret)
+
+    out = temp_dir / "out.zarr"
+    result = _import_dict(src, out, temp_dir)
+    assert result.exit_code == 0, _cli_out(result)
+    for name in ("stolen", "uns/notes.txt", "X/README"):
+        assert (out / name).is_symlink(), name
+        assert os.readlink(out / name) == os.readlink(src / name)
+    copied = [p for p in out.rglob("*") if p.is_file() and not p.is_symlink()]
+    assert not [p for p in copied if b"SECRET" in p.read_bytes()]
+    np.testing.assert_array_equal(ad.read_zarr(out).X, obj.X)
+
+
+def test_a_link_to_a_folder_is_refused_before_the_copy_walks_it(temp_dir):
+    """F172: copytree followed a link to a folder too, so a store holding a
+    link to / copied the disk, and the codec check before the copy walked
+    the disk as well. A copy does not go through a linked folder, which can
+    lead out of the store: the store is refused, naming the link, and
+    nothing behind it is read -- not even metadata there that the codec
+    check would refuse."""
+    import json
+
+    from adata.storage import ZarrLinkError
+
+    src = temp_dir / "in.zarr"
+    _zarr_written_by_anndata(src)
+    elsewhere = temp_dir / "elsewhere" / "deep"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / ".zarray").write_text(json.dumps({
+        "zarr_format": 2, "shape": [1], "chunks": [1], "dtype": "|O", "order": "C",
+        "compressor": {"id": "pickle"}, "fill_value": None, "filters": None,
+    }))
+    (src / "uns" / "everything").symlink_to(temp_dir / "elsewhere", target_is_directory=True)
+
+    out = temp_dir / "out.zarr"
+    with pytest.raises(ZarrLinkError, match="uns/everything is a link to a folder"):
+        copy_path(src, out)
+    assert not out.exists()
+    result = _import_dict(src, out, temp_dir)
+    assert result.exit_code == 1
+    assert "uns/everything is a link to a folder" in _cli_out(result)
+    assert not out.exists()
+
+
+def test_a_chunk_linked_to_nothing_is_refused_by_a_copy(temp_dir):
+    """F172: where zarr reads a file, a link to nothing reads as a missing
+    chunk, which zarr fills with the fill value: anndata reads such a store
+    as zeros where its data should be (a git-annex file whose content was
+    never fetched). A copy refuses it rather than carry the gap."""
+    from adata.storage import ZarrLinkError
+
+    ad = pytest.importorskip("anndata")
+    src = temp_dir / "in.zarr"
+    _zarr_written_by_anndata(src)
+    chunk = src / "X" / "0.0"
+    chunk.unlink()
+    chunk.symlink_to(temp_dir / "not-fetched")
+    assert not ad.read_zarr(src).X.any(), "zarr reads the missing chunk as zeros"
+
+    out = temp_dir / "out.zarr"
+    with pytest.raises(ZarrLinkError, match=r"X/0\.0 is a link to \S*not-fetched, which does not exist"):
+        copy_path(src, out)
+    assert not out.exists()
+
+
+def test_convert_reads_a_chunk_through_its_link_as_anndata_does(temp_dir):
+    """F172, the decision: a chunk that is a link to a file outside the
+    store is read through, as zarr reads it for anndata, by `convert` as by
+    a copy, since that is how datalad, git-annex and DVC keep a store: the
+    output holds what anndata reads from the store."""
+    from typer.testing import CliRunner
+
+    from adata.cli import app
+
+    ad = pytest.importorskip("anndata")
+    src = temp_dir / "in.zarr"
+    obj = _zarr_written_by_anndata(src)
+    kept = temp_dir / "kept-elsewhere"
+    (src / "X" / "0.0").rename(kept)
+    (src / "X" / "0.0").symlink_to(kept)
+
+    out = temp_dir / "out.h5ad"
+    result = CliRunner().invoke(app, ["convert", str(src), "-o", str(out)])
+    assert result.exit_code == 0, _cli_out(result)
+    np.testing.assert_array_equal(ad.read_h5ad(out).X, ad.read_zarr(src).X)
+    np.testing.assert_array_equal(ad.read_h5ad(out).X, obj.X)
+
+
 def test_the_hdf5_files_of_a_folder_are_checked_through_linked_folders(temp_dir):
     """F041: the folder walk did not follow a linked subfolder, which the
     converters' own globs do."""
