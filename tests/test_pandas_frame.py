@@ -99,3 +99,56 @@ def test_text_with_a_missing_value_in_a_table_is_a_categorical_every_release_rea
         assert column["codes"][1] == -1
     got = _read(path).uns["parameters"]["Parameter"]
     assert got.tolist()[0] == "lda" and pd.isna(got.iloc[1]) and got.iloc[2] == "15"
+
+
+def test_a_label_a_store_cannot_hold_as_a_name_is_renamed_with_a_warning(new_store):
+    """F175: a column label was used as the member's name as it stood, and
+    HDF5 and Zarr read `/` in a name as a path: a label "/uns/injected"
+    wrote a stray uns["injected"] at the store's root, "a/b" a nested
+    group, and "/var" an h5ad anndata could not open, all with exit 0. A
+    label holding `/`, or empty, is renamed with a warning, to a name no
+    other column has; anndata, the oracle, reads every value back under
+    the new names, and the store holds nothing else."""
+    path, opener = new_store()
+    warnings = []
+    labels = ["a/b", "/uns/injected", "/var", "", "a_b", ".", "_var"]
+    frame = pd.DataFrame({label: [float(i), i + 0.5] for i, label in enumerate(labels)}, index=["r0", "r1"])
+    with opener("a") as root:
+        write_frame(root["uns"], "table", frame, warnings=warnings, what="t")
+    got = _read(path)
+    assert list(got.uns) == ["table"], "nothing written outside the frame"
+    names = {"a/b": "a_b_1", "/uns/injected": "_uns_injected", "/var": "_var_1", "": "_", "a_b": "a_b", ".": "_.",
+             "_var": "_var"}
+    table = got.uns["table"]
+    assert list(table.columns) == [names[label] for label in labels]
+    for label in labels:
+        assert table[names[label]].tolist() == frame[label].tolist(), label
+    renamed = [w for w in warnings if w.startswith("Renamed in t:")]
+    assert len(renamed) == 1 and "'a/b' as 'a_b_1'" in renamed[0] and "'' as '_'" in renamed[0], warnings
+
+
+def test_object_integers_keep_their_values_past_int64(new_store):
+    """F176: an object column of Python integers holding 2**63, which
+    pandas reads as uint64, was forced to int64 and came back as -2**63,
+    with exit 0. Integers keep the dtype pandas reads them as (the oracle:
+    `pd.to_numeric`), int64 or uint64; any that neither holds, or that sit
+    beside a missing value past what a float holds exactly, are written as
+    floats with a warning that they are rounded."""
+    path, opener = new_store()
+    warnings = []
+    columns = {
+        "big": [2**63, 1], "past_uint64": [2**64 + 1, 1], "both_signs": [-1, 2**63 + 1],
+        "gap": [2**53 + 1, None], "small_gap": [3, None],
+    }
+    frame = pd.DataFrame({k: pd.Series(v, dtype=object, index=["r0", "r1"]) for k, v in columns.items()})
+    with opener("a") as root:
+        write_frame(root["uns"], "table", frame, warnings=warnings, what="t")
+    got = _read(path).uns["table"]
+    assert pd.to_numeric(frame["big"]).dtype == np.uint64
+    assert got["big"].dtype == np.uint64 and [int(v) for v in got["big"]] == [2**63, 1]
+    for column in ("past_uint64", "both_signs", "gap"):
+        assert got[column].dtype == np.float64
+        assert np.array_equal(got[column], pd.to_numeric(frame[column]).to_numpy(dtype=np.float64), equal_nan=True)
+        assert any(w.startswith(f"t[{column!r}] holds integers no float holds exactly") for w in warnings), column
+    assert got["small_gap"].tolist()[0] == 3.0 and np.isnan(got["small_gap"].iloc[1])
+    assert not any("small_gap" in w for w in warnings), "3 is a float exactly"

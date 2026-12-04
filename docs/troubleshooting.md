@@ -199,6 +199,25 @@ written. Drop the element from a copy first, or subset it with anndata.
 `subset` with no selection would copy the store. Use `convert` to copy, or add
 a selection.
 
+### `obj.pkl: the pickle ..., which a pycisTopic object's never does, so it is not read.`
+
+The pickle names, calls or holds something a pycisTopic object's pickle
+never does: a function outside what such an object holds, an array, matrix
+or table that is not well formed, or a length (of a `range`, an index, an
+empty array) longer than the file itself. Nothing in it was run, and
+nothing was written. A pickle that pycisTopic saved is not refused; if
+yours was, please
+[report it](https://github.com/cellgeni/adata-cli/issues) with the message.
+
+### `obj.pkl: path_to_fragments names the sample 's/1', which an h5ad or Zarr store cannot hold as a key: ...`
+
+Each sample's fragment file is written under the sample's name, and HDF5
+and Zarr read `/` in a name as a path. A column label like that is renamed
+with a warning, but a sample is not: cell_data's `sample_id` and the cell
+names would no longer match the renamed key. Rename the sample in pycisTopic
+(in `path_to_fragments`, and in `sample_id` and the cell names to keep them
+matching), save the object again, and convert that.
+
 ## Visium and Xenium
 
 These are refused before anything is written too.

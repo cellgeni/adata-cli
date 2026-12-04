@@ -55,15 +55,36 @@ written:
 - every sparse matrix has its indices within its shape and an `indptr`
   that rises from 0 to its number of entries, every categorical's codes
   lie within its categories, and every table's columns hold as many rows
-  as its index.
+  as its index. Each is checked as soon as it is complete, before
+  anything else in the file can take it apart;
+- the few builtins a pickle may call are given only what a pickle of them
+  holds (`set` a list, `range` integers), and nothing is hashed, as a
+  dict's key or a set's item, but numbers, text and tuples of them;
+- a length the file names rather than holds, such as a `range`, a
+  `RangeIndex`, or the shape of an empty array or a sparse matrix, is no
+  more than the bytes the file holds, so a small file cannot make the
+  conversion take gigabytes.
 
 Dates and times are not read; pycisTopic's objects hold none.
 
 A pickle written by pycisTopic's pandas 1.5 reads with pandas 2 or 3, as CI
-checks. Columns are written as anndata writes them: Categorical as
-categorical, nullable integers and booleans as nullable, numbers held as
-`object` as numbers, repeated text as categorical. Anything else on the
-object is named in a warning and left out.
+checks, and so does one saved again under pandas 3, whose text is held in
+Arrow: that text is decoded here, every offset checked against the text it
+indexes, without pyarrow. Columns are written as anndata writes them:
+Categorical as categorical, nullable integers and booleans as nullable,
+numbers held as `object` as numbers (integers as int64, or as uint64 past
+it, as pandas reads them; as floats, with a warning, when no integer dtype
+holds them, or when a missing value sits beside an integer a float cannot
+hold exactly), repeated text as categorical. Anything else on the object is
+named in a warning and left out.
+
+A column label is the column's name in the store, and HDF5 and Zarr read a
+`/` in a name as a path: a label holding one, or an empty label, is renamed
+(`a/b` to `a_b`, `""` to `_`) with a warning, to a name no other column
+has. A sample in `path_to_fragments` is a key in the same way, but one
+holding `/`, or empty, is refused instead: cell_data's `sample_id` and the
+cell names, which end with it, name the sample as it is, and a renamed key
+would no longer match them.
 
 ## Memory
 

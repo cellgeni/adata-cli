@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import pickle
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -18,11 +20,18 @@ import pytest
 from typer.testing import CliRunner
 
 from adata.cli import app
-from tests.conftest import write_cistopic_pickle, write_imputed_pickle
+from tests.conftest import _pycistopic_classes, write_cistopic_pickle, write_imputed_pickle
 
 ad = pytest.importorskip("anndata")
 pd = pytest.importorskip("pandas")
 sparse = pytest.importorskip("scipy.sparse")
+
+try:  # to write pickles as pandas 3 writes them; reading them needs none
+    import pyarrow  # noqa: F401
+
+    _ARROW_TEXT = int(pd.__version__.split(".")[0]) >= 3
+except ImportError:  # pragma: no cover - pyarrow comes with the dev extra
+    _ARROW_TEXT = False
 
 runner = CliRunner()
 _ANSI = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
@@ -382,6 +391,140 @@ def test_repeated_column_labels_keep_the_first_with_a_warning(tmp_path):
     got = _read(out)
     expected = cell_data.loc[truth.obj.cell_names, "TSS_enrichment"]
     assert np.array_equal(got.obs["TSS_enrichment"], expected), "the first one is kept"
+
+
+def _texts(values) -> list:
+    return [None if pd.isna(v) else str(v) for v in values]
+
+
+@pytest.mark.parametrize("suffix", [".h5ad", ".zarr"])
+def test_labels_a_store_cannot_hold_are_renamed_and_the_output_opens(tmp_path, suffix):
+    """F175, end to end: a cell_data column "/var" wrote an h5ad anndata
+    could not open, "/uns/injected" a stray uns["injected"] at the root,
+    and "a/b" a nested group, all with exit 0. They are renamed with a
+    warning; anndata, the oracle, opens the output and reads each column's
+    values under its new name."""
+    truth = write_cistopic_pickle(tmp_path / "obj.pkl", model=False, projections=False)
+    renames = {"TSS_enrichment": "/var", "celltype": "/uns/injected", "note": "a/b"}
+    with pd.option_context("future.infer_string", False):  # as pycisTopic's pandas writes text
+        truth.obj.cell_data = truth.obj.cell_data.rename(columns=renames)
+        truth.path.write_bytes(pickle.dumps(truth.obj, protocol=4))
+    out = tmp_path / f"out{suffix}"
+    result = _ok(truth.path, "-o", out)
+    assert "Renamed in obs: '/var' as '_var', '/uns/injected' as '_uns_injected', 'a/b' as 'a_b'" in _out(result)
+    got = _read(out)
+    assert list(got.uns) == ["pycistopic"]
+    cell_data = truth.obj.cell_data.loc[truth.obj.cell_names]
+    for label, name in (("/var", "_var"), ("/uns/injected", "_uns_injected"), ("a/b", "a_b")):
+        assert _texts(got.obs[name]) == _texts(cell_data[label]), label
+
+
+@pytest.mark.parametrize("samples, phrase", [
+    ({"s/1": "/data/s1.tsv.gz"}, "names the sample 's/1', which an h5ad or Zarr store cannot hold as a key"),
+    ({"": "/data/s1.tsv.gz"}, "names the sample '', which an h5ad or Zarr store cannot hold as a key"),
+    ({1: "/data/a.tsv.gz", "1": "/data/b.tsv.gz"}, "names the sample '1' twice"),
+], ids=["slash", "empty", "twice"])
+def test_a_fragments_sample_a_store_cannot_hold_as_a_key_is_refused(tmp_path, samples, phrase):
+    """F175: path_to_fragments was written with its samples as the keys of
+    a group, and a sample "s/1" read back as {"s": {"1": ...}}, with exit
+    0. Renaming it would break its match with cell_data's sample_id and
+    the cells' names, which end with it, so it is refused before anything
+    is written, as anndata, the oracle, refuses such a key itself."""
+    with pytest.raises(ValueError, match="slashes"):
+        ad.AnnData(uns={"path_to_fragments": {"s/1": "/data/s1.tsv.gz"}}).write_h5ad(tmp_path / "oracle.h5ad")
+    truth = write_cistopic_pickle(tmp_path / "obj.pkl", model=False, projections=False)
+    truth.obj.path_to_fragments = samples
+    with pd.option_context("future.infer_string", False):
+        truth.path.write_bytes(pickle.dumps(truth.obj, protocol=4))
+    out = tmp_path / "out.h5ad"
+    result = _convert(truth.path, "-o", out)
+    assert result.exit_code == 1 and phrase in _out(result), _out(result)
+    assert not out.exists()
+
+
+def test_object_integers_past_int64_keep_their_values(tmp_path):
+    """F176, end to end: a cell_data column of Python integers holding
+    2**63 converted with exit 0 and read back as -2**63. It is written as
+    uint64, as pandas, the oracle, reads it."""
+    truth = write_cistopic_pickle(tmp_path / "obj.pkl", model=False, projections=False)
+    big = pd.Series([2**63 + i for i in range(len(truth.obj.cell_names))], dtype=object,
+                    index=truth.obj.cell_data.index)
+    truth.obj.cell_data["big"] = big
+    with pd.option_context("future.infer_string", False):
+        truth.path.write_bytes(pickle.dumps(truth.obj, protocol=4))
+    out = tmp_path / "out.h5ad"
+    _ok(truth.path, "-o", out)
+    got = _read(out).obs["big"]
+    assert got.dtype == pd.to_numeric(big).dtype == np.uint64
+    assert [int(v) for v in got] == [int(v) for v in big.loc[truth.obj.cell_names]]
+
+
+def _pandas_3_object(path: Path):
+    """A CistopicObject pickled as pandas 3 pickles its text by default:
+    Arrow-backed, in its columns, its index and its categories."""
+    classes = _pycistopic_classes()
+    cells = [f"AAAC{i}-1___s{i % 2}" for i in range(4)]
+    obj = classes["CistopicObject"]()
+    obj.fragment_matrix = sparse.csr_matrix(np.arange(12, dtype=np.int32).reshape(3, 4))
+    obj.cell_names, obj.region_names = cells, [f"chr1:{i}-{i + 1}" for i in range(3)]
+    obj.cell_data = pd.DataFrame({
+        "celltype": ["B", "T", None, "NK"],
+        "sample_id": pd.Categorical(["s0", "s1", "s0", "s1"]),
+        "note": ["é", "", "c", "d"],
+        "n": [1, 2, 3, 4],
+    }, index=pd.Index(cells))
+    obj.region_data = pd.DataFrame({"Chromosome": ["chr1"] * 3}, index=pd.Index(obj.region_names))
+    obj.path_to_fragments = {"s0": "/data/s0.tsv.gz", "s1": "/data/s1.tsv.gz"}
+    assert type(obj.cell_data["celltype"].array).__name__ == "ArrowStringArray"
+    path.write_bytes(pickle.dumps(obj, protocol=4))
+    return obj
+
+
+@pytest.mark.skipif(not _ARROW_TEXT, reason="needs pandas 3 and pyarrow to write the pickle")
+def test_a_pickle_saved_by_pandas_3_converts_with_its_text(tmp_path):
+    """F179: pandas 3 keeps text in Arrow arrays by default, and a
+    CistopicObject re-saved under it was refused: the pickle asks for
+    pyarrow's own rebuilding, outside the allowlist. Its text is decoded
+    without pyarrow, as the run with pyarrow hidden shows, and obs is what
+    pandas, the oracle, reads back from the pickle."""
+    path = tmp_path / "obj.pkl"
+    _pandas_3_object(path)
+    out = tmp_path / "out.h5ad"
+    _ok(path, "-o", out)
+    hidden = tmp_path / "hidden.h5ad"
+    code = "import sys; sys.modules['pyarrow'] = None; from adata.cli import app; app()"
+    result = subprocess.run([sys.executable, "-c", code, "convert", str(path), "-o", str(hidden)],
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stderr[-2000:]
+    truth = pd.read_pickle(path).cell_data
+    for got in (_read(out), _read(hidden)):
+        assert list(got.obs_names) == list(truth.index)
+        for column in ("celltype", "sample_id", "note"):
+            assert _texts(got.obs[column]) == _texts(truth[column]), column
+        assert got.obs["n"].tolist() == truth["n"].tolist()
+        assert got.uns["pycistopic"]["path_to_fragments"] == {"s0": "/data/s0.tsv.gz", "s1": "/data/s1.tsv.gz"}
+
+
+def test_names_the_pickle_does_not_hold_are_refused_before_they_are_listed(tmp_path):
+    """F180, in the converter: cell names given as a `range` of 10**7 and a
+    fragment matrix of 1 x 10**7 with no entries, in a pickle of a few
+    hundred bytes, were listed name by name before anything refused them.
+    A length the pickle names is held to the bytes it holds."""
+    from tests.perf_counters import count_allocations
+
+    classes = _pycistopic_classes()
+    obj = classes["CistopicObject"]()
+    obj.fragment_matrix = sparse.csr_matrix((1, 10**7), dtype=np.int32)
+    obj.cell_names, obj.region_names = range(10**7), ["chr1:0-1"]
+    path = tmp_path / "obj.pkl"
+    path.write_bytes(pickle.dumps(obj, protocol=4))
+    out = tmp_path / "out.h5ad"
+    _convert(write_cistopic_pickle(tmp_path / "warm.pkl").path, "-o", tmp_path / "warm.h5ad")
+    with count_allocations() as peak:
+        result = _convert(path, "-o", out)
+    assert result.exit_code == 1 and "bytes it holds" in _out(result), _out(result)
+    assert peak[0] < 16 << 20, f"{peak[0]:,} bytes to refuse a {path.stat().st_size}-byte pickle"
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("protocol", [0, 1])
