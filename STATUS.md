@@ -61,10 +61,13 @@ Steps:
       anndata, cost guards (maps built once, whole requests, no h5py read
       of X)
 - [x] Docs: commands reference, pipelines guide, developers/AGENTS
-- [x] PR against `dev`: #150
-- [ ] Review fixes, green CI, merge
-- [ ] Farm measurements of this build, then `auto` as the default on
-      Lustre and NFS (another session)
+- [x] PR #150, into its own branch `direct-io` (cut from `main` at
+      0.17.10), kept apart from `dev` while the audit work lands there
+- [x] Review fixes (chunk maps and assembly buffers bounded), green CI
+- [ ] Farm measurements of this build against h5py (another session);
+      nothing has timed it yet
+- [ ] Then decide where it lands (`dev` after the audit, or a release of
+      its own) and whether `auto` becomes the default on Lustre and NFS
 
 ## Follow-ups noticed
 
