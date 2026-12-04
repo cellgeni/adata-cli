@@ -302,6 +302,42 @@ def test_a_file_with_a_userblock_is_left_to_h5py(tmp_path):
         assert type(handle) is h5py.File
 
 
+def _open_descriptors() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def test_the_reader_reads_through_hdf5s_own_descriptor(tmp_path, monkeypatch):
+    """`concat` holds up to 64 inputs open, a quarter of macOS's limit: the
+    reader adds a descriptor only for O_DIRECT."""
+    path = tmp_path / "a.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("v", data=np.arange(100.0))
+    with h5py.File(path, "r"):
+        plain = _open_descriptors()
+    monkeypatch.setattr(rawio, "_open_direct", lambda p: None)
+    with direct(path) as handle:
+        same(handle["v"][3:9], np.arange(3.0, 9.0))
+        assert _open_descriptors() == plain
+    monkeypatch.setattr(rawio, "_open_direct", lambda p: os.open(p, os.O_RDONLY))
+    with direct(path) as handle:
+        assert _open_descriptors() == plain + 1
+    after = _open_descriptors()
+    assert after <= plain - 1  # every descriptor of both closed
+
+
+def test_a_file_replaced_before_the_reader_opens_it_is_left_to_h5py(tmp_path, monkeypatch):
+    path, other = tmp_path / "a.h5", tmp_path / "b.h5"
+    for target in (path, other):
+        with h5py.File(target, "w") as f:
+            f.create_dataset("v", data=np.arange(100.0))
+    monkeypatch.setattr(rawio, "_open_direct", lambda p: os.open(other, os.O_RDONLY))
+    rawio.set_mode("direct")
+    before = _open_descriptors()
+    with rawio.open_file(path) as handle:
+        assert type(handle) is h5py.File
+    assert _open_descriptors() == before
+
+
 def test_members_keep_their_h5py_types(tmp_path):
     path = tmp_path / "a.h5"
     with h5py.File(path, "w") as f:

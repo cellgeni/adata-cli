@@ -315,23 +315,27 @@ def _close_all(fds: List[int]) -> None:
 
 
 class _Source:
-    """The descriptors one file is read through: one through the page cache,
-    and one past it when the profile asks and the system allows."""
+    """The descriptors one file is read through: HDF5's own, through the page
+    cache, and one past it when the profile asks and the system allows.
 
-    def __init__(self, path: str, profile: IOProfile, expect: Tuple[int, int]) -> None:
+    `os.preadv` leaves a descriptor's offset alone, so reads share HDF5's
+    with HDF5: a run holding many inputs open (`concat` holds up to 64)
+    spends no more descriptors on the reader than O_DIRECT takes.
+    """
+
+    def __init__(self, path: str, profile: IOProfile, buffered: int) -> None:
         self.path = path
         self.profile = profile
-        self.buffered = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-        fds = [self.buffered]
-        self._finalizer = weakref.finalize(self, _close_all, fds)
-        stat = os.fstat(self.buffered)
-        if (stat.st_dev, stat.st_ino) != tuple(expect):
-            self.close()
-            raise Unsupported(f"'{path}' is no longer the file HDF5 opened")
-        self.size = stat.st_size
+        self.buffered = buffered
+        owned: List[int] = []
+        self._finalizer = weakref.finalize(self, _close_all, owned)
         self.direct_fd = _open_direct(path) if profile.direct else None
         if self.direct_fd is not None:
-            fds.append(self.direct_fd)
+            owned.append(self.direct_fd)
+            mine, theirs = os.fstat(self.direct_fd), os.fstat(buffered)
+            if (mine.st_dev, mine.st_ino) != (theirs.st_dev, theirs.st_ino):
+                self.close()
+                raise Unsupported(f"'{path}' is no longer the file HDF5 opened")
         self.use_direct = self.direct_fd is not None
 
     @property
@@ -356,6 +360,7 @@ class _Source:
         self.use_direct = False
 
     def close(self) -> None:
+        """Close what the reader opened; HDF5 closes its own."""
         self._finalizer()
 
 
@@ -736,6 +741,8 @@ class Engine:
     maps, and their read-ahead."""
 
     def __init__(self, handle: h5py.File, path: str, profile: IOProfile, fstype: str) -> None:
+        if not hasattr(os, "preadv"):  # pragma: no cover - Windows
+            raise Unsupported("no os.preadv")
         if handle.mode != "r":
             raise Unsupported("not opened read-only")
         if handle.driver != "sec2":
@@ -743,13 +750,13 @@ class Engine:
         if handle.userblock_size:
             raise Unsupported("a userblock")
         try:
-            stat = os.fstat(handle.id.get_vfd_handle())
+            fd = int(handle.id.get_vfd_handle())
         except Exception as error:  # pragma: no cover - a driver without one
             raise Unsupported("no file descriptor") from error
         self.path = path
         self.profile = profile
         self.fstype = fstype
-        self.source = _Source(path, profile, (stat.st_dev, stat.st_ino))
+        self.source = _Source(path, profile, fd)
         self.maps: Dict[Any, Optional[ChunkMap]] = {}
         self.streams: Dict[ChunkMap, _Stream] = {}
         self.stats = {"hits": 0, "misses": 0}
