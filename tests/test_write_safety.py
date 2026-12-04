@@ -1629,6 +1629,54 @@ def test_import_dataframe_counts_the_tables_rows_before_the_store_is_copied(
     assert _debris(tmp_path) == []
 
 
+@pytest.mark.parametrize(
+    "header,flags,message",
+    [
+        ("cell,_index", [], "has a column named '_index' besides its index column 'cell'"),
+        ("cell,x", ["--categorical", "nope"], "--categorical names 'nope'"),
+        (",x", ["-i", "x"], "has a column with no name"),
+    ],
+)
+def test_import_dataframe_refuses_a_bad_header_before_the_store_is_copied(
+    tmp_path, monkeypatch, header, flags, message
+):
+    """F181: what a CSV's header alone shows to be wrong was refused only
+    once the whole store had been copied."""
+    src = _rich_store(tmp_path / "in.h5ad")
+    before = _snapshot(src)
+    table = _text(tmp_path / "cells.csv", header + "\n" + "".join(f"c{i},{i}\n" for i in range(4)))
+    _no_copies(monkeypatch)
+
+    result = runner.invoke(app, _args(["import", "dataframe", src, "obs", table, "--inplace"] + flags))
+    assert result.exit_code == 1
+    assert message in _out(result)
+    assert _snapshot(src) == before
+
+
+@pytest.mark.perf
+def test_import_dataframe_still_reads_the_csv_in_two_passes(tmp_path, monkeypatch):
+    """F181: counting the rows before the copy is the import's own first
+    pass, which the write then reuses, so the CSV is read twice in all, as
+    it was before the check moved ahead of the copy, not three times."""
+    from adata.formats import table
+
+    src = _rich_store(tmp_path / "in.h5ad")
+    cells = _text(tmp_path / "cells.csv", "cell,score\nc0,1\nc1,2\nc2,3\nc3,4\n")
+    opened = []
+    real = table.open_binary
+
+    def counting(path):
+        opened.append(Path(path).name)
+        return real(path)
+
+    monkeypatch.setattr(table, "open_binary", counting)
+    out = tmp_path / "out.h5ad"
+    result = runner.invoke(app, _args(["import", "dataframe", src, "obs", cells, "-o", out]))
+    assert result.exit_code == 0, _out(result)
+    assert opened == ["cells.csv", "cells.csv"]
+    assert list(_read(out).obs["score"]) == list(pd.read_csv(cells)["score"])
+
+
 def test_import_dataframe_reads_the_index_column_as_the_import_does_before_the_copy(
     tmp_path, monkeypatch
 ):

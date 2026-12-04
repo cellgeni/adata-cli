@@ -11,19 +11,18 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 import h5py
 import numpy as np
 from rich.console import Console
 
 from adata.formats.array import IMPORT_CHUNK_ELEMENTS, import_npy
-from adata.formats.dataframe import import_dataframe
+from adata.formats.dataframe import ScannedTable, scan_dataframe, write_dataframe
 from adata.formats.image import image_shape, image_target, import_image
 from adata.formats.json_data import import_json
 from adata.formats.mtx import read_header
 from adata.formats.sparse import import_mtx
-from adata.formats.table import scan_table
 from adata.formats.validate import check_target, validate_dimensions
 from adata.storage import (
     check_zarr_contents,
@@ -100,26 +99,31 @@ def _precheck(
     kind: str,
     *,
     index_column: Optional[str] = None,
-) -> None:
-    """The refusals an import makes of its target and its input's shape,
-    made first.
+    categorical: Optional[List[str]] = None,
+) -> Optional[ScannedTable]:
+    """The refusals an import makes of its target and its input, made
+    first; returns what was read of the input for the import to write from.
 
     Against the source, before it is copied: a target the layout forbids,
     or an input of the wrong shape, used to be found only after a copy of
     the whole store, which can take as long, and as much room, as the store
     is large. `kind` is the subcommand: "array", "sparse", "dataframe",
     "dict" or "image". The shape is read as the import reads it: from a
-    .npy's, an MTX's or an image's header, and from a CSV's rows, in a scan
-    of its own (`index_column` is the import's), since a CSV has no header
-    that counts them. The target and the shape are checked with the
-    import's own functions, in its order, so the message is the same; the
-    rest of what the input holds (a JSON value, a CSV's column names) is
-    checked by the import itself.
+    .npy's, an MTX's or an image's header, and from a CSV's rows. A CSV has
+    no header that counts them, so its first pass (`scan_dataframe`, with
+    the import's `index_column` and `categorical`) is made here, and
+    returned for the write, which makes only its second. The checks are the
+    import's own, in its order, so the message is the same. What a JSON
+    value holds is checked by the import itself.
     """
+    checked: Optional[ScannedTable] = None
     shape: Optional[Tuple[int, ...]]
     if kind == "image":
         obj = image_target(obj)
         shape = image_shape(input_file)
+    elif kind == "dataframe":
+        checked = scan_dataframe(obj, input_file, index_column, categorical=categorical)
+        obj, shape = checked.obj, (checked.scan.n_rows,)
     else:
         obj = check_target(obj, kind)
         if kind == "sparse":
@@ -127,41 +131,45 @@ def _precheck(
             shape = (header.n_rows, header.n_cols)
         elif kind == "array":
             shape = _npy_shape(input_file)
-        elif kind == "dataframe":
-            shape = (scan_table(input_file, index=index_column, distinct=False).n_rows,)
         else:  # dict: a JSON value sets no axis's length
             shape = None
-    if shape is None:
-        return
-    with _source_root(file) as root:
-        validate_dimensions(root, obj, shape, Console(quiet=True))
+    if shape is not None:
+        with _source_root(file) as root:
+            validate_dimensions(root, obj, shape, Console(quiet=True))
+    return checked
 
 
 def import_into(
     file: Path,
     output: Optional[Path],
     inplace: bool,
-    write: Callable[[Path], None],
+    write: Callable[[Path, Optional[ScannedTable]], None],
     console: Console,
     *,
     input_file: Optional[Path] = None,
     obj: Optional[str] = None,
     kind: Optional[str] = None,
     index_column: Optional[str] = None,
+    categorical: Optional[List[str]] = None,
     space_check: bool = True,
 ) -> Path:
     """Copy `file`, call `write` on the copy's path, and move it into place.
 
     The destination is `output`, or with `inplace` the source itself.
-    `kind` names the subcommand (see `_precheck`), which has `obj` checked,
-    and its shape checked against the source from `input_file`, before
-    anything is copied; `index_column` is a CSV's, as the import reads it.
-    Returns the path written.
+    `kind` names the subcommand (see `_precheck`), which has `obj` and the
+    input checked against the source before anything is copied;
+    `index_column` and `categorical` are a CSV's, as `import dataframe`
+    reads it. `write` is called with the copy's path and what the check
+    read of the input: a CSV's scan, which the import writes from, and None
+    for the other kinds. Returns the path written.
     """
     others = [input_file] if input_file is not None else []
     target = output_target(file, output, inplace, others=others)
+    checked = None
     if kind is not None and obj is not None and input_file is not None:
-        _precheck(file, obj, input_file, kind, index_column=index_column)
+        checked = _precheck(
+            file, obj, input_file, kind, index_column=index_column, categorical=categorical
+        )
     with staged_outputs([target]) as (temp,):
         check_free_space(
             target,
@@ -169,7 +177,7 @@ def import_into(
             check=space_check,
         )
         copied = _copy_source(file, temp, target, inplace)
-        write(temp)
+        write(temp, checked)
     if copied:
         console.print(copied)
     return target
@@ -199,9 +207,9 @@ def import_object(
     if index_column and (fmt != "csv" or obj not in ("obs", "var")):
         raise ValueError("--index-column is only valid for CSV import into 'obs' or 'var'.")
 
-    def write(target: Path) -> None:
+    def write(target: Path, table: Optional[ScannedTable]) -> None:
         if fmt == "csv":
-            _import_csv(target, obj, input_file, index_column, console)
+            _import_csv(target, table, console)
         elif fmt == "npy":
             _import_npy(target, obj, input_file, console)
         elif fmt == "mtx":
@@ -219,23 +227,13 @@ def import_object(
 
 def _import_csv(
     file: Path,
-    obj: str,
-    input_file: Path,
-    index_column: Optional[str],
+    table: ScannedTable,
     console: Console,
-    categorical: Optional[list] = None,
     auto_categorical: bool = True,
 ) -> None:
+    """Write a CSV that `_precheck` has already scanned, its second pass."""
     with open_store(file, "a") as store:
-        import_dataframe(
-            store.root,
-            obj=obj,
-            input_file=input_file,
-            index_column=index_column,
-            console=console,
-            categorical=categorical,
-            auto_categorical=auto_categorical,
-        )
+        write_dataframe(store.root, table, console, auto_categorical=auto_categorical)
 
 
 def _import_npy(

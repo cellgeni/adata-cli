@@ -560,8 +560,8 @@ an axis. Every subcommand checks its target, and the input's shape, before
 the store is copied, so a target the layout forbids or an input of the
 wrong shape is refused at once rather than after a copy of a large store.
 The shape is read from the header of a `.npy`, an MTX file or an image, and
-from a CSV's rows, which takes a pass over the CSV of its own. What a JSON
-file holds is checked as it is written.
+from a CSV's rows, counted in the first of its two passes, which comes
+before the copy. What a JSON file holds is checked as it is written.
 
 An element of a kind the AnnData layout does not allow where it would go is
 refused before anything is written, since anndata could not then read the
@@ -602,7 +602,7 @@ all other text as `string-array`. A row with more or fewer fields than the
 header, a header that repeats a name, a column with no name (as pandas
 writes an unnamed index) or named `_index` besides the index, and a
 `--categorical` name the file does not have are refused before the store is
-touched.
+copied.
 
 For `dict`: an object becomes a mapping, and an array a typed array where its
 values share a type: strings, booleans, whole numbers (int64, or uint64 past

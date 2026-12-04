@@ -97,7 +97,7 @@ def _fail(error: BaseException) -> typer.Exit:
 
 
 def _reader_stopped() -> typer.Exit:
-    """The exit for a write whose reader went away: quiet, and 0.
+    """The exit for a write of results whose reader went away: quiet, and 0.
 
     `adata ls -1 | head -1` closes the pipe once it has its line, and the
     next write raises BrokenPipeError, which every command reported as
@@ -105,30 +105,13 @@ def _reader_stopped() -> typer.Exit:
     The reader had what it asked for. stdout is pointed at /dev/null, so
     the flush at exit cannot fail again.
 
-    Unless stderr has lost its reader too, as with `2>&1 | head`: then the
-    write that failed may have been a message from a command that writes a
-    store, which stopped part way, and exit 0 would report it written.
+    A message that cannot be written never comes here: `console` is Rich's
+    own, which ends the run with exit 1 when stderr's reader has gone
+    (`Console.on_broken_pipe`), so a command writing a store, which writes
+    only messages, is not reported a success once it has stopped part way.
     """
-    if _reader_gone(sys.stderr):
-        return typer.Exit(code=1)
     _silence(sys.stdout)
     return typer.Exit(code=0)
-
-
-def _reader_gone(stream: TextIO) -> bool:
-    """Whether `stream` is a pipe or socket whose reader has gone, asked of
-    the kernel without writing to it (poll reports POLLERR on Linux,
-    POLLHUP on macOS). False when it cannot be asked: a stream in memory,
-    as a test captures it, or no `poll`."""
-    import select
-
-    try:
-        poller = select.poll()
-        poller.register(stream.fileno(), select.POLLOUT)
-    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
-        return False
-    gone = select.POLLERR | select.POLLHUP | select.POLLNVAL
-    return any(events & gone for _, events in poller.poll(0))
 
 
 def _silence(stream: TextIO) -> None:
@@ -1649,20 +1632,15 @@ def import_dataframe(
             file,
             output,
             inplace,
-            lambda target: _import_csv(
-                target,
-                entry,
-                input_file,
-                index_column,
-                console,
-                categorical=cat_list,
-                auto_categorical=auto_categorical,
+            lambda target, table: _import_csv(
+                target, table, console, auto_categorical=auto_categorical
             ),
             console,
             input_file=input_file,
             obj=entry,
             kind="dataframe",
             index_column=index_column,
+            categorical=cat_list,
             space_check=not no_space_check,
         )
     except Exception as e:
@@ -1719,7 +1697,7 @@ def import_array(
             file,
             output,
             inplace,
-            lambda target: _import_npy(
+            lambda target, _: _import_npy(
                 target, entry, input_file, console, chunk_elements=chunk_elements
             ),
             console,
@@ -1779,7 +1757,7 @@ def import_sparse(
             file,
             output,
             inplace,
-            lambda target: _import_mtx(target, obj, input_file, console),
+            lambda target, _: _import_mtx(target, obj, input_file, console),
             console,
             input_file=input_file,
             obj=obj,
@@ -1835,7 +1813,7 @@ def import_dict(
             file,
             output,
             inplace,
-            lambda target: _import_json(target, obj, input_file, console),
+            lambda target, _: _import_json(target, obj, input_file, console),
             console,
             input_file=input_file,
             obj=obj,
@@ -1888,7 +1866,7 @@ def import_image_cmd(
             file,
             output,
             inplace,
-            lambda target: _import_image(target, entry, input_file, console),
+            lambda target, _: _import_image(target, entry, input_file, console),
             console,
             input_file=input_file,
             obj=entry,

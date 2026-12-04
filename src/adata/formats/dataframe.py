@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import sys
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -12,7 +13,7 @@ from adata.core.read import col_chunk_as_strings
 from adata.elements.read import dataframe_columns, element_len, resolve_index
 from adata.elements.write import write_mapping
 from adata.formats.common import _resolve, stdout_reader_may_stop
-from adata.formats.table import CATEGORY_CAP, scan_table, write_table
+from adata.formats.table import CATEGORY_CAP, TableScan, scan_table, write_table
 from adata.formats.validate import check_element_name, check_target, validate_dimensions
 from adata.storage import is_group
 from adata.util.markup import literal
@@ -127,7 +128,40 @@ def import_dataframe(
     that repeats a value as a categorical. `categorical` names columns to
     read as text and make categoricals whatever their values, numbers
     included, and `auto_categorical=False` keeps every other text column as
-    strings.
+    strings. The two steps are `scan_dataframe` and `write_dataframe`.
+    """
+    write_dataframe(
+        root,
+        scan_dataframe(obj, input_file, index_column, categorical=categorical),
+        console,
+        auto_categorical=auto_categorical,
+    )
+
+
+@dataclass
+class ScannedTable:
+    """A CSV read once through, and checked, for `import dataframe`.
+
+    `obj` is the normalised target, `scan` the table's columns and types
+    from the first pass, and `forced` the columns `--categorical` names.
+    """
+
+    obj: str
+    scan: TableScan
+    forced: List[str]
+
+
+def scan_dataframe(
+    obj: str,
+    input_file: Path,
+    index_column: Optional[str],
+    *,
+    categorical: Optional[List[str]] = None,
+) -> ScannedTable:
+    """The first step of `import_dataframe`: the target checked, and the CSV
+    scanned (its first pass), with everything refused that the file alone
+    can show. Nothing is read from the store, so this can run before the
+    store is copied, and `write_dataframe` writes from what it returns.
     """
     obj = check_target(obj, "dataframe")
     input_file = Path(input_file)
@@ -153,7 +187,19 @@ def import_dataframe(
             f"--categorical names {', '.join(map(repr, unknown))}, which "
             f"{input_file.name} does not have as a column (other than its index)."
         )
+    return ScannedTable(obj=obj, scan=scan, forced=forced)
 
+
+def write_dataframe(
+    root: Any,
+    table: ScannedTable,
+    console: Console,
+    *,
+    auto_categorical: bool = True,
+) -> None:
+    """The second step of `import_dataframe`: `table`'s length checked
+    against the store, and the CSV written at its path (its second pass)."""
+    obj, scan, forced = table.obj, table.scan, table.forced
     validate_dimensions(root, obj, (scan.n_rows,), console)
 
     for column in scan.columns:

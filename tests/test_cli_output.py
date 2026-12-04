@@ -541,31 +541,24 @@ def test_a_closed_pipe_ends_view_quietly(monkeypatch, sample_h5ad_file):
     assert "Error" not in result.output
 
 
-def test_a_closed_pipe_with_stderr_gone_too_is_still_a_failure(monkeypatch):
-    """F184, the exception: with stderr's reader gone as well (`2>&1 | head`),
-    the write that failed may have been a message from a command that writes
-    a store and stopped part way, so exit 0 would report it written."""
-    silenced = []
-    monkeypatch.setattr(cli, "_silence", silenced.append)  # pytest's own capture holds fd 1
-    monkeypatch.setattr(cli, "_reader_gone", lambda stream: True)
-    assert cli._fail(BrokenPipeError(32, "Broken pipe")).exit_code == 1
-    assert silenced == []
-    monkeypatch.setattr(cli, "_reader_gone", lambda stream: False)
-    assert cli._fail(BrokenPipeError(32, "Broken pipe")).exit_code == 0
-    assert silenced == [sys.stdout]
-
-
-def test_a_pipe_whose_reader_has_gone_is_told_apart_without_writing_to_it():
-    """F184: `_reader_gone` asks the kernel, which says so for a pipe whose
-    reader closed and not for one still read, nor for a stream in memory."""
-    import io
-
-    read_end, write_end = os.pipe()
-    with os.fdopen(write_end, "w") as stream:
-        assert not cli._reader_gone(stream)
-        os.close(read_end)
-        assert cli._reader_gone(stream)
-    assert not cli._reader_gone(io.StringIO())
+def test_a_writer_whose_messages_have_no_reader_does_not_report_success(sample_h5ad_file, tmp_path):
+    """F184, the exception: a closed pipe ends a run with exit 0 only when
+    the results' reader stopped. A command that writes a store writes only
+    messages, and with stderr's reader gone (`2>&1 | head`) it stops at its
+    first one, so exit 0 would report a store that was never written."""
+    out = tmp_path / "out.h5ad"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "from adata.cli import main; main()",
+         "subset", str(sample_h5ad_file), "-o", str(out), "--obs-query", "n_counts > 0"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_clean_env(),
+    )
+    proc.stderr.close()  # long before its first message
+    assert proc.stdout.read() == b""
+    assert proc.wait(timeout=120) == 1
+    assert not out.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -612,5 +605,5 @@ def test_a_warning_is_escaped_and_main_puts_back_pythons_own_display(monkeypatch
     with pytest.raises(SystemExit):
         cli.main(["view", "x.h5ad"])
     assert warnings.showwarning is before
-    err = capsys.readouterr().err
+    err = re.sub(r"\x1b\[[0-9;]*m", "", capsys.readouterr().err)  # FORCE_COLOR's codes, if set
     assert err == f"Warning: {visible(message)}\n"
