@@ -204,6 +204,40 @@ def test_every_command_refuses_a_store_naming_the_pickle_codec(tmp_path, marker,
     assert not list(tmp_path.glob("out*")), "a refused store left an output"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [COMMANDS["convert-h5ad"], COMMANDS["subset"], COMMANDS["export-dataframe"]],
+    ids=["convert-h5ad", "subset", "export-dataframe"],
+)
+def test_the_guard_holds_where_numcodecs_is_told_to_unpickle(tmp_path, marker, monkeypatch, command):
+    """F250: numcodecs 0.16.6 and 0.17.1 refuse to unpickle by themselves,
+    unless the process opts in, as a pipeline reading its own old stores
+    may. The guard must not lean on that: with the opt-in on, which makes
+    the marker mean something again, adata still refuses."""
+    pickles = pytest.importorskip("numcodecs.pickles")
+    monkeypatch.setattr(pickles, "ALLOW_UNSAFE_PICKLE_DECODE", True, raising=False)
+    src = _poison(_anndata_v2(tmp_path / "evil.zarr"), marker)
+    (tmp_path / "keep.txt").write_text("c1\nc2\n")
+    result = runner.invoke(app, [a.format(src=src, tmp=tmp_path) for a in command])
+    assert result.exit_code == 1, _out(result)
+    assert re.search(REFUSED, _out(result)), _out(result)
+    assert not list(tmp_path.glob("out*"))
+
+
+def test_an_array_no_listing_shows_is_refused_where_numcodecs_is_told_to_unpickle(
+    tmp_path, marker, monkeypatch
+):
+    """F250: the layer under every read holds without numcodecs' own refusal."""
+    pickles = pytest.importorskip("numcodecs.pickles")
+    monkeypatch.setattr(pickles, "ALLOW_UNSAFE_PICKLE_DECODE", True, raising=False)
+    store = _hide_categories(_anndata_v2(tmp_path / "evil.zarr"), marker, "no-group-metadata")
+    out = tmp_path / "out.npy"
+    result = runner.invoke(app, ["export", "array", str(store), "obs/grp/categories", "-o", str(out)])
+    assert result.exit_code == 1, _out(result)
+    assert re.search(REFUSED, _out(result)), _out(result)
+    assert not out.exists()
+
+
 def _hide_categories(store: Path, marker: Path, how: str) -> Path:
     """Poison obs/grp's categories where no listing of the store shows it:
     with no consolidated index, and obs/grp either without its group
