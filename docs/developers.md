@@ -85,8 +85,10 @@ element faithfully).
   `write.py` always writes the current one; `strings.py` reconciles how HDF5
   and Zarr spell text.
 - **`storage/`** hides the backend. `open_store(path, mode, zarr_format=...)`
-  returns a `Store`; use its `is_group`, `is_dataset`, `create_dataset` and
-  `copy_tree` rather than branching on h5py or zarr.
+  returns a `Store`, refusing an HDF5 file that reads data from elsewhere and
+  a Zarr store that names a codec off the lists; use its `is_group`,
+  `is_dataset`, `create_dataset` and `copy_tree` rather than branching on
+  h5py or zarr.
 
 ### Adding a format to `convert`
 
@@ -129,6 +131,12 @@ before changing anything that writes:
 - **`Store.close` raises.** A failed HDF5 flush or Zarr consolidation leaves
   an incomplete store; raising it is what lets staging discard it. It stays
   quiet only while another exception propagates.
+- **zarr builds only the codecs on the lists.** Importing `adata.storage`
+  keeps numcodecs and zarr from building any codec outside `ZARR_V2_CODECS`
+  or `ZARR_V3_CODECS` in the process (`restrict_zarr_codecs`): numcodecs'
+  `pickle` codec runs whatever code a store's author put in a chunk.
+  `open_store` and `copy_path` refuse such a store up front too, naming the
+  array. Widen a list only after reading the codec's `decode()`.
 - **Check the output before opening anything**, with
   `util/path.output_target` (for commands with `--inplace`) or
   `check_output`. One check for every writer: the output may not be the

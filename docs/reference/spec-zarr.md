@@ -404,10 +404,24 @@ zarr decodes a chunk with whatever codecs its array's metadata names. One of
 the codecs numcodecs registers for v2, `pickle`, unpickles each chunk, and
 unpickling runs whatever code the store's author put there: reading such a
 store with zarr-python, or with anndata, runs it. So this tool decodes only
-codecs that compress or transform bytes, numbers and text, and a store
-naming any other is refused when it is opened, naming the array and the
-codec, before any chunk is read. A store refused this way is never copied
-either, so no output carries the codec on.
+codecs that compress or transform bytes, numbers and text, and keeps to
+that at two levels:
+
+- **Whenever a codec is built.** Once `adata` starts, numcodecs and zarr
+  cannot build any other codec in its process, whatever metadata names it
+  and whenever it is read: an array zarr reaches without listing it (a path
+  looked up in one go, an index a group's metadata embeds) or metadata
+  changed after the store was opened is refused as it is read, as `A Zarr
+  store is refused: one of its arrays names ...`.
+- **When a store is opened or copied.** Every array zarr lists is checked
+  through the metadata that read uses (the consolidated index when it reads
+  through one, the hierarchy on disk when it writes), and a store copied as
+  files has every metadata file in it read first: the arrays' own, the
+  consolidated index, and any index a group's metadata embeds. A store
+  naming another codec is refused before any chunk is read, naming the
+  array and the codec, so no output carries the codec on.
+
+The codecs read:
 
 - **v2** (`compressor` and `filters`): `adler32`, `astype`, `base64`,
   `bitround`, `blosc`, `bz2`, `categorize`, `crc32`, `crc32c`, `delta`,
@@ -421,10 +435,6 @@ either, so no output carries the codec on.
   `sharding_indexed`, `transpose`, `vlen-bytes`, `vlen-utf8`, `zstd`) and
   numcodecs' `numcodecs.*` wrappers of the v2 codecs above. zarr resolves no
   v3 codec that runs code; the list keeps a plugin from adding one.
-
-The metadata checked is the metadata each read uses: the consolidated index
-when the store is read through one, the hierarchy on disk when it is written
-to, and both when it is copied as files.
 
 ## Sources
 

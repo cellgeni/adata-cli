@@ -2,10 +2,13 @@
 
 zarr decodes a chunk with whatever codecs its array's metadata names, and
 numcodecs' `pickle` codec unpickles it, so a Zarr v2 store naming it ran its
-author's code on the first read of that array. These stores carry a payload
-that only creates a marker file and returns the bytes the next codec
-expects: the marker is the oracle. Every store anndata writes must still
-open.
+author's code on the first read of that array. Two layers keep it out:
+importing `adata.storage` stops zarr from building any codec off the lists,
+whatever metadata names it and whenever it is read; and `open_store` and
+`copy_path` refuse such a store up front, naming the array. The crafted
+stores carry a payload that only creates a marker file and returns the
+bytes the next codec expects: the marker is the oracle. Every store anndata
+writes must still open.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from adata.storage import (
     check_zarr_store,
     copy_path,
     open_store,
+    restrict_zarr_codecs,
 )
 
 zarr = pytest.importorskip("zarr")
@@ -34,6 +38,8 @@ ad = pytest.importorskip("anndata")
 runner = CliRunner()
 
 NAMES = ["c0", "c1", "c2", "c3"]
+PICKLE = {"id": "pickle", "protocol": 5}
+REFUSED = r"names the 'pickle' codec, which runs code when a chunk is decoded"
 
 
 def _out(result) -> str:
@@ -41,18 +47,25 @@ def _out(result) -> str:
     return " ".join(re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", text).split())
 
 
+def _error_lines(result) -> list:
+    """The non-blank lines on stderr: a refusal is one `Error:` line."""
+    text = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", result.stderr or "")
+    return [line for line in text.splitlines() if line.strip()]
+
+
 class _Payload:
     """Unpickled by zarr in place of a chunk: creates `marker`, then returns
-    the obs names as the vlen-utf8 filter after it expects them."""
+    `values` as the vlen-utf8 filter after it expects them."""
 
-    def __init__(self, marker: Path):
+    def __init__(self, marker: Path, values):
         self.marker = str(marker)
+        self.values = list(values)
 
     def __reduce__(self):
         code = (
             f"(__import__('pathlib').Path({self.marker!r}).touch(),"
             "__import__('numcodecs').VLenUTF8().encode("
-            f"__import__('numpy').array({NAMES!r}, dtype=object)))[1]"
+            f"__import__('numpy').array({self.values!r}, dtype=object)))[1]"
         )
         return (eval, (code,))
 
@@ -67,19 +80,25 @@ def _anndata_v2(path: Path) -> Path:
     return path
 
 
-def _index_array(store: Path) -> Path:
-    """obs's index array: `obs/_index`, or its `values` where anndata 0.13
-    writes a nullable string array."""
-    target = store / "obs" / "_index"
+def _text_array(store: Path, element: str) -> Path:
+    """A text element's array: the element itself, or its `values` where
+    anndata 0.13 writes a nullable string array."""
+    target = store / element
     return target if (target / ".zarray").exists() else target / "values"
 
 
-def _set_codecs(store: Path, compressor, filters, *, files: str = "both") -> Path:
-    """Give obs's index array these codecs, in its .zarray, the consolidated
-    index, or both (`files` is "zarray", "zmetadata" or "both")."""
-    target = _index_array(store)
+def _index_array(store: Path) -> Path:
+    return _text_array(store, "obs/_index")
+
+
+def _set_codecs(store: Path, compressor, filters, *, files: str = "both",
+                array: Path = None) -> Path:
+    """Give a text array (obs's index by default) these codecs, in its
+    .zarray, the consolidated index, or both (`files` is "zarray",
+    "zmetadata" or "both")."""
+    target = array or _index_array(store)
     meta = json.loads((target / ".zarray").read_text())
-    meta["chunks"] = [len(NAMES)]
+    meta["chunks"] = list(meta["shape"])
     meta["compressor"] = compressor
     meta["filters"] = filters
     if files in ("both", "zarray"):
@@ -92,18 +111,17 @@ def _set_codecs(store: Path, compressor, filters, *, files: str = "both") -> Pat
 
 
 def _poison(store: Path, marker: Path, *, where: str = "compressor",
-            files: str = "both") -> Path:
-    """Make obs's index name the pickle codec and hold the payload, with the
-    codec as the compressor or a filter."""
-    target = _index_array(store)
+            files: str = "both", element: str = "obs/_index", values=NAMES) -> Path:
+    """Make a text array name the pickle codec and hold the payload, with
+    the codec as the compressor or a filter."""
+    target = _text_array(store, element)
     for f in target.iterdir():
         if not f.name.startswith("."):
             f.unlink()
-    (target / "0").write_bytes(pickle.dumps(_Payload(marker)))
-    pickled = {"id": "pickle", "protocol": 5}
+    (target / "0").write_bytes(pickle.dumps(_Payload(marker, values)))
     if where == "compressor":
-        return _set_codecs(store, pickled, [{"id": "vlen-utf8"}], files=files)
-    return _set_codecs(store, None, [{"id": "vlen-utf8"}, pickled], files=files)
+        return _set_codecs(store, PICKLE, [{"id": "vlen-utf8"}], files=files, array=target)
+    return _set_codecs(store, None, [{"id": "vlen-utf8"}, PICKLE], files=files, array=target)
 
 
 @pytest.fixture
@@ -119,7 +137,7 @@ def test_a_store_naming_the_pickle_codec_is_refused_on_opening(tmp_path, marker,
     opened like any other, and its first read ran the payload."""
     store = _poison(_anndata_v2(tmp_path / "evil.zarr"), marker, where=where)
     for mode in ("r", "r+", "a"):
-        with pytest.raises(ZarrCodecError, match=r"obs/_index\S* names the 'pickle' codec"):
+        with pytest.raises(ZarrCodecError, match=r"obs/_index\S*(, as \S+ lists it,)? " + REFUSED):
             open_store(store, mode)
 
 
@@ -131,17 +149,17 @@ def test_each_handle_is_checked_through_the_metadata_it_reads_with(tmp_path, mar
     with open_store(only_disk, "r") as s:
         # The index names the codecs anndata wrote: they cannot decode a
         # pickle, so the read fails, and nothing runs.
-        with pytest.raises(Exception):
+        with pytest.raises(RuntimeError, match="blosc"):
             s.root[_index_array(only_disk).relative_to(only_disk).as_posix()][...]
     with pytest.raises(ZarrCodecError):
         open_store(only_disk, "a")
-    with pytest.raises(ZarrCodecError):
+    with pytest.raises(ZarrCodecError, match=r"obs/_index\S* " + REFUSED):
         check_zarr_store(only_disk)
 
     only_index = _poison(_anndata_v2(tmp_path / "index.zarr"), marker, files="zmetadata")
     with pytest.raises(ZarrCodecError):
         open_store(only_index, "r")
-    with pytest.raises(ZarrCodecError):
+    with pytest.raises(ZarrCodecError, match=r"obs/_index\S*, as \.zmetadata lists it, " + REFUSED):
         check_zarr_store(only_index)
 
 
@@ -180,8 +198,88 @@ def test_every_command_refuses_a_store_naming_the_pickle_codec(tmp_path, marker,
     np.save(tmp_path / "score.npy", np.arange(4, dtype="float64"))
     result = runner.invoke(app, [a.format(src=src, src2=src2, tmp=tmp_path) for a in command])
     assert result.exit_code == 1, _out(result)
-    assert "is refused" in _out(result) and "'pickle' codec" in _out(result)
+    lines = _error_lines(result)
+    assert len(lines) == 1 and lines[0].startswith("Error:"), lines
+    assert "is refused" in lines[0] and "'pickle' codec" in lines[0]
     assert not list(tmp_path.glob("out*")), "a refused store left an output"
+
+
+def _hide_categories(store: Path, marker: Path, how: str) -> Path:
+    """Poison obs/grp's categories where no listing of the store shows it:
+    with no consolidated index, and obs/grp either without its group
+    metadata (zarr skips the folder when it lists obs) or with group
+    metadata that embeds an index naming the codecs anndata wrote."""
+    (store / ".zmetadata").unlink()
+    group = store / "obs" / "grp"
+    benign = {
+        child.name: {**json.loads((child / ".zarray").read_text()), "attributes": {}}
+        for child in group.iterdir() if (child / ".zarray").exists()
+    }
+    _poison(store, marker, element="obs/grp/categories", values=["a", "b"], files="zarray")
+    if how == "no-group-metadata":
+        (group / ".zgroup").unlink()
+        (group / ".zattrs").unlink()
+    else:
+        meta = json.loads((group / ".zgroup").read_text())
+        meta["consolidated_metadata"] = {"kind": "inline", "must_understand": False, "metadata": benign}
+        (group / ".zgroup").write_text(json.dumps(meta))
+    return store
+
+
+@pytest.mark.parametrize("how", ["no-group-metadata", "embedded-index"])
+def test_an_array_no_listing_shows_is_refused_when_it_is_read(tmp_path, marker, how):
+    """F165: zarr reads more than it lists. A path looked up in one go
+    reached an array the opening walk never saw, and export ran the
+    payload with exit 0."""
+    store = _hide_categories(_anndata_v2(tmp_path / "evil.zarr"), marker, how)
+    out = tmp_path / "out.npy"
+    result = runner.invoke(app, ["export", "array", str(store), "obs/grp/categories", "-o", str(out)])
+    assert result.exit_code == 1, _out(result)
+    assert re.search(REFUSED, _out(result)), _out(result)
+    assert not out.exists()
+
+
+def test_metadata_changed_after_the_check_is_refused_when_it_is_read(tmp_path, marker):
+    """F165: without a consolidated index zarr reads an array's metadata
+    again on each access, so a file changed after the store was opened
+    would have been decoded as it then said."""
+    store = _anndata_v2(tmp_path / "s.zarr")
+    (store / ".zmetadata").unlink()
+    with open_store(store, "r") as s:
+        _poison(store, marker, element="obs/grp/categories", values=["a", "b"], files="zarray")
+        with pytest.raises(ZarrCodecError, match=REFUSED):
+            s.root["obs/grp/categories"][...]
+
+
+@pytest.mark.parametrize("where", ["array-only", "embedded-index-only", "both"])
+def test_a_copy_checks_every_metadata_file_it_would_carry(tmp_path, marker, where):
+    """F165: a copy carries every file, and the check before it read only
+    what zarr listed. A group's metadata embedding an index of harmless
+    codecs hid an array's own .zarray naming pickle, and the reverse, so
+    `import -o` wrote a store that would run the payload in any reader."""
+    store = _anndata_v2(tmp_path / "evil.zarr")
+    (store / ".zmetadata").unlink()
+    target = _index_array(store)
+    benign = json.loads((target / ".zarray").read_text())
+    poisoned = {**benign, "compressor": PICKLE, "filters": [{"id": "vlen-utf8"}]}
+    if where in ("array-only", "both"):
+        _poison(store, marker, files="zarray")
+    key = target.relative_to(store).as_posix()
+    embedded = poisoned if where in ("embedded-index-only", "both") else benign
+    root = json.loads((store / ".zgroup").read_text())
+    root["consolidated_metadata"] = {
+        "kind": "inline", "must_understand": False,
+        "metadata": {key: {**embedded, "attributes": {}}},
+    }
+    (store / ".zgroup").write_text(json.dumps(root))
+    (tmp_path / "extra.json").write_text('{"a": 1}')
+    out = tmp_path / "out.zarr"
+    result = runner.invoke(
+        app, ["import", "dict", str(store), "uns/extra", str(tmp_path / "extra.json"), "-o", str(out)]
+    )
+    assert result.exit_code == 1, _out(result)
+    assert re.search(r"obs/_index\S*(, as \.zgroup lists it,)? " + REFUSED, _out(result)), _out(result)
+    assert not out.exists()
 
 
 def test_a_refused_store_is_never_copied(tmp_path, marker):
@@ -191,29 +289,67 @@ def test_a_refused_store_is_never_copied(tmp_path, marker):
     assert not (tmp_path / "copy.zarr").exists()
 
 
+def test_a_metadata_file_that_is_not_json_refuses_a_copy(tmp_path):
+    store = _anndata_v2(tmp_path / "s.zarr")
+    (_index_array(store) / ".zarray").write_text("{not json")
+    with pytest.raises(ZarrCodecError, match=r"obs/_index\S*/\.zarray is not valid JSON"):
+        check_zarr_store(store)
+
+
+def test_zarr_cannot_build_a_codec_off_the_lists():
+    """The layer under every read: whatever metadata zarr parses, and
+    whenever, a codec off the lists is refused as it is built, by each
+    function that builds one."""
+    import numcodecs
+    import numcodecs.registry
+    from zarr.core.metadata import v3 as metadata_v3
+    from zarr.registry import get_codec_class, get_numcodec
+
+    for build in (get_numcodec, numcodecs.get_codec, numcodecs.registry.get_codec):
+        for codec in ("pickle", "json2"):
+            with pytest.raises(ZarrCodecError, match=f"names the {'' if codec == 'pickle' else 'codec '}'{codec}'"):
+                build({"id": codec})
+        assert build({"id": "zlib"}).codec_id == "zlib"
+    with pytest.raises(ZarrCodecError):
+        numcodecs.registry.codec_registry["pickle"].from_config({})
+    for resolve in (get_codec_class, metadata_v3.get_codec_class):
+        with pytest.raises(ZarrCodecError, match="names the codec 'numcodecs.pickle'"):
+            resolve("numcodecs.pickle")
+        assert resolve("zstd").__name__ == "ZstdCodec"
+    before = numcodecs.registry.get_codec
+    restrict_zarr_codecs()
+    assert numcodecs.registry.get_codec is before, "a second run wrapped the wrapper"
+
+
 def test_json2_is_named_in_the_refusal(tmp_path):
     """json2 runs no code, but builds Python objects in a shape the chunk
     names, and anndata never writes it."""
     store = _set_codecs(_anndata_v2(tmp_path / "s.zarr"), {"id": "json2"}, [{"id": "vlen-utf8"}])
-    with pytest.raises(ZarrCodecError, match=r"obs/_index\S* names the codec 'json2', which adata does not decode"):
+    with pytest.raises(
+        ZarrCodecError,
+        match=r"obs/_index\S*(, as \S+ lists it,)? names the codec 'json2', which adata does not decode",
+    ):
         open_store(store, "r")
 
 
 @pytest.mark.parametrize("codec", ["msgpack2", "a-codec-nobody-registered"])
 def test_a_codec_zarr_cannot_resolve_ends_in_one_error_line(tmp_path, codec):
-    """zarr refuses an id it cannot resolve while it reads the metadata,
-    before the check sees it (msgpack2 is registered only where msgpack is
-    installed, and then the check refuses it)."""
+    """zarr refuses an id that nothing registered while it reads the
+    metadata, in its own words. msgpack2 is registered only where msgpack
+    is installed, and is then refused as off the list."""
     store = _set_codecs(_anndata_v2(tmp_path / "s.zarr"), {"id": codec}, [{"id": "vlen-utf8"}])
     result = runner.invoke(app, ["view", str(store)])
     assert result.exit_code == 1, _out(result)
-    assert _out(result).startswith("Error:") and "Traceback" not in _out(result)
+    lines = _error_lines(result)
+    assert len(lines) == 1 and lines[0].startswith("Error:"), lines
 
 
 @pytest.mark.parametrize("dropped", ["zstd", "crc32c"])
 def test_the_v3_walk_reaches_the_codecs_a_shard_nests(tmp_path, monkeypatch, dropped):
-    """zarr resolves no v3 codec that runs code; the list keeps a plugin
-    from adding one, and the walk reaches a shard's inner and index codecs."""
+    """The opening walk reaches a shard's inner and index codecs. (zarr
+    resolves no v3 codec that runs code; the v3 list keeps a plugin from
+    adding one.) The walk reads the list when it runs, so narrowing it here
+    tests the walk alone: the layer under it kept the list it started with."""
     import adata.storage as storage
 
     path = tmp_path / "s.zarr"
@@ -275,10 +411,22 @@ def test_the_check_reads_metadata_only(tmp_path, monkeypatch):
 
     monkeypatch.setattr(LocalStore, "get", get)
     open_store(store, "r").close()
-    check_zarr_store(store)
     names = {Path(k).name for k in fetched}
     assert names <= {".zarray", ".zattrs", ".zgroup", ".zmetadata", "zarr.json"}, names
     assert ".zarray" in names
+
+
+def test_a_stray_file_in_a_store_prints_nothing(tmp_path):
+    """Opening a store to write walks the hierarchy on disk, where zarr
+    warns about any file that is not part of it (a .DS_Store)."""
+    store = _anndata_v2(tmp_path / "s.zarr")
+    (store / ".DS_Store").write_bytes(b"\0")
+    (tmp_path / "extra.json").write_text('{"a": 1}')
+    result = runner.invoke(
+        app, ["import", "dict", str(store), "uns/extra", str(tmp_path / "extra.json"), "--inplace"]
+    )
+    assert result.exit_code == 0, _out(result)
+    assert "DS_Store" not in _out(result)
 
 
 def test_the_v2_list_names_no_codec_that_builds_objects():

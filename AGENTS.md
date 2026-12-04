@@ -122,7 +122,8 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     `docs/reference/spec-zarr.md`.
 - **`storage/`**: hides whether a store is h5py or zarr.
   - `open_store(path, mode, zarr_format=...)` detects the backend from the
-    path and returns a `Store`.
+    path and returns a `Store`. It refuses an HDF5 file reading data from
+    elsewhere and a Zarr store naming a codec off the lists, before reading.
   - On close, a writable Zarr `Store` rewrites the consolidated metadata.
     Without that, anndata reads a stale index and new members look missing.
   - Use the `is_group`/`is_dataset`/`create_dataset`/`copy_tree` helpers here
@@ -197,6 +198,14 @@ These are easy to break without any test noticing straight away:
   incomplete store, so it must reach staging, which then discards it. Only a
   close made while another exception propagates (`__exit__`) stays quiet.
   Never catch and drop an error from closing a store you wrote.
+- **zarr builds only the codecs on the lists.** Importing `adata.storage`
+  runs `restrict_zarr_codecs`, which keeps numcodecs and zarr, in this
+  process, from building a codec outside `ZARR_V2_CODECS` or
+  `ZARR_V3_CODECS`: numcodecs' `pickle` codec unpickles each chunk, which
+  runs whatever code the store's author put there. That is the layer that
+  holds; `open_store` and `copy_path` also refuse such a store up front, so
+  the message can name the array. Widen a list only after reading the
+  codec's `decode()`, and never for one that builds Python objects.
 - **Check the output before opening anything**, with
   `util/path.output_target` (commands with `--inplace`) or `check_output`.
   They refuse an output that is the input under any alias (`same_path` asks

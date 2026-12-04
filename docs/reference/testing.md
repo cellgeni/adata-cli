@@ -59,7 +59,7 @@ inside every release before PyPI has it.
 |---|---|
 | `test_elements.py` | The element layer — encodings, string dtypes, readers and writers — run against HDF5, Zarr v2 and Zarr v3 |
 | `test_storage.py` | Backend detection, copying, Zarr versions, consolidated metadata |
-| `test_zarr_safety.py` | Zarr stores naming a codec adata does not decode refused by every command before any chunk is read, whichever metadata names it (the consolidated index, the hierarchy on disk, a shard's nested codecs); numcodecs' `pickle` codec, whose stores carry a payload that leaves a marker if it runs; every store anndata writes still opens |
+| `test_zarr_safety.py` | Zarr stores naming a codec adata does not decode, refused before the payload can run (it leaves a marker if it does): by every command when the store is opened, when an array no listing shows is read, when its metadata changes after opening, and before a copy, whichever metadata file names it; numcodecs and zarr unable to build such a codec once `adata.storage` is imported; every store anndata writes still opens |
 | `test_storage_root_attrs.py` | The root's AnnData attributes: written when a store is opened for writing, and a warning on reading a store that lacks them, though not for anndata 0.7's layout, which never had them |
 | `test_staging.py` | `util/staging.py` on its own: write beside and rename into place, several outputs together, a failed swap put back, leftovers refused rather than deleted |
 | `test_write_safety.py` | Every way a command used to destroy or corrupt a store while reporting success, or leave a half-written one: outputs that alias the input, failed selections, `--inplace`, failed closes, a full disk, two runs on one output, SIGTERM |

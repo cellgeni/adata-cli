@@ -24,12 +24,13 @@ does not decode is refused before any chunk is read.
 - **A Zarr store naming the `pickle` codec, or any codec adata does not
   decode, is refused** ([#PR](https://github.com/cellgeni/adata-cli/pull/PR)).
   zarr decodes a chunk with whatever codecs its array's metadata names, and
-  zarr-python and anndata run a pickled chunk the same way. Each store is
-  checked through the metadata a read uses: the consolidated index when it
-  is read through one, the hierarchy on disk when it is written to, and both
-  when it is copied as files. A codec outside the list of those that
-  compress or transform bytes, numbers and text refuses the store, naming
-  the array and the codec, before anything is read or copied. `json2` and
+  zarr-python and anndata run a pickled chunk the same way. `adata` now
+  keeps numcodecs and zarr from building any codec outside a list of those
+  that compress or transform bytes, numbers and text, whatever metadata
+  names it and whenever it is read. A store is also checked when it is
+  opened, through the metadata each read uses, and every metadata file in it
+  before it is copied, and one naming such a codec is refused before
+  anything is read or copied, naming the array and the codec. `json2` and
   `msgpack2`, which build Python objects in a shape the chunk names, are
   refused too; anndata writes none of them. The
   [Zarr specification](https://cellgeni.github.io/adata-cli/reference/spec-zarr/#codecs-read)
