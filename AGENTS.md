@@ -183,10 +183,16 @@ These are easy to break without any test noticing straight away:
   - It moves an existing output aside to `*.adata-old.*` and deletes it only
     once every new output is in place.
   - It refuses to start if leftovers from an interrupted run exist, naming
-    them all.
+    them all, the scratch named after an output among them.
   - It claims each output with an `O_EXCL` lock file (`out.h5ad.adata-lock`,
     holding host and pid) for the whole write, so two runs cannot write one
-    output. A lock whose process is dead on this host is taken over.
+    output. A lock whose process is dead on this host is taken over, by one
+    run at a time: the one holding the `O_EXCL` guard `*.adata-lock.takeover`.
+  - A swap that fails part way is undone by renaming. A cleanup step that
+    fails is reported in a warning and never replaces the original error.
+  - Scratch beside an output comes from `staging.scratch_file`, which names
+    it after the output (`out.h5ad.adata-scratch-*.h5`) so that a killed
+    run's is found with the other leftovers. Never `mkstemp` beside one.
   - It follows an output that is a symlink, so the link survives.
   - SIGTERM and SIGHUP raise `Terminated` (a `SystemExit`) inside it, so a
     scheduler's kill gets the same cleanup as a failure.

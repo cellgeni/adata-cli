@@ -260,8 +260,10 @@ coordinates checked before writing and its nonzero count as it is counted.
 `--chunk` counts rows of a dense matrix, in every layout: densifying a CSC
 matrix or writing a dense one as CSC goes through a CSR in scratch, so no block
 spans every row. Sparse matrices are read about a million entries at a time.
-The free-space check counts that scratch; a dense matrix written as CSC learns
-its nonzero count only by reading it, so it checks again before its transpose.
+The free-space check counts that scratch. A dense matrix written as CSC does
+not store its nonzero count, so before writing any scratch it counts them, in
+a read of the matrix that only the check pays for (`--no-space-check` skips
+both), and checks again before its transpose.
 
 The output path may not name the input; use `--inplace`. Either way the new
 store is written beside its destination and moved into place only once the
@@ -290,7 +292,7 @@ adata split data.h5ad --by cluster -o out/ --min-size 50
 | `--by`, `-b` | Column to split on |
 | `--output-dir`, `-o` | Where to write the stores |
 | `--axis` | `obs` (default) or `var` |
-| `--min-size` | Skip groups smaller than this |
+| `--min-size` | Skip groups smaller than this; one that skips every group is refused, before anything is written |
 | `--suffix` | Output extension, which picks the backend (`.zarr` for Zarr); defaults to the source's, `.h5ad` or `.zarr` |
 | `--dry-run` | Print the plan without writing |
 | `--manifest / --no-manifest` | Write a CSV listing the outputs (default on) |
@@ -627,7 +629,10 @@ together are refused, rather than `-o` being ignored.
 into place only once complete; an existing output is renamed aside to
 `out.adata-old.h5ad` and deleted once the new one is in place. A failure at
 any point, including the last flush to disk when the store is closed, leaves
-the existing output (or, with `--inplace`, the source) as it was. Before an
+the existing output (or, with `--inplace`, the source) as it was. When
+several outputs are moved into place and one fails, those already moved are
+put back by renaming; a step that cannot be undone, or a temporary that
+cannot be deleted, is named in a warning before the error. Before an
 existing output is replaced, its successor is synced to disk, so a power cut
 just after cannot lose both, and it takes over the old one's permissions and
 group: a private `0640` store stays private. An output that is a symlink,
@@ -640,8 +645,16 @@ beside it (`out.h5ad.adata-lock`, naming its host and process) for as long
 as it writes, so a second run writing the same output, a pipeline's retry
 while the first attempt still runs, is refused instead of mixing its data
 into the first's. A lock left by a run that was killed on the same host is
-taken over; one from another host is refused, since that run may still be
+taken over, by one run at a time, which holds `out.h5ad.adata-lock.takeover`
+while it does; one from another host is refused, since that run may still be
 writing.
+
+**Scratch goes beside the output, named after it.** A CSC matrix put
+together by `concat`, a transpose or a densify in `recast`, and an `import`
+or `convert` whose entries arrive out of order sort their entries through a
+scratch file in the output's folder, `out.h5ad.adata-scratch-*.h5`, deleted
+when the command ends. One left by a run killed outright is named with the
+rest of its leftovers by the next run.
 
 **A scheduler's SIGTERM** (a time limit, `scancel`, `bkill`), or SIGHUP from
 a closed terminal, gets the same cleanup as a failure: the partial output is
@@ -661,9 +674,12 @@ estimate follows the source's size on disk: the fraction a `subset` or
 gain (a wider dtype, a densified matrix), the inputs together for `concat`,
 the store plus the file for `import`, the input file or store for `convert`
 (a folder input, such as Space Ranger's `outs/`, holds images and BAMs the
-output never carries, so it is not measured). It is an estimate, and a
-quota can be smaller than the free space it sees, so `--no-space-check`
-skips it.
+output never carries, so it is not measured). For `subset` and `split`,
+each element is scaled by the share it keeps of the axes it is aligned to:
+X and the layers by obs and var, obs, obsm and obsp by obs, var, varm and
+varp by var, and uns not at all, so each of `split`'s stores counts all of
+it. It is an estimate, and a quota can be smaller than the free space it
+sees, so `--no-space-check` skips it.
 
 **`--chunk` is at least 1** wherever it appears. A zero or negative value is
 a usage error (exit 2), where it used to write an all-zero dense matrix.

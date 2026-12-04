@@ -20,7 +20,6 @@ go through `DuplicateSummer` and into a `CsrAppender`.
 from __future__ import annotations
 
 import os
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, List, Optional, Sequence, Tuple
@@ -29,6 +28,7 @@ import h5py
 import numpy as np
 
 from adata.storage import is_hdf5_group
+from adata.util.staging import scratch_file
 
 #: Smallest bucket worth making. Below this the per-bucket overhead
 #: dominates and the extra passes buy nothing.
@@ -135,14 +135,10 @@ def scratch_group(dst_parent: Any, name: str) -> Iterator[Any]:
             del dst_parent[name]
         return
 
-    # Beside the output rather than in the system temp directory, which on
-    # a cluster node is often far too small for a matrix's worth of entries.
-    where = Path(str(dst_parent.file.filename)).parent
-    fd, path = tempfile.mkstemp(
-        prefix=".adata-", suffix=".transpose-scratch.h5",
-        dir=str(where) if where.is_dir() else None,
-    )
-    os.close(fd)
+    # Beside the output and named after it (`staging.scratch_file`), so a
+    # run killed outright leaves it where the next run's leftover check
+    # finds it.
+    path = scratch_file(Path(str(dst_parent.file.filename)))
     try:
         # No chunk cache: each bucket's datasets would hold a partly written
         # chunk in one, about a megabyte a bucket, so memory grew with the

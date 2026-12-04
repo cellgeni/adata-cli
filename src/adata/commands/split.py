@@ -21,13 +21,12 @@ import numpy as np
 from rich.console import Console
 
 from adata.core.select import group_indices
-from adata.core.subset import check_subsettable, split_h5ad
-from adata.elements.read import element_len, resolve_index
+from adata.core.subset import check_subsettable, estimated_size, split_h5ad
 from adata.storage import detect_backend, open_store
 from adata.util.markup import literal
 from adata.util.names import unique_names
 from adata.util.path import check_output
-from adata.util.staging import check_free_space, disk_size, staged_outputs
+from adata.util.staging import check_free_space, staged_outputs
 
 
 def split_store(
@@ -50,7 +49,8 @@ def split_store(
     the rows whose value is missing: they get a store of their own, `NA`,
     apart from any rows labelled "". Groups smaller than `min_size` are
     skipped with a warning rather than producing tiny stores nobody asked
-    for.
+    for; a `min_size` that skips every group is refused, before anything
+    is written.
 
     `zarr_format` overrides the Zarr version of the outputs; without it they
     follow the source store's.
@@ -68,7 +68,6 @@ def split_store(
         groups, order = group_indices(store.root, axis, column)
         if zarr_format is None:
             zarr_format = store.zarr_format
-        n_rows = element_len(resolve_index(store.root[axis], axis)[0])
 
     if not groups:
         raise ValueError(f"Column {column!r} produced no groups.")
@@ -93,6 +92,18 @@ def split_store(
             continue
         planned.append((label, out_path, len(indices)))
 
+    if not planned:
+        # A split that writes nothing is never what was meant. It exited 0,
+        # having made the folder and replaced any manifest with one listing
+        # nothing (F187).
+        largest = max(order, key=lambda label: len(groups[label]))
+        raise ValueError(
+            f"Every group of {axis}[{column}] is smaller than --min-size "
+            f"{min_size}: the largest, {_named(largest)}, has "
+            f"{len(groups[largest])} {axis}. Nothing was written; lower "
+            "--min-size."
+        )
+
     for label, out_path, count in planned:
         console.print(f"  {_shown(label)} -> {literal(str(out_path))} ({count} {axis})")
 
@@ -110,13 +121,13 @@ def split_store(
         return planned
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    if planned:
-        kept = sum(count for _, _, count in planned)
-        check_free_space(
-            planned[0][1],
-            lambda: disk_size(file) * (kept / n_rows if n_rows else 1.0),
-            check=space_check,
-        )
+    selections = [
+        (groups[label], None) if axis == "obs" else (None, groups[label])
+        for label, _, _ in planned
+    ]
+    check_free_space(
+        planned[0][1], lambda: _needed(file, selections), check=space_check
+    )
 
     # One call for every group, so each matrix is read once rather than once
     # per group.
@@ -146,6 +157,17 @@ def split_store(
 def _shown(label: Optional[str]) -> str:
     """A label as a message prints it, escaped: labels are data, not markup."""
     return "(missing)" if label is None else literal(repr(label))
+
+
+def _named(label: Optional[str]) -> str:
+    """A label as an error names it; `_fail` escapes the whole message."""
+    return "(missing)" if label is None else repr(label)
+
+
+def _needed(file: Path, selections: list) -> float:
+    """Bytes the split's stores take on disk, about, for the free-space check."""
+    with open_store(file, "r") as store:
+        return estimated_size(file, store.root, selections)
 
 
 def _manifest_path(file: Path, output_dir: Path) -> Path:

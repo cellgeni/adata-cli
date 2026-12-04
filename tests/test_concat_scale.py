@@ -264,7 +264,7 @@ def test_the_csc_scratch_is_checked_for_space_even_for_a_zarr_output(tmp_path, m
     out = tmp_path / "out.zarr"
     with pytest.raises(OSError, match="Not enough free space"):
         concat_on_disk([a, b], out, QUIET)
-    assert not out.exists() and not list(tmp_path.glob(".*scratch*"))
+    assert not out.exists() and not list(tmp_path.glob("*scratch*"))
     concat_on_disk([a, b], out, QUIET, space_check=False)
     assert _read(out).shape == (40, 10)
 

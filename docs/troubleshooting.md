@@ -278,16 +278,21 @@ could clean up, or the HDF5 library stopped it when the disk filled. A
 scheduler's time limit or `scancel` sends SIGTERM first, which cleans up and
 leaves nothing. Commands write to `out.adata-tmp.<ext>` and rename it into
 place at the end, moving an existing output aside to `out.adata-old.<ext>`
-first. When there are several, as after a `split`, the message lists them
-all:
+first, and sort entries that arrive out of order through scratch beside it.
+When there are several, as after a `split`, the message lists them all:
 
 - **`*.adata-tmp.*`** is always incomplete. Delete it.
 - **`*.adata-old.*`** is the previous output, left because the run died
   between the two renames. If the output itself is missing, rename the
   `adata-old` store back to it; otherwise delete it.
+- **`out.h5ad.adata-scratch-*.h5`** is the run's scratch, entries on their
+  way into a matrix and never part of any output. Delete it. Before 0.17.11
+  it was hidden, as `.adata-*.concat-scratch.h5` or
+  `.adata-*.transpose-scratch.h5`, and no message named it: look for those
+  beside outputs of runs killed outright.
 
 {: .important }
-The command refuses rather than deleting either itself, since an `adata-old`
+The command refuses rather than deleting any of them itself, since an `adata-old`
 store may be the only copy of your data. See
 [Pipelines and containers](guides/pipelines.md#outputs-appear-whole-or-not-at-all).
 
@@ -301,6 +306,12 @@ same host is taken over without asking; this message means the run is alive,
 or ran on another host, where it cannot be checked. If it is no longer
 running, delete the lock and run again: any `adata-tmp` or `adata-old` it
 left is then reported, as above.
+
+One run at a time takes a dead run's lock over, holding
+`out.h5ad.adata-lock.takeover` for the few steps that takes. A run killed in
+those steps leaves that file too, and later runs are refused until it is
+gone: the message then names it as well. Delete both once no adata run is
+writing the output.
 
 ### `Could not finish writing 'out.adata-tmp.h5ad': ...`
 
