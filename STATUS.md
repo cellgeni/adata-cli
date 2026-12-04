@@ -61,7 +61,8 @@ Steps:
       anndata, cost guards (maps built once, whole requests, no h5py read
       of X)
 - [x] Docs: commands reference, pipelines guide, developers/AGENTS
-- [ ] PR against `dev`, review, green CI
+- [x] PR against `dev`: #150
+- [ ] Review fixes, green CI, merge
 - [ ] Farm measurements of this build, then `auto` as the default on
       Lustre and NFS (another session)
 
