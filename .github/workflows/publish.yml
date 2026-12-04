@@ -6,7 +6,9 @@ name: Publish
 #
 #   a pushed tag                            PyPI, then the image and the
 #                                           GitHub release
-#   workflow_dispatch, target testpypi      TestPyPI only, from any ref
+#   workflow_dispatch, target testpypi      TestPyPI only, from main, a
+#                                           release/* branch or a tag (the
+#                                           testpypi environment's rule)
 #   workflow_dispatch, target pypi          PyPI, then the image and the
 #                                           release; from a tag only, as
 #                                           check-version refuses a branch
@@ -85,11 +87,13 @@ jobs:
       - name: The tag must be on main
         id: on-main
         run: |
-          if ! git rev-parse --verify --quiet origin/main >/dev/null; then
+          # The full name: git would take a tag called origin/main first.
+          main=refs/remotes/origin/main
+          if ! git rev-parse --verify --quiet "$main" >/dev/null; then
             echo "::error::main was not fetched, so the tag cannot be checked against it"
             exit 1
           fi
-          if ! git merge-base --is-ancestor HEAD origin/main; then
+          if ! git merge-base --is-ancestor HEAD "$main"; then
             echo "::error::$GITHUB_REF_NAME is not on main: merge the release branch, then tag main"
             exit 1
           fi
@@ -208,11 +212,14 @@ jobs:
       # GitHub shows each newline in a release's notes as a line break, where
       # the changelog's page joins wrapped lines into paragraphs, so up to
       # 0.17.10 every paragraph showed ragged. The second awk joins each
-      # wrapped line to the one before it, as Markdown reads them. Blank
-      # lines, headings, quotes, table rows, rules and fenced code keep their
-      # lines; so does a line ending in a hard break. A list item starts a
-      # line where Markdown starts one: an empty item, or a number other than
-      # 1 outside a numbered list, is a wrapped line (`exited` / `0.`).
+      # wrapped line to the one before it, as CommonMark does for what the
+      # changelog uses. A blank line, a heading, a rule, a table row that
+      # starts with `|`, a link definition, fenced code, a quote's lines and
+      # a line ending in a hard break keep their own lines. A list item
+      # starts a line where CommonMark starts one: inside a paragraph, an
+      # empty item or a number other than 1 is a wrapped line (`exited` /
+      # `0.`), unless it is indented less than the list item it follows.
+      # tests/test_release_pipeline.py checks every section with markdown-it.
       - name: Notes from the changelog
         id: notes
         env:
@@ -223,25 +230,33 @@ jobs:
             docs/changelog.md > section.md
           awk '
             function flush() { if (held != "") print held; held = "" }
-            /^[[:space:]]*(```|~~~)/ { flush(); print; fenced = !fenced; next }
-            fenced { print; next }
+            function indent(s) { return match(s, /[^[:space:]]/) ? RSTART - 1 : length(s) }
+            fenced { print; if ($0 ~ fence) fenced = 0; next }
+            /^[[:space:]]*(```|~~~)/ {
+              flush(); print; fenced = 1
+              fence = /^[[:space:]]*```/ ? "^[[:space:]]*```+[[:space:]]*$" : "^[[:space:]]*~~~+[[:space:]]*$"
+              next
+            }
             /^[[:space:]]*$/ { flush(); print; next }
-            /^[[:space:]]*(#+([[:space:]]|$)|[|>]|(---+|\*\*\*+|___+|===+)[[:space:]]*$)/ {
-              flush(); ordered = 0; print; next
+            /^[[:space:]]*#+[[:space:]]/ || /^[[:space:]]*#+$/ || /^[[:space:]]*[|>]/ || /^[[:space:]]*\[[^]]+\]:/ {
+              flush(); print; next
             }
-            /^[[:space:]]*[-*+][[:space:]]+[^[:space:]]/ { flush() }
-            /^[[:space:]]*[0-9]+[.)][[:space:]]+[^[:space:]]/ {
-              if (held == "" || ordered || /^[[:space:]]*0*1[.)]/) { flush(); ordered = 1 }
+            /^[[:space:]]*(-+|=+|-[[:space:]]*-[[:space:]]*-[-[:space:]]*|\*[[:space:]]*\*[[:space:]]*\*[*[:space:]]*|_[[:space:]]*_[[:space:]]*_[_[:space:]]*)$/ {
+              flush(); print; next
             }
-            held == "" && /^[^[:space:]]/ && !/^[0-9]+[.)][[:space:]]/ { ordered = 0 }
+            /^[[:space:]]*([-*+]|[0-9]+[.)])[[:space:]]/ || /^[[:space:]]*([-*+]|[0-9]+[.)])$/ {
+              if (indent($0) < heldcol || /^[[:space:]]*([-*+]|0*1[.)])[[:space:]]+[^[:space:]]/) flush()
+            }
             {
-              line = $0
-              if (held != "") {
+              if (held == "") {
+                held = $0
+                heldcol = match($0, /^[[:space:]]*([-*+]|[0-9]+[.)])[[:space:]]+/) ? RLENGTH : indent($0)
+              } else {
+                line = $0
                 sub(/[[:space:]]+$/, "", held); sub(/^[[:space:]]+/, "", line)
-                line = held " " line
+                held = held " " line
               }
-              held = line
-              if (held ~ /(  |\\)$/) flush()
+              if (held ~ /  $/ || (match(held, /\\+$/) && RLENGTH % 2)) flush()
             }
             END { flush() }
           ' section.md > notes.md

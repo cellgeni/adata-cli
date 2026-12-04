@@ -10,11 +10,11 @@ open a public issue, pull request or discussion about it.
 
 `adata` reads files that other people wrote: HDF5 and Zarr stores, the
 formats `convert` reads, images, tables and pickles. A file that makes
-`adata` run code, or read or write anywhere other than the paths a command
-names, is a vulnerability. So is a way to change what a release contains,
-on PyPI (`pyadata-cli`) or as the image `quay.io/cellgeni/adata-cli`. If you
-are not sure whether something is one, report it privately anyway: it can
-always move to a public issue.
+`adata` run code, or create or overwrite files that the command was not
+asked to write, is a vulnerability. So is a way to change what a release
+contains, on PyPI (`pyadata-cli`) or as the image
+`quay.io/cellgeni/adata-cli`. If you are not sure whether something is one,
+report it privately anyway: it can always move to a public issue.
 
 A report helps most when it gives:
 
@@ -29,9 +29,9 @@ not to.
 
 ## Supported versions
 
-Fixes go into a new release of the newest minor version, 0.17 at present.
-Older releases are not patched: upgrade with `pip install -U pyadata-cli`, or
-pull the image's `:latest`.
+Fixes go into a new release of the newest minor version. Older releases are
+not patched: upgrade with `pip install -U pyadata-cli`, or pull the image's
+`:latest`.
 
 ## Pickles
 

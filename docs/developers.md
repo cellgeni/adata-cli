@@ -283,19 +283,23 @@ request into `main`. It reports and never gates; the complexity guards gate.
    only to the highest `X.Y.Z` tag. Don't create the release by hand.
 5. Last, `publish.yml` starts `benchmark.yml`, which pushes the benchmark
    page to a branch `benchmark/<tag>` and appends a summary to the release
-   notes. Open the pull request its run's summary links. Its measuring job
-   has a read-only token; the job that pushes the results installs
-   nothing.
+   notes. Open the pull request its run's summary links, and merge it
+   before the next release: that release's "vs previous" and history read
+   `docs/benchmarks/` on `main`. Its measuring job has a read-only token;
+   the job that pushes the results installs nothing.
 
-One `Publish` run goes at a time and none is cancelled, so push one tag at a
-time. The gate is in the repository's settings, since a workflow runs as the
-tagged commit has it: only an admin can push a tag, and the `pypi` and `quay`
-environments take only `X.Y.Z` tags, `pypi` after your approval. Quay's
-secrets belong to the `quay` environment.
+One `Publish` run goes at a time, and a run that has started is never
+cancelled. GitHub keeps one more run waiting and cancels it when another
+arrives, so push one tag at a time. The gate is in the repository's
+settings, since a workflow runs as the tagged commit has it: only an admin
+can push a tag, and the `pypi` and `quay` environments take only `X.Y.Z`
+tags, `pypi` after your approval. Quay's secrets belong to the `quay`
+environment.
 
-A manual `Publish` dispatch to TestPyPI publishes there alone, from any ref;
-one to PyPI publishes, pushes the image and creates the release, only when
-run from a tag, and fails from a branch.
+A manual `Publish` dispatch to TestPyPI publishes there alone, from `main`,
+a `release/*` branch or a tag (the `testpypi` environment's rule); one to
+PyPI publishes, pushes the image and creates the release, only when run
+from a tag, and fails from a branch.
 Workflows pin third-party actions by commit SHA, with the version in a
 comment, and pass tags and inputs to scripts through `env:`.
 `tests/test_release_pipeline.py` and the `workflow lint` job check both.

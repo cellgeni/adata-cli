@@ -31,8 +31,9 @@ concurrency:
   group: benchmark-${{ github.ref }}
   cancel-in-progress: true
 
-# None by default: the repository's default token can write. The job that
-# measures reads; only the job that commits the results can write.
+# None by default: a job that names no permissions gets the repository's
+# default token. The job that measures reads; only the job that pushes the
+# results can write.
 permissions: {}
 
 jobs:
@@ -57,7 +58,7 @@ jobs:
           persist-credentials: false
 
       # No cache: what is restored here would run in the job that produces
-      # the numbers committed to main.
+      # the numbers published in docs/.
       - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
         with:
           version: "0.13.1"
@@ -102,11 +103,12 @@ jobs:
   # already served by Pages from docs/, so this needs no extra machinery.
   #
   # The results go to a branch, benchmark/<ref>, for a pull request into
-  # main. Up to 0.17.10 this job pushed to main itself, unreviewed, and a
-  # ruleset on main refuses that. It cannot open the pull request: the
-  # repository lets no workflow open or approve one, and one opened by this
-  # token would start no checks. So it links the pull request to open, in
-  # the run's summary.
+  # main. Up to 0.17.10 this job pushed to main itself, unreviewed, which
+  # the ruleset planned for main refuses. It cannot open the pull request:
+  # the repository lets no workflow open or approve one, and one opened by
+  # this token would start no checks. So it links the pull request to open,
+  # in the run's summary. Merge it before the next release: that release's
+  # "vs previous" and history read docs/benchmarks/ on main.
   #
   # This job holds the write token, so it installs nothing: the report is
   # the standard library and benchmarks/ from main, and results.json is read

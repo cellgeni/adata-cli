@@ -174,21 +174,42 @@ def test_the_benchmark_starts_only_once_the_release_is_out(
     results = _run(_load("publish.yml"), event, TAG, inputs, failing)
     assert (results["benchmark"] == "success") == starts
 
+    # What the dispatch asks for, against what benchmark.yml takes: GitHub
+    # refuses a dispatch naming an input the workflow lacks, or a choice it
+    # does not offer, and by then PyPI has the release.
     calls = tmp_path / "calls"
     done = _bash(
         _script("publish.yml", "benchmark", "start"), tmp_path,
-        PATH=_stand_in(tmp_path, "gh", 'echo "$*" >> "$CALLS"\n'),
+        PATH=_stand_in(tmp_path, "gh", 'printf "%s\\n" "$@" > "$CALLS"\n'),
         CALLS=str(calls), TAG="0.17.5",
     )
     assert done.returncode == 0, done.stderr
-    assert calls.read_text() == (
-        "workflow run benchmark.yml --ref 0.17.5 -f tier=ci -f publish=true\n"
+    args = calls.read_text().splitlines()
+    assert args[:2] == ["workflow", "run"] and (WORKFLOWS / args[2]).is_file()
+    assert args[args.index("--ref") + 1] == "0.17.5"
+    fields = dict(
+        args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "-f"
     )
+    declared = _load(args[2])["on"]["workflow_dispatch"]["inputs"]
+    assert set(fields) <= set(declared)
+    for name, value in fields.items():
+        if declared[name]["type"] == "choice":
+            assert value in declared[name]["options"], name
+        if declared[name]["type"] == "boolean":
+            assert value in {"true", "false"}, name
+    assert fields == {"tier": "ci", "publish": "true"}
 
 
 def _script(workflow, job, step_id):
     steps = _load(workflow)["jobs"][job]["steps"]
     return next(step for step in steps if step.get("id") == step_id)["run"]
+
+
+def _environ():
+    """This process's environment, less what points git at a repository:
+    run from a git hook, GIT_DIR and GIT_INDEX_FILE would aim the tests' git
+    at the checkout running them."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
 def _bash(script, cwd, **env):
@@ -197,7 +218,7 @@ def _bash(script, cwd, **env):
     return subprocess.run(
         ["bash", "-e", "-c", script],
         cwd=cwd,
-        env={**os.environ, **env},
+        env={**_environ(), **env},
         capture_output=True,
         text=True,
     )
@@ -243,7 +264,7 @@ GIT = {
 
 def _git(cwd, *args):
     return subprocess.run(
-        ["git", *args], cwd=cwd, env={**os.environ, **GIT},
+        ["git", *args], cwd=cwd, env={**_environ(), **GIT},
         check=True, capture_output=True, text=True,
     ).stdout.strip()
 
@@ -268,21 +289,23 @@ def _release_history(repo):
 
 
 @pytest.mark.parametrize(
-    "tagged, main, ok",
+    "tagged, main, decoy, ok",
     [
-        ("B", "B", True),
-        ("A", "B", True),
-        ("R", "M", True),
-        ("R", "B", False),
-        ("R", "S", False),
-        ("B", None, False),
+        ("B", "B", None, True),
+        ("A", "B", None, True),
+        ("R", "M", None, True),
+        ("R", "B", None, False),
+        ("R", "S", None, False),
+        ("B", None, None, False),
+        # git reads a bare `origin/main` as this tag before the remote's main.
+        ("R", "B", "R", False),
     ],
     ids=[
         "main", "earlier-on-main", "merged-release-branch", "unmerged-release-branch",
-        "squash-merged-release-branch", "main-not-fetched",
+        "squash-merged-release-branch", "main-not-fetched", "tag-named-origin/main",
     ],
 )
-def test_a_release_tag_must_be_on_main(tmp_path, tagged, main, ok):
+def test_a_release_tag_must_be_on_main(tmp_path, tagged, main, decoy, ok):
     """F193: release tags were not restricted to commits on main. The
     repository's settings are the gate now; check-version adds the check
     that the tagged commit is one main has, as git itself answers it, so a
@@ -296,6 +319,8 @@ def test_a_release_tag_must_be_on_main(tmp_path, tagged, main, ok):
     _git(tmp_path, "checkout", "-q", "--detach", commits[tagged])
     if main:
         _git(tmp_path, "update-ref", "refs/remotes/origin/main", commits[main])
+    if decoy:
+        _git(tmp_path, "tag", "origin/main", commits[decoy])
     done = _bash(
         _script("publish.yml", "check-version", "on-main"), tmp_path,
         GITHUB_REF_NAME="0.17.5", **GIT,
@@ -393,34 +418,57 @@ def test_the_release_notes_read_as_the_changelog_does(tmp_path):
     for tag in tags:
         section, notes = _notes(tmp_path, changelog, tag)
         assert _rendered_on_github(notes) == _rendered_on_the_site(section), tag
-    # What the oracle tells apart: the newest section as it was published.
-    section, _ = _notes(tmp_path, changelog, tags[0])
-    assert _rendered_on_github(section) != _rendered_on_the_site(section)
 
 
-def test_the_release_notes_keep_the_lines_markdown_keeps(tmp_path):
-    """F197: unwrapping must join only what Markdown joins. A heading, a
-    list item, a numbered item, a quote, a table row, a fence's lines and a
-    hard break keep their own lines; a wrapped line that only looks like a
-    list item (`0.`) or a heading (`#139`) joins the line before it."""
-    section = (
-        "\nA paragraph wrapped\nacross three lines, as the\nchangelog wraps it.\n"
-        "### Fixed\n\n"
+#: One case for each way the notes step reads a line: what Markdown joins,
+#: and what it keeps on a line of its own.
+SECTIONS = {
+    "paragraph": "A paragraph wrapped\nacross three lines, as the\nchangelog wraps it.\n",
+    "heading-after-paragraph": "Text that\nwraps.\n### Fixed\n#\nA bare `#` is a heading too.\n",
+    "list": (
         "- **A lead** ([#1](https://example.org/1)). The text wraps, and the\n"
         "  command exited\n  0.\n"
         "  - A nested item that\n    wraps too.\n"
-        "- An item that names\n  #139 at the start of a line, and breaks here\\\n"
-        "  on purpose.\n\n"
-        "1. A numbered item\n   that wraps.\n2. The next one.\n\n"
-        "> A quote.\n\n"
-        "| a | b |\n|---|---|\n| 1 | 2 |\n\n"
-        "```bash\nadata view a.h5ad\nadata ls a.h5ad\n```\n\n"
-        "A paragraph after\na fence.\n"
-    )
-    _, notes = _notes(tmp_path, f"# Changelog\n\n## 0.17.5\n{section}## 0.17.4\n", "0.17.5")
-    assert _rendered_on_github(notes) == _rendered_on_the_site(section)
-    assert "adata view a.h5ad\nadata ls a.h5ad\n" in notes
-    assert "| a | b |\n|---|---|\n" in notes
+        "- An item that names\n  #139 at the start of a line.\n"
+        "- Lazy\ncontinuation.\n"
+    ),
+    "numbered": "1. A numbered item\n   that wraps.\n2. The next one.\n\nIn a paragraph\n2. is no list.\n",
+    "number-after-item": "- An item\n2. starts a numbered list\n",
+    "item-paragraph": "- An item\n\n  with a second paragraph\n  that wraps.\n2. And a list.\n",
+    "hard-breaks": "Breaks here\\\nand here  \nbut a path ends C:\\\\\nand wraps.\n",
+    "rules": "Text\n\n---\n\n* * *\nafter\na rule.\n\n- - -\n\n_ _ _\n",
+    "setext": "A title\nthat wraps\n==\n\nAnother\n--\n",
+    "quote-table-links": (
+        "> A quote.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+        "See [a] and\n[b].\n\n[a]: https://example.org/a\n[b]: https://example.org/b\n"
+    ),
+    "fences": (
+        "```bash\nadata view a.h5ad\n~~~\nadata ls a.h5ad\n```\n\n"
+        "~~~\nkept\n```\nas is\n~~~\nA paragraph after\na fence.\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("section", SECTIONS.values(), ids=SECTIONS.keys())
+def test_the_release_notes_keep_the_lines_markdown_keeps(tmp_path, section):
+    """F197: the notes must join only what Markdown joins. A heading, a
+    rule, a list item, a numbered item that starts a list, a quote, a table
+    row, a link definition, a fence's lines and a hard break keep their own
+    lines. A wrapped line that only looks like a list item (`0.`, or a
+    number other than 1 inside a paragraph) or a heading (`#139`) joins the
+    line before it. Each case runs on every awk CI runs the suite on."""
+    section = "\n" + section
+    _, notes = _notes(tmp_path, f"# Changelog\n\n## 0.17.5\n{section}\n## 0.17.4\n", "0.17.5")
+    assert _rendered_on_github(notes) == _rendered_on_the_site(section + "\n")
+
+
+def test_the_oracle_sees_ragged_notes():
+    """F197: the section as it was published, wrapped lines and all, does
+    not render on GitHub as on the site; the check above would catch notes
+    that kept them."""
+    section = SECTIONS["paragraph"]
+    assert "<br />" in _rendered_on_github(section)
+    assert _rendered_on_github(section) != _rendered_on_the_site(section)
 
 
 def test_the_image_is_pushed_only_from_publish():
@@ -648,11 +696,11 @@ esac
 
 def test_benchmark_results_go_to_a_branch_for_a_pull_request(tmp_path):
     """F195: up to 0.17.10 the benchmark committed its results to main
-    itself, unreviewed, with `[skip ci]`; a ruleset on main refuses that
-    push, and a pull request from a `[skip ci]` commit gets no checks. The
-    step now pushes a branch off main, which a re-run replaces, and links
-    the pull request to open. git is the oracle for what reached the
-    remote."""
+    itself, unreviewed, with `[skip ci]`; the ruleset planned for main
+    refuses such a push, and a pull request from a `[skip ci]` commit gets
+    no checks. The step now pushes a branch off main, which a re-run
+    replaces, and links the pull request to open. git is the oracle for
+    what reached the remote."""
     origin = tmp_path / "origin.git"
     seed = tmp_path / "seed"
     seed.mkdir()

@@ -337,19 +337,22 @@ an item to Released when its tag is out.
     results (`docs/reference/benchmarks.md` and
     `docs/benchmarks/<tag>.json`) to a branch `benchmark/<tag>`, and appends
     a summary to the release notes. Open the pull request that its run's
-    summary links. The job that measures has a read-only token; the one
-    that pushes installs nothing.
+    summary links, and merge it before the next release, whose "vs
+    previous" and history read `docs/benchmarks/` on `main`. The job that
+    measures has a read-only token; the one that pushes installs nothing.
 
-  One `Publish` run goes at a time and none is cancelled, so push one tag at
-  a time. Every job has a timeout.
+  One `Publish` run goes at a time, and a run that has started is never
+  cancelled. GitHub keeps one more run waiting and cancels it when another
+  arrives, so push one tag at a time. Every job has a timeout.
 - The gate is in the repository's settings, since a workflow runs as the
   tagged commit has it: a ruleset lets only an admin push a tag, and the
   `pypi` and `quay` environments take only `X.Y.Z` tags, `pypi` after the
   maintainer's approval. Quay's secrets belong to the `quay` environment.
   The tag-on-`main` check catches mistakes.
-- A manual `Publish` dispatch to `testpypi` publishes there alone, from any
-  ref. One to `pypi` publishes, pushes the image and creates the release,
-  only when run from a tag; from a branch it fails.
+- A manual `Publish` dispatch to `testpypi` publishes there alone, from
+  `main`, a `release/*` branch or a tag (the `testpypi` environment's rule).
+  One to `pypi` publishes, pushes the image and creates the release, only
+  when run from a tag; from a branch it fails.
 - Workflows pin third-party actions by commit SHA, with the version in a
   comment, and pass tags and inputs to scripts through `env:`.
   `tests/test_release_pipeline.py` and the `workflow lint` job check both.
