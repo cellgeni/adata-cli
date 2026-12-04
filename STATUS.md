@@ -89,6 +89,8 @@ below are October's.
     also kept pytest from exiting; a daemon thread would at least let the
     run end (B10).
 - From wave 2 of the October audit fixes:
+  - The container's base image to Debian trixie (B9; the rest of that
+    item, the 3.14 leg, Dependabot and Codecov, is in #139 and #146).
   - Under an outer join, an input lacking some genes counts as lacking varm
     and varp entirely; anndata pads them (B3b; the var columns are F205 in
     #141).
