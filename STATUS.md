@@ -42,6 +42,42 @@ The fixes from the October 2026 audit (epic #87, 164 findings in 16
 batches) finished with 0.17.6. The batch names B1 to B10 in the follow-ups
 below are October's.
 
+### Direct-I/O reader for HDF5 inputs (branch `feat/direct-io`)
+
+The Lustre probe (0.17.8) found every library held to 260-500 MB/s on an
+uncompressed h5ad, fetching one chunk at a time through the page cache,
+where plain O_DIRECT reads of the same file in 16 MiB requests, 16-32 in
+flight, reached 4-5 GB/s. Decisions:
+
+- Our own reader (`storage/rawio.py`), not another library's; h5py stays
+  for everything it does not handle (filters, text, compound, fancy
+  indexing), so outputs are the same either way.
+- Opt-in: `--io auto|direct|h5py` and `ADATA_IO`, default `h5py`.
+  `auto` (Lustre and NFS by `/proc/self/mountinfo`, `storage/fsinfo.py`)
+  becomes the default only after farm measurements of this build; the NFS
+  settings are provisional until then.
+- Memory is one fixed budget, `ADATA_IO_BUFFER` (256M), read-ahead
+  included; the sparse block floor rises to half of it while the reader is
+  on.
+
+Steps:
+
+- [x] `fsinfo.py`, `rawio.py` (chunk map, coalesced requests on a thread
+      pool, O_DIRECT with a buffered fallback, read-ahead, budget)
+- [x] Wired through `open_store("r")` and `open_hdf5` (converters); `--io`
+      on every command that reads a store; status line
+- [x] Tests against h5py byte for byte, CLI outputs both ways against
+      anndata, cost guards (maps built once, whole requests, no h5py read
+      of X)
+- [x] Docs: commands reference, pipelines guide, developers/AGENTS
+- [x] PR #150, into its own branch `direct-io` (cut from `main` at
+      0.17.10), kept apart from `dev` while the audit work lands there
+- [x] Review fixes (chunk maps and assembly buffers bounded), green CI
+- [ ] Farm measurements of this build against h5py (another session);
+      nothing has timed it yet
+- [ ] Then decide where it lands (`dev` after the audit, or a release of
+      its own) and whether `auto` becomes the default on Lustre and NFS
+
 ## Follow-ups noticed
 
 - From the Lustre probe (0.17.8; docs/reference/cluster-storage.md), what

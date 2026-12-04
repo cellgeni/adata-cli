@@ -29,6 +29,7 @@ from adata.elements.read import (
     read_str_chunk,
     resolve_index,
 )
+from adata.storage import rawio
 from adata.storage import (
     TARGET_READ_BYTES,
     WRITE_UNIT_BYTES,
@@ -670,15 +671,19 @@ def subset_sparse_matrix_group(
 
 
 #: The least a block of a sparse matrix reads, `data` and `indices` together:
-#: the read budget (`sparse_block_entries`).
+#: the read budget (`sparse_block_entries`). Read through the direct-I/O
+#: reader, half its buffer, if that is more (`rawio.block_bytes`).
 SPARSE_BLOCK_BYTES = TARGET_READ_BYTES
 
 
-def sparse_block_entries(n_rows: int, nnz: int, chunk_rows: int, *, entry_bytes: int) -> int:
+def sparse_block_entries(
+    n_rows: int, nnz: int, chunk_rows: int, *, entry_bytes: int,
+    floor_bytes: Optional[int] = None,
+) -> int:
     """Entries a block of a sparse matrix holds: as many as `chunk_rows`
     rows hold on average, in either layout, and never fewer than fill
-    `SPARSE_BLOCK_BYTES` of `data` and `indices` together, `entry_bytes`
-    an entry.
+    `floor_bytes` (by default `SPARSE_BLOCK_BYTES`) of `data` and
+    `indices` together, `entry_bytes` an entry.
 
     Blocks were 4,096 majors, whatever --chunk said. Of a CSC matrix that is
     4,096 genes across every cell, a block growing with n_obs: 270M entries,
@@ -692,7 +697,8 @@ def sparse_block_entries(n_rows: int, nnz: int, chunk_rows: int, *, entry_bytes:
     is copied in reads of the same size (`_chunk_step`).
     """
     per_row = -(-int(nnz) // max(1, int(n_rows))) if nnz else 1
-    floor = SPARSE_BLOCK_BYTES // max(1, int(entry_bytes))
+    floor_bytes = SPARSE_BLOCK_BYTES if floor_bytes is None else int(floor_bytes)
+    floor = floor_bytes // max(1, int(entry_bytes))
     return max(1, int(chunk_rows) * max(1, per_row), floor)
 
 
@@ -822,6 +828,8 @@ def fan_out_sparse_matrix(
     budget = sparse_block_entries(
         n_rows, int(indptr[-1]) if indptr.size else 0, chunk_rows,
         entry_bytes=np.dtype(data_ds.dtype).itemsize + np.dtype(indices_ds.dtype).itemsize,
+        # The direct-I/O reader keeps more requests in flight a block.
+        floor_bytes=rawio.block_bytes(data_ds, SPARSE_BLOCK_BYTES),
     )
     for first, stop, lo, hi in _sparse_blocks(
         indptr, budget, [out.selection for out in outputs]

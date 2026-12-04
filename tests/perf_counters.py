@@ -93,6 +93,15 @@ class IOCounts:
     store_set: int = 0
     store_set_bytes: int = 0
     store_delete: int = 0
+    #: Reads the direct-I/O reader served (`rawio.read_rows`), and the
+    #: elements they returned: counted in `elements` and `calls` beside
+    #: h5py's, since they stand in for h5py's reads.
+    direct_calls: int = 0
+    direct_elements: int = 0
+    #: Requests that reader made of the file (`rawio._read_request`, on its
+    #: threads), and the bytes they asked for.
+    direct_requests: int = 0
+    direct_request_bytes: int = 0
 
     #: Bytes the reads handed back, through either backend.
     read_bytes: int = 0
@@ -112,6 +121,9 @@ class IOCounts:
     #: The largest read per dataset, in bytes and in elements.
     largest_by_name: Dict[str, int] = field(default_factory=dict)
     largest_elements_by_name: Dict[str, int] = field(default_factory=dict)
+    #: Elements h5py itself read, per dataset: what the direct reader left
+    #: to it.
+    h5_by_name: Dict[str, int] = field(default_factory=dict)
     #: Bytes written, and whole units encoded, per array: a writer's own
     #: output apart from its scratch.
     written_by_name: Dict[str, int] = field(default_factory=dict)
@@ -120,11 +132,11 @@ class IOCounts:
     @property
     def elements(self) -> int:
         """Elements read through either backend's array interface."""
-        return self.h5_elements + self.zarr_elements
+        return self.h5_elements + self.zarr_elements + self.direct_elements
 
     @property
     def calls(self) -> int:
-        return self.h5_calls + self.zarr_calls
+        return self.h5_calls + self.zarr_calls + self.direct_calls
 
     @property
     def writes(self) -> int:
@@ -365,7 +377,13 @@ def count_io() -> Iterator[IOCounts]:
     ``zarr.Group.create_array``             Zarr writes made at creation
     ``zarr.storage.LocalStore.get``         chunk and metadata fetches
     ``LocalStore.set`` / ``.delete``        write storms
+    ``adata.storage.rawio.read_rows``       the direct-I/O reader's reads
+    ``adata.storage.rawio._read_request``   its requests of the file
     ======================================  =================================
+
+    The direct reader (`--io direct`) reads uncompressed HDF5 datasets
+    without h5py: what it hands back counts as a read like h5py's, whole
+    (nothing is decoded), and its requests are counted apart.
 
     Both HDF5 write seams are needed: `create_dataset(name, data=...)` writes
     its payload during creation and never touches `__setitem__`, so hooking
@@ -379,13 +397,18 @@ def count_io() -> Iterator[IOCounts]:
 
     The `LocalStore` methods are coroutines and are wrapped as coroutines.
     """
+    import threading
+
     import h5py
     import zarr
     from zarr.core.indexing import OIndex
     from zarr.storage import LocalStore
 
+    from adata.storage import rawio
+
     counts = IOCounts()
     cache = _ChunkCache()
+    requests_lock = threading.Lock()
 
     h5_get = h5py.Dataset.__getitem__
     h5_set = h5py.Dataset.__setitem__
@@ -397,6 +420,8 @@ def count_io() -> Iterator[IOCounts]:
     store_get = LocalStore.get
     store_set = LocalStore.set
     store_delete = LocalStore.delete
+    direct_get = rawio.read_rows
+    direct_request = rawio._read_request
 
     def _record(name: str, n: int) -> None:
         counts.by_name[name] = counts.by_name.get(name, 0) + n
@@ -427,8 +452,34 @@ def count_io() -> Iterator[IOCounts]:
     def h5_wrapper(self: Any, key: Any) -> Any:
         result = h5_get(self, key)
         counts.h5_calls += 1
-        counts.h5_elements += _read(self, key, result, getattr(self, "name", "?"))
+        name = getattr(self, "name", "?")
+        n = _read(self, key, result, name)
+        counts.h5_elements += n
+        counts.h5_by_name[name] = counts.h5_by_name.get(name, 0) + n
         return result
+
+    def direct_wrapper(cmap: Any, start: int, stop: int) -> Any:
+        result = direct_get(cmap, start, stop)
+        name = str(cmap.name)
+        n = _size(result)
+        returned = _nbytes(result)
+        counts.direct_calls += 1
+        counts.direct_elements += n
+        counts.read_bytes += returned
+        counts.decoded_bytes += returned  # unfiltered: read as it is
+        counts.largest_read = max(counts.largest_read, returned)
+        counts.largest_by_name[name] = max(counts.largest_by_name.get(name, 0), returned)
+        counts.largest_elements_by_name[name] = max(
+            counts.largest_elements_by_name.get(name, 0), n
+        )
+        _record(name, n)
+        return result
+
+    def request_wrapper(source: Any, view: Any, offset: int, need: int) -> int:
+        with requests_lock:
+            counts.direct_requests += 1
+            counts.direct_request_bytes += int(view.nbytes)
+        return direct_request(source, view, offset, need)
 
     def zarr_wrapper(self: Any, key: Any) -> Any:
         result = zarr_get(self, key)
@@ -506,6 +557,8 @@ def count_io() -> Iterator[IOCounts]:
         (LocalStore, "get", store_get, get_wrapper),
         (LocalStore, "set", store_set, set_wrapper),
         (LocalStore, "delete", store_delete, delete_wrapper),
+        (rawio, "read_rows", direct_get, direct_wrapper),
+        (rawio, "_read_request", direct_request, request_wrapper),
     ]
     for owner, name, _, wrapper in patched:
         setattr(owner, name, wrapper)

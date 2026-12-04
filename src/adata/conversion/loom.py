@@ -94,6 +94,7 @@ from adata.storage import (
     is_group,
     is_legacy_categorical,
     is_zarr_group,
+    open_hdf5,
     open_store,
 )
 from adata.util.markup import literal
@@ -281,7 +282,7 @@ class LoomImport(Converter):
                 f"{dst_format}; use one of: {', '.join(COMPRESSIONS[backend])}."
             )
         warnings: List[str] = []
-        with h5py.File(source, "r") as handle:
+        with open_hdf5(source) as handle:
             matrix = handle["matrix"]
             n_genes, n_cells = matrix.shape
             layers = handle["layers"] if isinstance(handle.get("layers"), h5py.Group) else {}
@@ -449,7 +450,7 @@ class LoomImport(Converter):
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console
     ) -> None:
         detail: _Import = plan.detail
-        with h5py.File(plan.source, "r") as handle, ExitStack() as stack:
+        with open_hdf5(plan.source) as handle, ExitStack() as stack:
             root = stack.enter_context(
                 open_store(staged[0], "w", zarr_format=detail.zarr_format)
             ).root
