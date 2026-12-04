@@ -274,6 +274,10 @@ def open_store(
             target = str(path)
 
         root = zarr.open_group(target, mode=mode, **kwargs)
+        if mode not in ("w", "w-", "x"):
+            # Anything opened for its contents, read or appended to: checked
+            # through the metadata this handle reads chunks with.
+            check_zarr_contents(root, path)
         if writable:
             ensure_anndata_root_attrs(root)
         elif require_anndata:
@@ -462,6 +466,114 @@ def check_hdf5_inputs(path: Path) -> None:
     for file in files:
         if h5py.is_hdf5(file):
             check_hdf5_file(file)
+
+
+class ZarrCodecError(ValueError):
+    """A Zarr store names a codec this tool does not decode."""
+
+
+#: The Zarr v2 codec ids a store may name, as its compressor or a filter.
+#: Each only transforms bytes or numbers, or reads length-prefixed text.
+#: numcodecs registers three more: `pickle` unpickles every chunk it decodes,
+#: which runs whatever the store's author put in it, and `json2` and
+#: `msgpack2` build Python objects in a shape the chunk itself names.
+#: anndata writes none of them, so a store naming one is refused.
+ZARR_V2_CODECS = frozenset({
+    "adler32", "astype", "base64", "bitround", "blosc", "bz2", "categorize",
+    "crc32", "crc32c", "delta", "fixedscaleoffset", "fletcher32", "gzip",
+    "jenkins_lookup3", "lz4", "lzma", "packbits", "pcodec", "quantize",
+    "shuffle", "vlen-array", "vlen-bytes", "vlen-utf8", "zfpy", "zlib", "zstd",
+})
+
+#: The Zarr v3 codec names a store may name: zarr's own, and numcodecs'
+#: wrappers of the codecs above. zarr resolves no codec for v3 that runs code;
+#: the list keeps a plugin from adding one.
+ZARR_V3_CODECS = frozenset({
+    "blosc", "bytes", "cast_value", "crc32c", "endian", "gzip", "scale_offset",
+    "sharding_indexed", "transpose", "vlen-bytes", "vlen-utf8", "zstd",
+    "numcodecs.adler32", "numcodecs.astype", "numcodecs.bitround",
+    "numcodecs.blosc", "numcodecs.bz2", "numcodecs.crc32", "numcodecs.crc32c",
+    "numcodecs.delta", "numcodecs.fixedscaleoffset", "numcodecs.fletcher32",
+    "numcodecs.gzip", "numcodecs.jenkins_lookup3", "numcodecs.lz4",
+    "numcodecs.lzma", "numcodecs.packbits", "numcodecs.pcodec",
+    "numcodecs.quantize", "numcodecs.shuffle", "numcodecs.zfpy",
+    "numcodecs.zlib", "numcodecs.zstd",
+})
+
+
+def _codec_name(codec: Any, key: str) -> str:
+    """A codec's name as its metadata spells it: `id` in v2, `name` in v3.
+
+    Anything else, such as a codec with no name, comes back as its repr,
+    which no list holds, so it is refused.
+    """
+    if isinstance(codec, str):
+        return codec
+    name = codec.get(key) if isinstance(codec, dict) else None
+    return name if isinstance(name, str) else repr(codec)
+
+
+def _v3_codec_names(codecs: Any) -> Iterator[str]:
+    """Every codec a v3 array names, with the codecs a shard nests."""
+    for codec in codecs or ():
+        yield _codec_name(codec, "name")
+        config = codec.get("configuration") if isinstance(codec, dict) else None
+        if isinstance(config, dict):
+            yield from _v3_codec_names(config.get("codecs"))
+            yield from _v3_codec_names(config.get("index_codecs"))
+
+
+def _codecs_of(array: Any) -> tuple:
+    """The codec names an array's metadata gives, and the list they must be on."""
+    meta = array.metadata.to_dict()
+    if meta.get("zarr_format") == 2:
+        codecs = [meta.get("compressor")] if meta.get("compressor") is not None else []
+        codecs.extend(meta.get("filters") or ())
+        return [_codec_name(c, "id") for c in codecs], ZARR_V2_CODECS
+    return list(_v3_codec_names(meta.get("codecs"))), ZARR_V3_CODECS
+
+
+def check_zarr_contents(group: Any, path: Any = None) -> None:
+    """Refuse a Zarr store that names a codec this tool does not decode.
+
+    zarr decodes a chunk with whatever codecs its array's metadata names,
+    and numcodecs' `pickle` codec unpickles it: a store naming it runs its
+    author's code on the first read of that array, in any reader. Every
+    array below `group` is looked at once, through the metadata this handle
+    reads chunks with (the consolidated index when it reads through one),
+    and nothing is read from a chunk. A codec outside `ZARR_V2_CODECS` or
+    `ZARR_V3_CODECS` refuses the store, so none is ever decoded or copied
+    into an output.
+    """
+    for name, node in group.members(max_depth=None):
+        if not is_zarr_array(node):
+            continue
+        names, allowed = _codecs_of(node)
+        for codec in names:
+            if codec in allowed:
+                continue
+            if codec == "pickle":
+                reason = "names the 'pickle' codec, which runs code when a chunk is decoded"
+            else:
+                reason = f"names the codec {codec!r}, which adata does not decode"
+            source = f"'{path}'" if path is not None else "The input"
+            raise ZarrCodecError(
+                f"{source} is refused: {name} {reason}. adata reads only Zarr "
+                "codecs that compress or transform bytes, numbers and text."
+            )
+
+
+def check_zarr_store(path: Path) -> None:
+    """`check_zarr_contents` for a store copied as files.
+
+    A copy carries both the hierarchy on disk and the consolidated index,
+    and a reader of the copy may use either, so both are checked.
+    """
+    _require_zarr()
+    for consolidated in (False, None):
+        check_zarr_contents(
+            zarr.open_group(str(path), mode="r", use_consolidated=consolidated), path
+        )
 
 
 def zarr_format_of(obj: Any) -> Optional[int]:
@@ -1780,6 +1892,7 @@ def copy_path(src: Path, dst: Path) -> None:
     if is_zarr_path(src):
         if dst.exists():
             raise FileExistsError(f"Destination '{dst}' already exists.")
+        check_zarr_store(src)
         shutil.copytree(src, dst)
         return
     shutil.copy2(src, dst)

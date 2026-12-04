@@ -398,6 +398,34 @@ produces) and `FixedLengthUTF32` (what `<U` produces) as having no v3
 specification, and warns that other Zarr libraries may not be able to read
 them. This is why text is always written as variable-length UTF-8.
 
+### Codecs read
+
+zarr decodes a chunk with whatever codecs its array's metadata names. One of
+the codecs numcodecs registers for v2, `pickle`, unpickles each chunk, and
+unpickling runs whatever code the store's author put there: reading such a
+store with zarr-python, or with anndata, runs it. So this tool decodes only
+codecs that compress or transform bytes, numbers and text, and a store
+naming any other is refused when it is opened, naming the array and the
+codec, before any chunk is read. A store refused this way is never copied
+either, so no output carries the codec on.
+
+- **v2** (`compressor` and `filters`): `adler32`, `astype`, `base64`,
+  `bitround`, `blosc`, `bz2`, `categorize`, `crc32`, `crc32c`, `delta`,
+  `fixedscaleoffset`, `fletcher32`, `gzip`, `jenkins_lookup3`, `lz4`, `lzma`,
+  `packbits`, `pcodec`, `quantize`, `shuffle`, `vlen-array`, `vlen-bytes`,
+  `vlen-utf8`, `zfpy`, `zlib` and `zstd`. Besides `pickle`, numcodecs
+  registers `json2` and `msgpack2`, which build Python objects in a shape the
+  chunk itself names; anndata writes none of the three.
+- **v3** (`codecs`, and the codecs a shard nests): zarr's own (`blosc`,
+  `bytes`, `cast_value`, `crc32c`, `endian`, `gzip`, `scale_offset`,
+  `sharding_indexed`, `transpose`, `vlen-bytes`, `vlen-utf8`, `zstd`) and
+  numcodecs' `numcodecs.*` wrappers of the v2 codecs above. zarr resolves no
+  v3 codec that runs code; the list keeps a plugin from adding one.
+
+The metadata checked is the metadata each read uses: the consolidated index
+when the store is read through one, the hierarchy on disk when it is written
+to, and both when it is copied as files.
+
 ## Sources
 
 - AnnData “on-disk format” prose docs (modern, ≥0.8): https://anndata.readthedocs.io/en/stable/fileformat-prose.html
