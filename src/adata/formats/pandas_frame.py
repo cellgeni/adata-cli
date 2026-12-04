@@ -16,7 +16,9 @@ written as anndata's writer would write it:
   `strings_to_categoricals` makes it;
 * an `object` column by what it holds (`pd.api.types.infer_dtype`): numbers
   as numbers (integers as int64, or uint64 past it, as pandas reads them),
-  text as text, anything mixed as text with a warning;
+  text as text, anything mixed as text with a warning, but only text,
+  numbers and flat lists of them: anything nested deeper is left out, with
+  a warning, as its text could double with each level it nests;
 * datetimes as ISO text, with a warning. Anything else is left out, with a
   warning.
 
@@ -67,10 +69,13 @@ def write_frame(
         # which would cost attrs once per column; nothing here reads them.
         df = df.copy(deep=False)
         df.attrs = {}
-    labels = [str(v) for v in (df.index if index is None else index)]
+    labels = (
+        [label_text(v, f"A row of {what or name}") for v in df.index] if index is None else [str(v) for v in index]
+    )
     group = write_dataframe_header(parent, name, labels, [])
     written = []
-    for position, key in enumerate(_column_keys([str(c) for c in df.columns], warnings, what or name)):
+    columns = [label_text(c, f"A column of {what or name}") for c in df.columns]
+    for position, key in enumerate(_column_keys(columns, warnings, what or name)):
         if key is None:
             continue
         # By position: a repeated label selects every column it names.
@@ -79,6 +84,30 @@ def write_frame(
             written.append(key)
     set_column_order(group, written)
     return group
+
+
+#: Values written as text by their own short text.
+_SCALARS = (str, bytes, bytearray, int, float, complex, bool, type(None), slice, range)
+
+
+def _is_scalar(value: Any) -> bool:
+    return type(value) in _SCALARS or isinstance(value, np.generic) or type(value).__name__ == "NAType"
+
+
+def flat(value: Any) -> bool:
+    """Whether `value` is written as text no longer than what holds it: a
+    number or text, or a tuple or list of them. A value nested deeper (or
+    an array, a frame, a dict) can hold one part many times over, a tuple
+    of the same tuple at each level costing a pickle a few bytes a level,
+    and its text would double with each level."""
+    return _is_scalar(value) or (type(value) in (tuple, list) and all(_is_scalar(v) for v in value))
+
+
+def label_text(value: Any, what: str) -> str:
+    """A row's or a column's label as text: refused unless `flat`."""
+    if not flat(value):
+        raise ValueError(f"{what} is labelled by a {type(value).__name__} holding more than text and numbers.")
+    return str(value)
 
 
 def _column_keys(labels: List[str], warnings: List[str], what: str) -> List[Optional[str]]:
@@ -117,7 +146,9 @@ def write_column(
 
     dtype = column.dtype
     if isinstance(dtype, pd.CategoricalDtype):
-        _categorical(parent, name, np.asarray(column.cat.codes), dtype.categories, dtype.ordered)
+        if not _categorical(parent, name, np.asarray(column.cat.codes), dtype.categories, dtype.ordered):
+            warnings.append(f"Not written: {what}, whose categories are more than text and numbers.")
+            return False
         return True
     if isinstance(dtype, pd.BooleanDtype) or (
         isinstance(dtype, pd.api.extensions.ExtensionDtype) and dtype.kind in "iu"
@@ -163,6 +194,9 @@ def write_column(
         if inferred == "boolean" and not column.isna().any():
             write_dense(parent, name, column.to_numpy(dtype=bool))
             return True
+        if not all(flat(v) for v in column):
+            warnings.append(f"Not written: {what}, which holds more than text, numbers and flat lists of them.")
+            return False
         if categorize and not told and inferred not in ("string", "empty", "unicode", "bytes"):
             # In obs and var a column of mixed values is worth a word; in a
             # table of parameters ("lda", 15, True) it is what is expected.
@@ -192,6 +226,8 @@ def _rounded(column: Any, floats: np.ndarray) -> bool:
 def _missing(value: Any) -> bool:
     import pandas as pd
 
+    if not _is_scalar(value):  # pandas would make an array of a list
+        return False
     try:
         return bool(pd.isna(value))
     except (TypeError, ValueError):
@@ -211,7 +247,9 @@ def _text(parent: Any, name: str, values: List[Optional[str]], *, categorize: bo
     write_string_array(parent, name, np.asarray(values, dtype=object))
 
 
-def _categorical(parent: Any, name: str, codes: np.ndarray, categories: Any, ordered: bool) -> None:
+def _categorical(parent: Any, name: str, codes: np.ndarray, categories: Any, ordered: bool) -> bool:
+    """A Categorical as a `categorical`; False, writing nothing, when a
+    category is not `flat`."""
     values = np.asarray(categories)
     if values.dtype.kind in "biuf":
         group = parent.create_group(name)
@@ -219,5 +257,8 @@ def _categorical(parent: Any, name: str, codes: np.ndarray, categories: Any, ord
         group.attrs["ordered"] = bool(ordered)
         write_dense(group, "categories", values)
         write_dense(group, "codes", codes.astype(_codes_dtype(len(values))))
-        return
+        return True
+    if not all(flat(v) for v in values):
+        return False
     write_categorical(parent, name, codes, [str(v) for v in values], ordered=bool(ordered))
+    return True

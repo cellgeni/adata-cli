@@ -587,6 +587,7 @@ def _body(obj) -> bytes:
 
 @pytest.mark.parametrize("route", [
     "setitem", "setitems", "dict", "additems", "frozenset", "set-call", "ordereddict-call", "index-name",
+    "inside-a-tuple",
 ])
 def test_nothing_but_pythons_own_values_is_hashed_while_the_file_is_read(tmp_path, route):
     """F174, by hashing: a dict's keys, a set's items and an index's name
@@ -610,13 +611,14 @@ def test_nothing_but_pythons_own_values_is_hashed_while_the_file_is_read(tmp_pat
         "set-call": _Crafted(set, ([key],)),
         "ordereddict-call": _Crafted(OrderedDict, ([[key, 1]],)),
         "index-name": _Crafted(_new_Index, (pd.Index, {"data": np.array([1, 2]), "name": key})),
+        "inside-a-tuple": _Crafted(set, ([(1, (2, key))],)),
     }
     path = tmp_path / "key.pkl"
     if route in raw:
         path.write_bytes(b"\x80\x02" + raw[route] + b".")
     else:
         _write(path, crafted[route])
-    _refused(_load_isolated(path), "CategoricalDtype as")
+    _refused(_load_isolated(path), "builtins.tuple as" if route == "inside-a-tuple" else "CategoricalDtype as")
 
 
 @pytest.mark.parametrize("crafted, phrase", [
@@ -719,7 +721,7 @@ def test_an_arrow_array_naming_more_values_than_its_offsets_is_refused_before_ro
 
 
 @pytest.mark.parametrize("key, value, phrase", [
-    ("name", "dtype", "name of CategoricalDtype"),
+    ("name", "dtype", "CategoricalDtype as the name of a Series"),
     ("attrs", "pairs", "attrs of list"),
     ("attrs", "keyed", "CategoricalDtype as a key of a dict"),
 ], ids=["name", "attrs-pairs", "attrs-key"])
@@ -783,6 +785,52 @@ def test_frames_sharing_a_manager_check_it_once(tmp_path, monkeypatch):
     assert len(got) == 20 and all(f._mgr is got[0]._mgr for f in got)
     for mine, theirs in zip(got, truth):
         pd.testing.assert_frame_equal(mine, theirs)
+
+
+def _shared(depth: int) -> tuple:
+    """A tuple of the same tuple at each level: a pickle memoizes each level
+    once, a few bytes a level, and it comes to 2**depth values as it is
+    hashed or written out."""
+    shared = (1,)
+    for _ in range(depth):
+        shared = (shared, shared)
+    return shared
+
+
+@pytest.mark.parametrize("route, depth, phrase", [
+    ("dict-key", 24, "more than the"),
+    ("set-item", 24, "more than the"),
+    ("series-name", 24, "more than the"),
+    ("dict-key", 40, "nests a key more than 32 deep"),
+], ids=["dict-key", "set-item", "series-name", "too-deep"])
+def test_a_key_that_shares_its_parts_is_counted_before_it_is_hashed(tmp_path, route, depth, phrase):
+    """Found in review: a key made of the same tuple at each level is a few
+    bytes a level, and hashing it walks every value it comes to: a 117-byte
+    dict key of depth 24 took 8 s to hash, four times as long each two
+    levels more. A key is counted, its shared parts walked once, against
+    the bytes the pickle holds before anything hashes it; and Python's
+    hash recurses with no guard on the depth, so a key is nested 32 deep
+    at most."""
+    key = _shared(depth)
+    if route == "series-name":
+        with pd.option_context("future.infer_string", False):
+            state = dict(pd.Series([1.0]).__getstate__())
+        path = _write(tmp_path / "key.pkl", _New(pd.Series, {**state, "name": key}))
+    else:
+        ops = b"}" + _body(key) + b"K\x01s" if route == "dict-key" else b"\x8f(" + _body(key) + b"\x90"
+        path = _bytes(tmp_path / "key.pkl", b"\x80\x02" + ops + b".")
+    assert path.stat().st_size < 1000
+    _refused(_load_isolated(path), phrase)
+
+
+def test_a_refusal_names_what_the_pickle_gave_in_brief(tmp_path):
+    """Found in review: a refusal named the value a pickle gave in full,
+    and a tuple of the same tuple at each level spells out twice as long
+    a level: NEWOBJ on one of depth 22, a pickle of 120 bytes, was refused
+    with a message of 33.5 million characters. Values are named in brief."""
+    path = _bytes(tmp_path / "newobj.pkl", _assemble(_body((_shared(40), np.zeros(2))) + b")\x81"))
+    stdout = _refused(_load_isolated(path), "creates an instance of", "numpy.ndarray")
+    assert len(stdout) < 300, len(stdout)
 
 
 def test_an_array_of_items_of_no_size_is_refused(tmp_path):
@@ -961,20 +1009,26 @@ def test_what_is_pickled_less_often_reads_back_as_python_numpy_and_pandas_read_i
     """What the checks must let through, read back as Python's, numpy's,
     scipy's and pandas' own reading has it (the oracle): Python 2's names
     (protocol 2 writes `range` as `__builtin__.xrange`), a range counting
-    down, tuple, slice and frozenset keys, pandas 1.5's Int64Index, an
-    instance made by the OBJ opcode, a placement on its own, and a sparse
-    matrix whose arrays run past its entries (scipy's `prune` trims them;
-    so does the reader)."""
+    down, tuple, slice, frozenset and NA keys, a frame with attrs and a
+    named Series, pandas 1.5's Int64Index, an instance made by the OBJ
+    opcode, a placement on its own, and a sparse matrix whose arrays run
+    past its entries (scipy's `prune` trims them; so does the reader)."""
     from pandas._libs.internals import BlockPlacement
     from pandas.core.indexes.base import _new_Index
 
     long_arrays = sp.csr_matrix(np.array([[1, 0], [0, 2]], dtype=np.int32))
     long_arrays.indices = np.array([0, 1, 1], dtype=np.int32)
     long_arrays.data = np.array([1, 2, 9], dtype=np.int32)
+    with pd.option_context("future.infer_string", False):
+        frame = pd.DataFrame({"x": [1.0, 2.0]}, index=["a", "b"])
+        frame.attrs.update({"source": "pycisTopic", ("run", 2): [1, 2]})
+        named = pd.Series([1.0, 2.0], name=("topic", 1))
     cases = {
         "xrange": pickle.dumps(range(3), protocol=2),
         "down": _dumps(range(10, 0, -3)),
-        "keys": _dumps({(1, "a"): 1, slice(0, 2): 2, frozenset({3}): 3, np.int64(4): 4, None: 5}),
+        "keys": _dumps({(1, "a"): 1, slice(0, 2): 2, frozenset({3}): 3, np.int64(4): 4, None: 5, pd.NA: 6}),
+        "attrs": _dumps(frame),
+        "named": _dumps(named),
         "int64index": _dumps(_Crafted(_new_Index, (_Global("pandas.core.indexes.numeric", "Int64Index"),
                                                     {"data": np.array([1, 2]), "name": "n"}))),
         "placement": _dumps(_Crafted(BlockPlacement, (slice(0, 2, 1),))),
@@ -986,6 +1040,11 @@ def test_what_is_pickled_less_often_reads_back_as_python_numpy_and_pandas_read_i
             truth.prune()
             assert np.array_equal(got.indices, truth.indices) and np.array_equal(got.data, truth.data)
             assert np.array_equal(got.toarray(), truth.toarray())
+        elif name == "attrs":
+            pd.testing.assert_frame_equal(got, truth)
+            assert got.attrs == truth.attrs == frame.attrs
+        elif name == "named":
+            pd.testing.assert_series_equal(got, truth)
         elif name == "int64index":
             pd.testing.assert_index_equal(got, truth)
         elif name == "placement":
@@ -1070,6 +1129,33 @@ def test_arrow_text_reads_without_pyarrow_as_pandas_reads_it(tmp_path, alias, sk
         truth = pickle.loads(data)
         assert [None if pd.isna(v) else v for v in truth] == values
         assert got.dtype.na_value is truth.dtype.na_value
+
+
+@pytest.mark.skipif(not (_PANDAS_3 and pa is not None), reason="needs pandas 3 and pyarrow to write the pickle")
+@pytest.mark.parametrize("made", ["cached", "view", "series"])
+def test_arrow_text_pandas_3_cached_or_viewed_reads(tmp_path, made):
+    """Found in review: pandas 3 pickles an ArrowStringArray with what it
+    has cached once used, and with a read-only flag when it is a view, as
+    the text index of every Series it pickles is, or a frame's after a
+    slice or set_index; such text was refused. Both are dropped with the
+    Arrow array, and the values read are what pandas, the oracle, reads."""
+    if made == "cached":
+        value = pd.Series(["a", None, "b"]).array
+        value._can_hold_na  # noqa: B018 - read once, so that pandas caches it
+        assert "_cache" in vars(value), "pandas caches what it works out"
+    elif made == "view":
+        value = pd.DataFrame({"x": [1.0, 2.0, 3.0]}, index=["a", "b", "c"]).iloc[1:]
+    else:
+        value = pd.Series([1.0, 2.0], index=["a", "b"])
+    data = pickle.dumps(value, protocol=4)
+    got, truth = pickled.load(_bytes(tmp_path / "text.pkl", data)), pickle.loads(data)
+    if made == "cached":
+        assert [None if pd.isna(v) else v for v in got] == [None if pd.isna(v) else v for v in truth]
+    elif made == "view":  # the same labels and values, the text in Python's strings
+        pd.testing.assert_frame_equal(got, truth, check_index_type=False, check_column_type=False)
+        assert list(got.index) == ["b", "c"]
+    else:
+        assert list(got.index) == ["a", "b"] and got.tolist() == truth.tolist()
 
 
 def _broken(alias="large_string", length=2, offset=0, **change):

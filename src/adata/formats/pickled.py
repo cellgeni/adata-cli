@@ -77,6 +77,7 @@ import importlib
 import io
 import pickle
 import pickletools
+import reprlib
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
@@ -209,12 +210,17 @@ _INDEX_KEYS = frozenset({"data", "name", "names", "levels", "codes", "labels", "
                          "start", "stop", "step"})
 
 #: What an ArrowStringArray's state holds: its Arrow array (`_data` before
-#: pandas 2.1) and its dtype.
-_ARROW_STATE = frozenset({"_pa_array", "_data", "_dtype"})
+#: pandas 2.1), its dtype, and in pandas 3 a view's read-only flag (with its
+#: cache, which every state may carry).
+_ARROW_STATE = frozenset({"_pa_array", "_data", "_dtype", "_readonly"})
 
 #: Keys whose hash and equality are Python's own: hashing anything else
 #: runs its class's code (pandas' dtypes hash their categories).
 _PLAIN = (str, bytes, int, float, complex, bool, type(None))
+
+#: How deep a key may nest tuples: Python hashes them recursively, with no
+#: guard on the depth.
+_KEY_DEPTH = 32
 
 
 class PycistopicObject:
@@ -290,6 +296,30 @@ def _refuse(message: str) -> RefusedPickle:
     return RefusedPickle(f"the pickle {message}, which a pycisTopic object's never does, so it is not read.")
 
 
+class _Brief(reprlib.Repr):
+    """reprlib's short reprs, but for an object other than Python's own
+    containers and scalars only its type: its own repr could spell out
+    what the pickle shares many times over, in full."""
+
+    def repr_instance(self, value: Any, level: int) -> str:
+        if type(value) in _PLAIN or type(value) is slice or isinstance(value, np.generic):
+            return super().repr_instance(value, level)
+        if value is _NDARRAY or isinstance(value, type) or callable(value):
+            return _name(value)  # a class or a function: its name
+        return _name(type(value))
+
+
+_BRIEF = _Brief()
+_BRIEF.maxlevel, _BRIEF.maxstring, _BRIEF.maxother = 3, 80, 80
+
+
+def _shown(value: Any) -> str:
+    """`value` as a refusal names it, in brief: a tuple made of the same
+    tuple at each level is a few bytes a level in a pickle, and twice as
+    long a level written out."""
+    return _BRIEF.repr(value)
+
+
 def _is_count(value: Any) -> bool:
     return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)) and value >= 0
 
@@ -298,21 +328,41 @@ def _is_integer(value: Any) -> bool:
     return isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_))
 
 
-def _is_plain_key(value: Any) -> bool:
-    """A key Python or numpy hashes and compares without running anything
-    of the pickle's: a number, text, None, pandas' NA, or a tuple of them."""
+def _key_size(value: Any, sizes: Dict[int, int], depth: int = 0) -> Optional[int]:
+    """How many values `value` comes to as it is hashed, if it is a key
+    Python or numpy hashes without running anything of the pickle's: a
+    number, text, None, pandas' NA, or a tuple, frozenset or slice of
+    them; None if not. A part the pickle shares is walked once, `sizes`
+    holding what it came to, but counted each time it appears, as hashing
+    counts it."""
     if type(value) in _PLAIN or isinstance(value, np.generic):
-        return True
-    if type(value) in (tuple, frozenset):
-        return all(_is_plain_key(item) for item in value)
+        return 1
+    if type(value).__name__ == "NAType" and type(value).__module__.startswith("pandas"):  # pandas' NA
+        return 1
     if type(value) is slice:
-        return all(_is_plain_key(part) for part in (value.start, value.stop, value.step))
-    return type(value).__name__ == "NAType" and type(value).__module__ == "pandas._libs.missing"
+        parts: Iterable[Any] = (value.start, value.stop, value.step)
+    elif type(value) in (tuple, frozenset):
+        parts = value
+    else:
+        return None
+    known = sizes.get(id(value))
+    if known is not None:
+        return known
+    if depth >= _KEY_DEPTH:
+        raise _refuse(f"nests a key more than {_KEY_DEPTH} deep")
+    size = 1
+    for part in parts:
+        counted = _key_size(part, sizes, depth + 1)
+        if counted is None:
+            return None
+        size += counted
+    sizes[id(value)] = size  # `value` is held by the key, and so alive, while `sizes` is used
+    return size
 
 
 def _shape(value: Any, what: str) -> Tuple[int, ...]:
     if type(value) is not tuple or not all(_is_count(n) for n in value):
-        raise _refuse(f"gives {what} the shape {value!r}")
+        raise _refuse(f"gives {what} the shape {_shown(value)}")
     return tuple(int(n) for n in value)
 
 
@@ -391,7 +441,7 @@ def check_sparse(matrix: Any) -> None:
         raise _refuse(f"gives {what} {', '.join(unknown)}")
     shape = state.get("_shape")
     if type(shape) is not tuple or len(shape) != 2 or not all(_is_count(n) for n in shape):
-        raise _refuse(f"gives {what} the shape {shape!r}")
+        raise _refuse(f"gives {what} the shape {_shown(shape)}")
     # Plain integers, as scipy makes them: it sizes its arrays from the
     # shape, and `np.uint8(255) + 1` is 0.
     n_rows, n_cols = (int(n) for n in shape)
@@ -448,7 +498,7 @@ def _placement(locs: Any) -> Any:
     try:
         return BlockPlacement(locs)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise _refuse(f"places a block at {locs!r} ({exc})") from None
+        raise _refuse(f"places a block at {_shown(locs)} ({exc})") from None
 
 
 def _check_blocks(blocks: Any, axes: Any, single: bool, what: str, held: int) -> None:
@@ -763,11 +813,21 @@ class _Unpickler(pickle._Unpickler):
     def _keys(self, keys: Iterable[Any], as_what: str) -> None:
         """Refuse to hash anything but Python's or numpy's own values:
         hashing a key, or comparing it with another, runs its class's code
-        on whatever the pickle gave it. `as_what` names what hashes it (`a
-        key of a dict`)."""
+        on whatever the pickle gave it. Nor more values than the bytes the
+        pickle holds: a key that shares its parts, a tuple of the same
+        tuple at each level, is a few bytes a level and hashes twice as
+        many values a level. `as_what` names what hashes it (`a key of a
+        dict`)."""
+        sizes: Dict[int, int] = {}
         for key in keys:
-            if not _is_plain_key(key):
+            size = _key_size(key, sizes)
+            if size is None:
                 raise _refuse(f"hashes a {_name(type(key))} as {as_what}")
+            if size > self._source.count:
+                raise _refuse(
+                    f"hashes a key of {size:,} values as {as_what}, more than the "
+                    f"{self._source.count:,} bytes it holds"
+                )
 
     def _operands(self, count: Optional[int] = None) -> list:
         """The items an opcode is about to consume: the last `count`, or all
@@ -879,7 +939,7 @@ class _Unpickler(pickle._Unpickler):
 
     def _new(self, cls: Any, args: Any, kwargs: Any) -> Any:
         if not isinstance(cls, type):
-            raise _refuse(f"creates an instance of {cls!r}")
+            raise _refuse(f"creates an instance of {_shown(cls)}")
         if args or kwargs:
             raise _refuse(f"constructs {_name(cls)} from arguments")
         return self._created(cls.__new__(cls))
@@ -998,9 +1058,12 @@ class _Unpickler(pickle._Unpickler):
             raise _refuse(f"gives {what} {', '.join(unknown)}")
         for key, value in state.items():
             if key in ("name", "_name"):
-                fits = _is_plain_key(value)
+                self._keys([value], f"the name of {what}")
+                fits = True
             elif key in ("attrs", "_attrs"):
-                fits = value is None or (type(value) is dict and all(_is_plain_key(k) for k in value))
+                fits = value is None or type(value) is dict
+                if fits and value:
+                    self._keys(value, f"a key of {what}'s attrs")
             elif key == "_flags":
                 fits = type(value) is dict and set(value) <= {"allows_duplicate_labels"} and all(
                     isinstance(v, (bool, np.bool_)) for v in value.values()
@@ -1115,7 +1178,7 @@ class _Unpickler(pickle._Unpickler):
         try:
             probe.__setstate__(state)
         except Exception as exc:  # numpy's own refusal of the tuple
-            raise _refuse(f"gives the numpy dtype {spec!r} the state {state!r} ({exc})") from None
+            raise _refuse(f"gives the numpy dtype {spec!r} the state {_shown(state)} ({exc})") from None
         check_dtype(probe, "a dtype")
         dtype.__setstate__(state)
 
@@ -1123,9 +1186,9 @@ class _Unpickler(pickle._Unpickler):
         """numpy's `_reconstruct`, as numpy pickles an array: an empty
         ndarray, given its state next."""
         if subtype is not _NDARRAY:
-            raise _refuse(f"reconstructs {subtype!r} through numpy's _reconstruct")
+            raise _refuse(f"reconstructs {_shown(subtype)} through numpy's _reconstruct")
         if shape != (0,) or type(shape) is not tuple:
-            raise _refuse(f"reconstructs an array of shape {shape!r} through numpy's _reconstruct")
+            raise _refuse(f"reconstructs an array of shape {_shown(shape)} through numpy's _reconstruct")
         array = np.ndarray.__new__(np.ndarray, (0,), np.dtype("b"))
         self._unbuilt[id(array)] = array
         return self._created(array)
@@ -1137,11 +1200,11 @@ class _Unpickler(pickle._Unpickler):
             raise _refuse(f"gives a numpy array the state {type(state).__name__}")
         shape, dtype, fortran, raw = state[-4:]
         if len(state) == 5 and not _is_count(state[0]):
-            raise _refuse(f"gives a numpy array the version {state[0]!r}")
+            raise _refuse(f"gives a numpy array the version {_shown(state[0])}")
         shape = _shape(shape, "a numpy array")
         dtype = _array_dtype(dtype)
         if not isinstance(fortran, (bool, int)):
-            raise _refuse(f"gives a numpy array the order {fortran!r}")
+            raise _refuse(f"gives a numpy array the order {_shown(fortran)}")
         size = _size(shape)
         if dtype.hasobject:
             if type(raw) is not list or len(raw) != size:
@@ -1186,14 +1249,14 @@ class _Unpickler(pickle._Unpickler):
     def _encode(self, text: Any, encoding: Any = "utf-8") -> bytes:
         """`_codecs.encode`, which protocols 0-2 write bytes with."""
         if type(text) is not str or encoding not in ("latin1", "latin-1"):
-            raise _refuse(f"encodes {type(text).__name__} as {encoding!r}")
+            raise _refuse(f"encodes {type(text).__name__} as {_shown(encoding)}")
         return text.encode("latin-1")
 
     def _reconstructor(self, cls: Any, base: Any, state: Any) -> Any:
         """`copyreg._reconstructor` as protocols 0 and 1 write it: an empty
         instance, given its state next."""
         if base is not object or state is not None or not isinstance(cls, type):
-            raise _refuse(f"calls copyreg._reconstructor for {cls!r} from {base!r}")
+            raise _refuse(f"calls copyreg._reconstructor for {_shown(cls)} from {_shown(base)}")
         return self._created(object.__new__(cls))
 
     def _new_index(self, cls: Any, d: Any) -> Any:
@@ -1205,7 +1268,7 @@ class _Unpickler(pickle._Unpickler):
         from pandas.core.indexes.base import _new_Index
 
         if not (isinstance(cls, type) and issubclass(cls, pd.Index)) or type(d) is not dict:
-            raise _refuse(f"builds an index with pandas' _new_Index from {cls!r}")
+            raise _refuse(f"builds an index with pandas' _new_Index from {_shown(cls)}")
         unknown = sorted(set(d) - _INDEX_KEYS)
         if unknown:
             raise _refuse(f"builds a {cls.__name__} with {', '.join(map(str, unknown))}")
@@ -1234,7 +1297,7 @@ class _Unpickler(pickle._Unpickler):
         import pandas as pd
 
         if cls not in (pd.Categorical, pd.arrays.StringArray):
-            raise _refuse(f"builds {cls!r} through pandas' __pyx_unpickle_NDArrayBacked")
+            raise _refuse(f"builds {_shown(cls)} through pandas' __pyx_unpickle_NDArrayBacked")
         if state is not None:
             state = _backed_state(cls.__name__, state)
         built = _ndarray_backed()(cls, checksum, state)
@@ -1248,13 +1311,13 @@ class _Unpickler(pickle._Unpickler):
         import pandas as pd
 
         if storage not in (None, "python", "pyarrow", "pyarrow_numpy"):
-            raise _refuse(f"builds a StringDtype held in {storage!r}")
+            raise _refuse(f"builds a StringDtype held in {_shown(storage)}")
         if storage == "pyarrow_numpy":
             na_value = np.nan
         if na_value is _MISSING or na_value is pd.NA:
             return pd.StringDtype("python")
         if not (isinstance(na_value, float) and np.isnan(na_value)):
-            raise _refuse(f"builds a StringDtype whose missing values are {na_value!r}")
+            raise _refuse(f"builds a StringDtype whose missing values are {_shown(na_value)}")
         try:
             return pd.StringDtype("python", na_value=np.nan)
         except TypeError:  # pragma: no cover - pandas before 2.3, whose text misses values as NA only
@@ -1267,7 +1330,7 @@ class _Unpickler(pickle._Unpickler):
         `string`, whose offsets are int32, and `large_string`, int64."""
         width = _ARROW_TEXT.get(alias) if type(alias) is str else None
         if width is None:
-            raise _refuse(f"rebuilds an Arrow array of type {alias!r}")
+            raise _refuse(f"rebuilds an Arrow array of type {_shown(alias)}")
         return _ArrowType(width)
 
     def _arrow_buffer(self, data: Any) -> bytes:
@@ -1319,12 +1382,13 @@ class _Unpickler(pickle._Unpickler):
 
     def _from_arrow(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """An ArrowStringArray's state, as the StringArray it is read as:
-        the decoded text, missing values as its dtype has them."""
+        the decoded text, missing values as its dtype has them. Its cache
+        and its read-only flag (pandas 3 sets one on a view, such as the
+        text index of every Series it pickles) are dropped with it: the
+        decoded values are its own."""
         import pandas as pd
 
-        unknown = sorted(map(str, set(state) - _ARROW_STATE))
-        if unknown:
-            raise _refuse(f"gives an ArrowStringArray {', '.join(unknown)}")
+        state = _state_dict("ArrowStringArray", state, _ARROW_STATE)
         text, dtype = state.get("_pa_array", state.get("_data")), state.get("_dtype")
         if not isinstance(dtype, pd.StringDtype):
             raise _refuse(f"gives an ArrowStringArray the dtype {type(dtype).__name__}")

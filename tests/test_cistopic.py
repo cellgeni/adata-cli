@@ -423,7 +423,8 @@ def test_labels_a_store_cannot_hold_are_renamed_and_the_output_opens(tmp_path, s
     ({"s/1": "/data/s1.tsv.gz"}, "names the sample 's/1', which an h5ad or Zarr store cannot hold as a key"),
     ({"": "/data/s1.tsv.gz"}, "names the sample '', which an h5ad or Zarr store cannot hold as a key"),
     ({1: "/data/a.tsv.gz", "1": "/data/b.tsv.gz"}, "names the sample '1' twice"),
-], ids=["slash", "empty", "twice"])
+    ({"s1": ("a",)}, "gives the sample 's1' a tuple, not a path"),
+], ids=["slash", "empty", "twice", "not-a-path"])
 def test_a_fragments_sample_a_store_cannot_hold_as_a_key_is_refused(tmp_path, samples, phrase):
     """F175: path_to_fragments was written with its samples as the keys of
     a group, and a sample "s/1" read back as {"s": {"1": ...}}, with exit
@@ -532,6 +533,28 @@ def test_names_that_list_otherwise_than_they_count_are_refused(tmp_path, kind, n
     result = _convert(path, "-o", out)
     assert result.exit_code == 1, _out(result)
     assert f"its cell_names is a {type(given).__name__}, not a list of names" in _out(result)
+    assert not out.exists()
+
+
+def test_a_name_that_shares_its_parts_is_refused_before_it_is_written(tmp_path):
+    """Found in review: a cell name made of the same tuple at each level
+    costs a pickle a few bytes a level, and was written as its text, which
+    doubles with each level: a 529-byte pickle wrote a 67 MB h5ad at depth
+    23, and would have needed 86 GB at depth 30. A name must be text or a
+    number."""
+    classes = _pycistopic_classes()
+    shared = (1,)
+    for _ in range(30):
+        shared = (shared, shared)
+    obj = classes["CistopicObject"]()
+    obj.fragment_matrix = sparse.csr_matrix(np.ones((1, 1), dtype=np.int32))
+    obj.cell_names, obj.region_names = [shared], ["chr1:0-1"]
+    path = tmp_path / "obj.pkl"
+    path.write_bytes(pickle.dumps(obj, protocol=4))
+    assert path.stat().st_size < 1000
+    out = tmp_path / "out.h5ad"
+    result = _convert(path, "-o", out)
+    assert result.exit_code == 1 and "its cell_names holds a tuple, not a name" in _out(result), _out(result)
     assert not out.exists()
 
 

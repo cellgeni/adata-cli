@@ -61,7 +61,9 @@ written:
 - the few builtins a pickle may call are given only what a pickle of them
   holds (`set` a list, `range` integers), and nothing is hashed, as a
   dict's key, a set's item, or a name, but numbers, text and tuples of
-  them;
+  them, counted first: a tuple made of the same tuple at each level costs
+  a pickle a few bytes a level, and comes to twice as many values a
+  level;
 - a length the file names rather than holds, such as a `range`, a
   `RangeIndex`, or the shape of an empty array or a sparse matrix, is no
   more than the bytes the file holds (inflated, for a gzipped pickle), and
@@ -88,8 +90,13 @@ warning, to a name no other column has. A sample in `path_to_fragments` is
 a key in the same way, but one like that is refused instead: cell_data's
 `sample_id` and the cell names, which end with it, name the sample as it
 is, and a renamed key would no longer match them. Names are read from a
-list, an array, an index or a Series of them; cell or feature names given
-as anything else, such as a table, are refused.
+list, an array, an index or a Series of them, each text or a number; cell
+or feature names given as anything else, such as a table, are refused.
+
+Only text, numbers and flat lists or tuples of them are written as text:
+a column holding anything else, nested deeper or not plain data, is left
+out with a warning, and a label like that refused. Written out, a value
+nested in itself would come to twice as much text a level.
 
 ## Memory
 

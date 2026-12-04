@@ -168,6 +168,36 @@ def test_object_integers_past_any_float_are_written_as_text(new_store):
     assert any(w.startswith("t['huge'] holds integers past what a float holds") for w in warnings), warnings
 
 
+def test_only_text_numbers_and_flat_lists_of_them_are_written_as_text(new_store):
+    """Found in review: a value made of the same tuple at each level costs
+    a pickle a few bytes a level, and its text doubles with each level, and
+    object columns, categories and labels were written as their text. Text
+    is written only of text, numbers and flat lists or tuples of them (as
+    Python's `str` spells them, the oracle); a column holding anything else
+    is left out with a warning, and such a label is refused."""
+    shared = (1,)
+    for _ in range(30):
+        shared = (shared, shared)
+    index = ["r0", "r1"]
+    frame = pd.DataFrame({
+        "deep": pd.Series([shared, "x"], dtype=object, index=index),
+        "flat": pd.Series([(1, "a"), ["b", 2.5]], dtype=object, index=index),
+        "nested_categories": pd.Categorical([((1,), (2,)), "x"]),
+        "numbers": [1.0, 2.0],
+    }, index=index)
+    path, opener = new_store()
+    warnings = []
+    with opener("a") as root:
+        write_frame(root["uns"], "table", frame, warnings=warnings, what="t")
+        with pytest.raises(ValueError, match="labelled by a tuple holding more than text and numbers"):
+            write_frame(root["uns"], "labels", pd.DataFrame({"x": [1.0]}, index=[shared]))
+    got = _read(path).uns["table"]
+    assert list(got.columns) == ["flat", "numbers"]
+    assert got["flat"].tolist() == [str((1, "a")), str(["b", 2.5])]
+    assert any(w.startswith("Not written: t['deep'], which holds more than text") for w in warnings), warnings
+    assert any(w.startswith("Not written: t['nested_categories'], whose categories") for w in warnings), warnings
+
+
 def test_a_frames_attrs_are_copied_at_most_once_however_many_columns(new_store):
     """Found in review: pandas deep-copies a frame's attrs into each column
     taken from it, so writing a frame cost its attrs once per column, 12.6
