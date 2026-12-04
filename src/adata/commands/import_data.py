@@ -24,7 +24,13 @@ from adata.formats.json_data import import_json
 from adata.formats.mtx import read_header
 from adata.formats.sparse import import_mtx
 from adata.formats.validate import check_target, validate_dimensions
-from adata.storage import copy_path, copy_store_contents, detect_backend, open_store
+from adata.storage import (
+    check_zarr_contents,
+    copy_path,
+    copy_store_contents,
+    detect_backend,
+    open_store,
+)
 from adata.util.markup import literal
 from adata.util.path import output_target
 from adata.util.staging import check_free_space, disk_size, staged_outputs
@@ -74,7 +80,9 @@ def _source_root(file: Path) -> Iterator[Any]:
     if detect_backend(file) == "zarr":
         import zarr
 
-        yield zarr.open_group(str(file), mode="r", use_consolidated=False)
+        root = zarr.open_group(str(file), mode="r", use_consolidated=False)
+        check_zarr_contents(root, file)
+        yield root
         return
     with h5py.File(file, "r") as handle:
         yield handle

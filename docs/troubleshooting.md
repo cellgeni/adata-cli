@@ -312,6 +312,22 @@ renamed into place with exit code 0.
 
 ## Zarr
 
+### `'data.zarr' is refused: obs/_index names the 'pickle' codec, which runs code when a chunk is decoded.`
+
+The store tells zarr to decode one of its arrays with numcodecs' `pickle`
+codec, and unpickling a chunk runs whatever code its author put there.
+anndata never writes it. Do not open the store with zarr-python or anndata
+either: they decode it as asked. A codec named `json2`, `msgpack2` or one
+adata does not know is refused the same way, as `... names the codec
+'json2', which adata does not decode`. An array zarr reaches without
+listing it is refused only when it is read, and the message cannot name it:
+`A Zarr store is refused: one of its arrays names ...`. The codecs adata
+reads are listed in the [Zarr specification](reference/spec-zarr.md#codecs-read).
+
+If the store is your own, from a pipeline that once wrote text with that
+codec, rewrite the array with `numcodecs.VLenUTF8()` in Python, where you
+trust what runs, and adata reads it.
+
 ### anndata cannot open a Zarr store `adata` wrote
 
 A Zarr store written from an input that is not Zarr is v3, which anndata
