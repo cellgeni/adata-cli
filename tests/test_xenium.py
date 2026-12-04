@@ -165,7 +165,9 @@ def test_a_packed_analysis_converts_into_a_folder_that_does_not_exist_yet(tmp_pa
 
 def test_an_archive_that_cannot_be_unpacked_beside_the_output_is_refused_by_name(tmp_path, monkeypatch):
     """F112: a folder that cannot take the unpacked tables is named, with
-    why, rather than as a bare Errno about a temporary path."""
+    why, rather than as a bare Errno about a temporary path. (F169: it is
+    unpacked while writing now, in the folder staging made, which the
+    refusal leaves empty.)"""
     import tempfile
 
     truth = write_xenium_bundle(tmp_path / "xenium")
@@ -175,12 +177,12 @@ def test_an_archive_that_cannot_be_unpacked_beside_the_output_is_refused_by_name
     def unwritable(*args, **kwargs):
         raise PermissionError(13, "Permission denied", str(kwargs.get("dir")))
 
-    monkeypatch.setattr(tempfile, "TemporaryDirectory", unwritable)
+    monkeypatch.setattr(tempfile, "mkdtemp", unwritable)
     out = tmp_path / "new" / "out.h5ad"
     message = _refused(truth.bundle, "-o", out)
     assert "Cannot unpack analysis.tar.gz in" in message and "Permission denied" in message
     assert "Errno" not in message
-    assert not out.parent.exists()
+    assert not out.parent.exists() or not list(out.parent.iterdir())
 
 
 def test_an_archive_cannot_write_outside_its_temporary_folder(tmp_path):
@@ -197,6 +199,106 @@ def test_an_archive_cannot_write_outside_its_temporary_folder(tmp_path):
         tar.addfile(info, io.BytesIO(data))
     _ok(truth.bundle, "-o", tmp_path / "out.h5ad")
     assert not list(tmp_path.rglob("escaped.csv"))
+
+
+def _packed(truth) -> Path:
+    shutil.make_archive(str(truth.bundle / "analysis"), "gztar", truth.bundle, "analysis")
+    shutil.rmtree(truth.bundle / "analysis")
+    return truth.bundle / "analysis.tar.gz"
+
+
+def _run_as_the_command(*args):
+    """`adata`, run as the command is: a failed run ends in `os._exit`,
+    which runs no finalizer."""
+    import subprocess
+    import sys
+
+    return subprocess.run(
+        [sys.executable, "-c", "from adata.cli import main; main()", *map(str, args)],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
+    )
+
+
+def test_a_refused_conversion_unpacks_nothing(tmp_path, monkeypatch):
+    """F169: planning unpacked analysis.tar.gz beside the output before
+    convert checked the output, into a folder only a finalizer removed; run
+    as the command, a refusal ends in `os._exit`, which runs none, so an
+    output that existed already (no --overwrite) left .adata-xenium-*
+    behind. Planning now only lists the archive."""
+    from adata.conversion import xenium
+
+    truth = write_xenium_bundle(tmp_path / "xenium")
+    _packed(truth)
+    out = tmp_path / "out" / "out.h5ad"
+    out.parent.mkdir()
+    out.write_bytes(b"")
+
+    done = _run_as_the_command("convert", truth.bundle, "-o", out)
+    assert done.returncode == 1, done.stderr
+    assert "already exists" in " ".join(done.stderr.split())
+    assert sorted(p.name for p in out.parent.iterdir()) == ["out.h5ad"]
+    assert not list(tmp_path.rglob(".adata-xenium-*"))
+
+    unpacked = []
+    real = xenium._unpacked
+    monkeypatch.setattr(xenium, "_unpacked", lambda *a: unpacked.append(a) or real(*a))
+    _refused(truth.bundle, "-o", out)
+    assert unpacked == [], "a refusal unpacked the archive"
+
+
+def test_a_conversion_failing_after_the_unpack_leaves_nothing(tmp_path):
+    """F169: a failure once the tables were unpacked -- here a clusters
+    table with no Cluster column, found when the archive is read while
+    writing -- left .adata-xenium-* behind as well. The folder is removed
+    as the write ends, however it ends."""
+    truth = write_xenium_bundle(tmp_path / "xenium")
+    clusters = truth.bundle / "analysis/clustering/gene_expression_graphclust/clusters.csv"
+    clusters.write_text(clusters.read_text().replace("Barcode,Cluster", "Barcode,cluster", 1))
+    _packed(truth)
+    out = tmp_path / "out" / "out.h5ad"
+
+    done = _run_as_the_command("convert", truth.bundle, "-o", out)
+    assert done.returncode == 1, done.stderr
+    assert "clusters.csv in analysis has no Cluster column" in " ".join(done.stderr.split())
+    assert not out.exists()
+    assert not out.parent.exists() or list(out.parent.iterdir()) == []
+    assert not list(tmp_path.rglob(".adata-xenium-*"))
+
+
+def test_the_free_space_check_counts_the_tables_an_archive_unpacks(tmp_path, monkeypatch):
+    """F169, F168: the unpacked tables take room beside the output while
+    it is written, which the free-space check did not count: they are
+    measured from the archive's own headers, as tarfile lists them."""
+    import tarfile
+    from collections import namedtuple
+
+    import adata.util.staging as staging
+    from adata.commands.convert import _source_bytes
+    from adata.conversion.base import Options
+    from adata.conversion.xenium import XeniumImport
+
+    truth = write_xenium_bundle(tmp_path / "xenium")
+    archive = _packed(truth)
+    out = tmp_path / "out.h5ad"
+    with tarfile.open(archive) as tar:
+        unpacked = sum(m.size for m in tar if m.isfile() and m.name.endswith(".csv"))
+    plan = XeniumImport().plan(truth.bundle, out, "xenium", "h5ad", Options())
+    assert plan.detail.unpacked_bytes == unpacked > 0
+    needed = _source_bytes(truth.bundle, plan)
+    read = sum(
+        (truth.bundle / name).stat().st_size
+        for name in ("cell_feature_matrix.h5", "cells.csv.gz", "analysis.tar.gz")
+    )
+    assert needed == read + unpacked
+
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda p: usage(10**12, 0, needed - 1))
+    assert "Not enough free space" in _refused(truth.bundle, "-o", out)
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda p: usage(10**12, 0, needed))
+    _ok(truth.bundle, "-o", out)
+    adata = _read(out)
+    assert adata.obs["graphclust"].astype(object).fillna("").tolist() == list(truth.clusters)
+    np.testing.assert_allclose(adata.obsm["X_umap"], truth.umap)
 
 
 def test_feature_type_keeps_the_cells_and_their_positions(tmp_path):

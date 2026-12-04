@@ -16,7 +16,10 @@ The AnnData produced:
   `analysis/`.
 
 Xenium ships `analysis/` packed as `analysis.tar.gz`; the three tables used
-are read from it when it has not been unpacked.
+are read from it when it has not been unpacked. Planning only lists the
+archive: the tables are unpacked beside the output once every check has
+passed, while the output is written, and removed when the write ends,
+whether it succeeds or not.
 
 The cell table can hold a million rows. It is matched to the matrix's
 barcodes while it is scanned, and Xenium writes both in the same order, so
@@ -29,10 +32,10 @@ from __future__ import annotations
 import shutil
 import tarfile
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, List, Optional, Sequence
+from typing import Any, Dict, Iterator, List, Optional, Sequence
 
 import h5py
 import numpy as np
@@ -42,6 +45,8 @@ from adata.conversion import tenx
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import STRING_STEP, Target, describe_import, write_obs_index, write_var
 from adata.conversion.spatial import (
+    ANALYSIS_CLUSTERS,
+    ANALYSIS_PROJECTIONS,
     Analysis,
     Sink,
     Table,
@@ -62,6 +67,7 @@ from adata.elements.read import decode_str_array
 from adata.elements.write import ensure_anndata_skeleton, set_column_order
 from adata.formats.table import column_values, create_columns, drop_unused
 from adata.storage import create_dataset, is_zarr_path, open_store
+from adata.util.markup import literal
 
 _CENTROIDS = ("x_centroid", "y_centroid")
 _CELL_TABLES = ("cells.csv.gz", "cells.csv")
@@ -86,9 +92,12 @@ class _Plan:
     cells: Table
     analysis: Analysis = field(default_factory=Analysis)
     zarr_format: Optional[int] = None
-    #: Where tables taken out of analysis.tar.gz wait to be written; removed
-    #: when the plan is.
-    unpacked: Optional[tempfile.TemporaryDirectory] = None
+    #: analysis.tar.gz, when the bundle has no analysis/ folder: the tables
+    #: in it are unpacked and read while writing, not while planning.
+    archive: Optional[Path] = None
+    #: What those tables take on disk once unpacked, which the free-space
+    #: check counts (`commands.convert`).
+    unpacked_bytes: int = 0
 
 
 def _bundle(source: Path) -> Path:
@@ -109,34 +118,63 @@ def _bundle(source: Path) -> Path:
     return bundle
 
 
-def _unpack_analysis(archive: Path, output: Path) -> tempfile.TemporaryDirectory:
-    """The analysis tables this reads, out of Xenium's analysis.tar.gz.
+#: Where each table this reads is in analysis.tar.gz, by the path it
+#: would have under analysis/.
+_PACKED = {str(Path("analysis") / p): p for p in analysis_paths()}
+
+
+def _packed_tables(archive: Path) -> Dict[Path, int]:
+    """The analysis tables analysis.tar.gz holds, by their path under
+    analysis/, with the bytes each takes unpacked. Only the archive's
+    headers are read; nothing is written."""
+    tables: Dict[Path, int] = {}
+    with tarfile.open(archive, "r:*") as tar:
+        for member in tar:
+            relative = _PACKED.get(member.name.lstrip("./"))
+            if relative is not None and member.isfile():
+                tables[relative] = tables.get(relative, 0) + member.size
+    return tables
+
+
+def _packed_found(tables: Dict[Path, int]) -> List[str]:
+    """What `Analysis.found` will say of the tables an archive holds."""
+    found = ["clusters"] if any(p in tables for p in ANALYSIS_CLUSTERS) else []
+    return found + [
+        key for key, paths in ANALYSIS_PROJECTIONS.items()
+        if any(p in tables for p in paths)
+    ]
+
+
+@contextmanager
+def _unpacked(archive: Path, beside: Path) -> Iterator[Path]:
+    """The analysis tables this reads, out of Xenium's analysis.tar.gz, in
+    a folder that is gone when the block ends, however it ends.
 
     Only those members, each copied to a path built here rather than the
     one the archive names, so the archive cannot write anywhere else. Into
     a folder beside the output rather than the system's temporary one,
-    which on a cluster node is often too small for a large run's PCA: the
-    nearest of the output's folders that exists, since this runs while
-    planning and the output's own is made only once every check has passed.
+    which on a cluster node is often too small for a large run's PCA. Made
+    while writing, inside staging, once every check has passed: a refusal
+    unpacks nothing. Removed here rather than by a finalizer, which a
+    failed run, ended by `os._exit`, never runs.
     """
-    beside = Path(output).resolve().parent
-    while not beside.exists() and beside != beside.parent:
-        beside = beside.parent
     try:
-        holder = tempfile.TemporaryDirectory(prefix=".adata-xenium-", dir=beside)
+        holder = Path(tempfile.mkdtemp(prefix=".adata-xenium-", dir=beside))
     except OSError as exc:
         raise ValueError(f"Cannot unpack {archive.name} in {beside}: {exc.strerror or exc}.") from None
-    wanted = {str(Path("analysis") / p): p for p in analysis_paths()}
-    with tarfile.open(archive, "r:*") as tar:
-        for member in tar:
-            relative = wanted.get(member.name.lstrip("./"))
-            if relative is None or not member.isfile():
-                continue
-            target = Path(holder.name) / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with tar.extractfile(member) as source, open(target, "wb") as out:
-                shutil.copyfileobj(source, out)
-    return holder
+    try:
+        with tarfile.open(archive, "r:*") as tar:
+            for member in tar:
+                relative = _PACKED.get(member.name.lstrip("./"))
+                if relative is None or not member.isfile():
+                    continue
+                target = holder / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(member) as source, open(target, "wb") as out:
+                    shutil.copyfileobj(source, out)
+        yield holder
+    finally:
+        shutil.rmtree(holder, ignore_errors=True)
 
 
 class XeniumImport(Converter):
@@ -161,12 +199,11 @@ class XeniumImport(Converter):
             raise ValueError(f"{bundle} has no cells.csv.gz.{parquet}")
 
         analysis = bundle / "analysis"
-        unpacked = None
-        packed_but_empty = False
+        archive: Optional[Path] = None
+        packed: Dict[Path, int] = {}
         if not analysis.is_dir() and (bundle / "analysis.tar.gz").is_file():
-            unpacked = _unpack_analysis(bundle / "analysis.tar.gz", Path(output))
-            analysis = Path(unpacked.name)
-            packed_but_empty = not any(analysis.rglob("*.csv"))
+            archive = bundle / "analysis.tar.gz"
+            packed = _packed_tables(archive)
         warnings: List[str] = []
         with h5py.File(matrix_path, "r") as handle:
             if not tenx.sniff(matrix_path):
@@ -184,13 +221,13 @@ class XeniumImport(Converter):
                 "matrix; they are left out."
             )
         check_analysis(tables, warnings)
-        found = tables.found()
-        if packed_but_empty:
+        found = tables.found() if archive is None else _packed_found(packed)
+        if archive is not None and not packed:
             warnings.append(
                 "analysis.tar.gz holds none of the clustering, UMAP or PCA tables "
                 "this reads (analysis/clustering/gene_expression_graphclust, ...)."
             )
-        elif not analysis.is_dir():
+        elif archive is None and not analysis.is_dir():
             warnings.append("No analysis/ or analysis.tar.gz: no clusters, UMAP or PCA to bring in.")
 
         described = describe_import(matrix.n_barcodes, matrix.n_features, matrix.feature_types, targets)
@@ -211,7 +248,8 @@ class XeniumImport(Converter):
                 cells=cells,
                 analysis=tables,
                 zarr_format=(options.zarr_format or 3) if dst_format == "zarr" else None,
-                unpacked=unpacked,
+                archive=archive if packed else None,
+                unpacked_bytes=sum(packed.values()),
             ),
         )
 
@@ -221,6 +259,15 @@ class XeniumImport(Converter):
 
         with h5py.File(detail.matrix_path, "r") as handle, ExitStack() as stack:
             group = handle[matrix.group]
+            analysis = detail.analysis
+            if detail.archive is not None:
+                # Beside the staged outputs, whose folder staging has made.
+                folder = stack.enter_context(_unpacked(detail.archive, Path(staged[0]).parent))
+                analysis = scan_analysis(folder, group["barcodes"])
+                notes: List[str] = []
+                check_analysis(analysis, notes)
+                for note in notes:
+                    console.print(f"[yellow]Warning:[/] {literal(note)}")
             roots = [
                 stack.enter_context(open_store(path, "w", zarr_format=detail.zarr_format)).root
                 for path in staged
@@ -230,7 +277,7 @@ class XeniumImport(Converter):
                     obs = _write_obs_index(root, group)
                     ensure_anndata_skeleton(root)
                     columns = _write_cells(root, obs, detail.cells)
-                    columns += write_analysis(root, obs, detail.analysis)
+                    columns += write_analysis(root, obs, analysis)
                     set_column_order(obs, columns)
                     write_var(root, target)
                     tenx._write_uns(root, matrix)
