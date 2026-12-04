@@ -69,7 +69,10 @@ class _ResultConsole(Console):
     """
 
     def on_broken_pipe(self) -> None:
-        self.quiet = True
+        # What could not go out is dropped, as Rich drops it, but the console
+        # is not made quiet, as Rich makes it: it lasts as long as the module,
+        # and a caller embedding `main` may run again with a stdout that works.
+        del self._buffer[:]
         raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
 
 
@@ -123,15 +126,19 @@ def _silence(stream: TextIO) -> None:
             os.dup2(devnull, stream.fileno())
         finally:
             os.close(devnull)
-    except (OSError, ValueError, io.UnsupportedOperation):
-        pass  # not a real file (a test's capture): nothing will flush it
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        pass  # no stream, or not a real file (a test's capture): nothing will flush it
 
 
 def _version_callback(value: bool) -> None:
     if value:
         from adata import __version__
 
-        out_console.print(__version__, highlight=False)
+        try:
+            out_console.print(__version__, highlight=False)
+        except BrokenPipeError:
+            # Outside any command's `_fail`: typer's own handler exits 1.
+            raise _reader_stopped()
         raise typer.Exit()
 
 
@@ -1928,6 +1935,8 @@ def _flush_stdout() -> None:
     flushed. At exit Python reports that as an ignored BrokenPipeError and
     exits 120; here it ends as any closed pipe does (`_reader_stopped`).
     """
+    if sys.stdout is None:
+        return  # started with stdout closed (`>&-`), so Python made none
     try:
         sys.stdout.flush()
     except BrokenPipeError:

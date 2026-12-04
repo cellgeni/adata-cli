@@ -189,16 +189,18 @@ terminal, neither stream holds colour codes or a spinner, and a refusal or
 failure (exit code 1) is one line however long, so `grep '^Error:'
 adata.log` finds it whole. A warning is one line too, starting `Warning:`,
 Python's own warnings included. A usage error (exit code 2) is the argument
-parser's own message, in a box. Any command piped to a reader that stops
-early, such as `head`, ends quietly with exit code 0, so this passes under
-`set -o pipefail`:
+parser's own message, in a box. A command whose results go to a reader
+that stops early, such as `head`, ends quietly with exit code 0, so this
+passes under `set -o pipefail`:
 
 ```bash
 adata ls data.h5ad -1 | head -1
 ```
 
-A name from a store that holds a control character prints it as an escape
-(`\n`, `\x1b`), so `ls -1` gives exactly one path a line.
+A command that writes a store prints only messages, on stderr. If their
+reader stops (`2>&1 | head`), the command stops too, with exit code 1, and
+writes nothing. A name from a store that holds a control character prints
+it as an escape (`\n`, `\x1b`), so `ls -1` gives exactly one path a line.
 
 ## Zarr v2 and v3
 

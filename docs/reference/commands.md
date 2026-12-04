@@ -17,12 +17,12 @@ adata export dataframe data.h5ad obs 2>/dev/null | head
 adata ls data.h5ad -1 | grep spatial
 ```
 
-A command whose reader stops early (`| head`) ends quietly, with exit code
-0. Names from a store print as the store spells them, but for control
-characters (a newline, a tab, an escape), which print as escapes such as
-`\n` and `\x1b`: a name cannot break a line, or reach the terminal as a
-command. A warning is one line on stderr starting `Warning:`, Python's own
-warnings included.
+When what reads a command's results stops early (`| head`), the command ends
+quietly, with exit code 0. Names from a store print as the store spells
+them, but for control characters (a newline, a tab, an escape), which print
+as escapes such as `\n` and `\x1b`: a name cannot break a line, or reach the
+terminal as a command. A warning is one line on stderr starting `Warning:`,
+Python's own warnings included.
 
 Run `adata <command> --help` for the authoritative flag list. Each format
 `convert` reads or writes has its own page under [Formats](formats/index.md).

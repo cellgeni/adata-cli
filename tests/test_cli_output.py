@@ -9,6 +9,7 @@ it is silently rewritten, or crashes the command on a closing tag.
 
 from __future__ import annotations
 
+import io
 import os
 import re
 import subprocess
@@ -483,8 +484,9 @@ def _wide_store(path: Path, n: int = 2000) -> Path:
 @pytest.mark.parametrize("plain", [True, False], ids=["plain", "tree"])
 def test_ls_piped_into_head_ends_quietly_with_exit_0(tmp_path, plain):
     """F184: `adata ls store -1 | head -1` printed the line, then
-    `Error: [Errno 32] Broken pipe` with exit 1, failing a `pipefail`
-    script; only `export` ended quietly (#91)."""
+    `Error: [Errno 32] Broken pipe` with exit 1, and the tree ended with
+    exit 1 and nothing said (Rich's console ends the process itself),
+    either failing a `pipefail` script; only `export` ended quietly (#91)."""
     store = _wide_store(tmp_path / "wide.h5")
     with h5py.File(store, "r") as f:
         first = sorted(f)[0]
@@ -510,15 +512,18 @@ def test_export_image_piped_into_head_ends_quietly_with_exit_0(tmp_path):
     assert head == PngImagePlugin._MAGIC
 
 
-def test_a_short_listing_whose_reader_is_gone_still_ends_quietly(tmp_path):
+@pytest.mark.parametrize("argv", [["ls", "-1", "short.h5"], ["--version"]], ids=["ls", "version"])
+def test_short_output_whose_reader_is_gone_still_ends_quietly(tmp_path, argv):
     """F184: a listing short enough to wait in stdout's buffer met the
     closed pipe only at the interpreter's exit, which reported it as an
-    ignored BrokenPipeError and exited 120."""
+    ignored BrokenPipeError and exited 120; `--version`, printed outside
+    any command, ended with Rich's own exit 1."""
     store = tmp_path / "short.h5"
     with h5py.File(store, "w") as f:
         f.create_dataset("X", data=[[1.0]])
     proc = subprocess.Popen(
-        [sys.executable, "-c", "from adata.cli import main; main()", "ls", "-1", str(store)],
+        [sys.executable, "-c", "from adata.cli import main; main()", *argv],
+        cwd=tmp_path,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -529,16 +534,62 @@ def test_a_short_listing_whose_reader_is_gone_still_ends_quietly(tmp_path):
     assert (proc.wait(timeout=120), err) == (0, "")
 
 
-def test_a_closed_pipe_ends_view_quietly(monkeypatch, sample_h5ad_file):
-    """F184: `view` turned a closed pipe into `Error: Broken pipe` and exit 1."""
+def test_view_piped_into_head_ends_quietly_with_exit_0(tmp_path):
+    """F184: `adata view --tree store | head -1` ended with exit 1 and
+    nothing said: Rich's console ends the process itself when a write meets
+    a pipe whose reader has gone."""
+    store = tmp_path / "wide.h5ad"
+    ad.AnnData(np.ones((2, 2), dtype="float32")).write_h5ad(store)
+    with h5py.File(store, "a") as f:
+        for i in range(2000):
+            f["uns"].create_dataset(f"d{i:05d}_{'x' * 100}", data=[i])
 
-    def closed(*args, **kwargs):
-        raise BrokenPipeError(32, "Broken pipe")
+    code, head, err = _read_then_close(["view", "--tree", store.name], tmp_path)
+    assert (code, err) == (0, "")
+    assert head.decode().startswith("An object with n_obs × n_var: 2 × 2")
 
-    monkeypatch.setattr(cli, "show_info", closed)
-    result = runner.invoke(app, ["view", str(sample_h5ad_file)])
-    assert result.exit_code == 0
-    assert "Error" not in result.output
+
+def test_a_closed_pipe_leaves_the_results_console_working_for_the_next_run(
+    monkeypatch, capsys, sample_h5ad_file
+):
+    """F184, from the review: the results console was made quiet for the
+    rest of the process, as Rich makes it, so after one run whose reader had
+    gone, a caller embedding `main` saw every later run print nothing."""
+
+    class Closed(io.StringIO):
+        def write(self, text):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    working = sys.stdout
+    monkeypatch.setattr(sys, "stdout", Closed())
+    with pytest.raises(SystemExit) as done:
+        cli.main(["ls", str(sample_h5ad_file)])
+    assert done.value.code == 0
+    monkeypatch.setattr(sys, "stdout", working)
+    with pytest.raises(SystemExit) as done:
+        cli.main(["ls", str(sample_h5ad_file)])
+    assert done.value.code == 0
+    printed = capsys.readouterr().out
+    with h5py.File(sample_h5ad_file, "r") as f:
+        assert list(f) and all(name in printed for name in f)
+
+
+def test_a_run_with_stdout_closed_still_succeeds(tmp_path):
+    """F184, from the review: flushing stdout before the run ended took it
+    for granted. Started with stdout closed (`>&-`), Python has none, and a
+    store written in full ended in a traceback and exit 1."""
+    out = tmp_path / "made.h5ad"
+    result = subprocess.run(
+        ["sh", "-c", 'exec "$@" >&-', "sh", sys.executable, "-c",
+         "from adata.cli import main; main()", "create", str(out), "--n-obs", "3", "--n-var", "2"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=_clean_env(),
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert b"Traceback" not in result.stderr
+    assert ad.read_h5ad(out).shape == (3, 2)
 
 
 def test_a_writer_whose_messages_have_no_reader_does_not_report_success(sample_h5ad_file, tmp_path):
