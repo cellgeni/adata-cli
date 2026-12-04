@@ -348,7 +348,23 @@ into another file. anndata writes none of these. This tool reads only data
 held in the file itself: a store holding any of them is refused when it is
 opened, naming the element, and so is an HDF5 source of `convert` (with the
 HDF5 files of a folder source). So is an object reference to an object the
-file gives no name, which no walk of its links would meet.
+file gives no name, which no walk of its links would meet, or to no object
+at all. A dataset of references is read as the file holds it, a chunk at a
+time, as addresses, each followed once: a file of a few kilobytes can claim
+billions of unwritten references, and those read as their fill value, which
+is followed once too. A dataset whose chunks hold more than 1,048,576
+references is refused, since reading any part of a chunk decompresses all
+of it.
+
+anndata 0.7 writes plain object references only, as attributes (a
+categorical's `categories`). References in any other form are refused in a
+dataset: inside a record's field, a subarray or a variable-length sequence,
+and region references. HDF5's copy of an element repoints none of them at
+their targets' copies, so they would come out as addresses in the source
+file, pointing at nothing in the output. In an attribute, where netCDF-4 and
+h5py keep a dimension scale's links, they are left alone when the file is
+read, since nothing reads through them, and refused when the element
+holding them is copied.
 
 A reference is copied to another HDF5 file only inside an element HDF5
 copies whole, pointed at the copy of its target; one leading out of the

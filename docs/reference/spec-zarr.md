@@ -436,6 +436,23 @@ The codecs read:
   numcodecs' `numcodecs.*` wrappers of the v2 codecs above. zarr resolves no
   v3 codec that runs code; the list keeps a plugin from adding one.
 
+### Links in a store
+
+zarr reads a store's files through links, wherever they point, and so does
+anndata: datalad, git-annex and DVC keep every file of a store as a link
+into an object store outside it. This tool reads them through the same
+way, in every command that reads elements.
+
+`import` copies a Zarr store as its files, and there a link is copied as
+zarr would read it: one that is a file zarr reads (a node's `.zarray`,
+`.zgroup`, `.zattrs`, `.zmetadata` or `zarr.json`, or an array's chunk) is
+copied as the file it points at; any other link is copied as the link it
+is, so a file outside the store never becomes part of the copy. A link to a
+folder is refused, since following one can lead out of the store (a link to
+`/` would copy the disk), as is a link to nothing, or to anything but a
+regular file, where zarr reads a file: zarr reads a missing chunk as fill
+values. Nothing walks every chunk when a store is opened.
+
 ## Sources
 
 - AnnData “on-disk format” prose docs (modern, ≥0.8): https://anndata.readthedocs.io/en/stable/fileformat-prose.html

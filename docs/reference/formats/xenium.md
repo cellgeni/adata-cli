@@ -29,10 +29,13 @@ adata convert xenium_bundle -o region1.h5ad --feature-type "Gene Expression"
 | the matrix's run metadata | `uns["cellranger"]` |
 
 Xenium ships `analysis/` packed as `analysis.tar.gz`. When it has not been
-unpacked, the three tables above are copied out of it, by name, into a
-temporary folder beside the output (in the nearest of its folders that
-exists, when the output goes into a new one), removed when the conversion
-ends. A cell an
+unpacked, planning reads only the archive's list of members, so a refusal
+unpacks nothing; while the output is written, the three tables above are
+copied out of it, by name, into a temporary folder beside the output
+(`.adata-xenium-*`), removed when the write ends, whether it succeeds or
+fails. The free-space check counts them. A table found wanting only once
+unpacked (a clusters table with no `Cluster` column) stops the write, and
+nothing is left. A cell an
 analysis table lacks is left empty (no cluster, NaN), with a warning
 giving the count.
 

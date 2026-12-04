@@ -328,6 +328,23 @@ If the store is your own, from a pipeline that once wrote text with that
 codec, rewrite the array with `numcodecs.VLenUTF8()` in Python, where you
 trust what runs, and adata reads it.
 
+### `'data.zarr' is refused: uns/extra is a link to a folder, which a copy does not follow, as it can lead out of the store.`
+
+`import` copies a Zarr store as its files, reading a link through where it
+is one of the files zarr reads, and keeping any other link as it is; a link
+to a folder could lead anywhere, the whole disk for a link to `/`, so it is
+not followed. Replace the link with the folder it points at (`cp -RL`), or
+convert the store, which reads its elements rather than its files:
+`adata convert data.zarr -o copy.zarr`.
+
+### `'data.zarr' is refused: X/0.0 is a link to ..., which does not exist, where zarr reads a file of the store.`
+
+A chunk or a metadata file of the store is a link to nothing: in a datalad
+or git-annex dataset, content that was never fetched. zarr reads a missing
+chunk as fill values, so a copy would carry zeros where the data should be.
+Fetch it first (`datalad get data.zarr`, `git annex get data.zarr`, `dvc
+pull`).
+
 ### anndata cannot open a Zarr store `adata` wrote
 
 A Zarr store written from an input that is not Zarr is v3, which anndata
