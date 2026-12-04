@@ -22,7 +22,7 @@ does not decode is refused before any chunk is read.
 ### Fixed
 
 - **A Zarr store naming the `pickle` codec, or any codec adata does not
-  decode, is refused** ([#PR](https://github.com/cellgeni/adata-cli/pull/PR)).
+  decode, is refused** ([#132](https://github.com/cellgeni/adata-cli/pull/132)).
   zarr decodes a chunk with whatever codecs its array's metadata names, and
   zarr-python and anndata run a pickled chunk the same way. `adata` now
   keeps numcodecs and zarr from building any codec outside a list of those
