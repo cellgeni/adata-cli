@@ -3,7 +3,7 @@
 # so the distribution is published as `pyadata-cli`. The import package
 # and the command are both still `adata`.
 name = "pyadata-cli"
-version = "0.17.9"
+version = "0.17.10"
 description = "Streaming CLI for exploring and editing large AnnData .h5ad and .zarr stores"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -47,8 +47,11 @@ dependencies = [
     # `.shape`, so streaming used memory in proportion to its blocks. 3.16
     # brings HDF5 2.0, whose 8 MiB chunk cache `open_store` sets back to 1 MiB.
     "h5py>=3.16.0,<4",
-    # Zarr v2 compressors (storage/__init__.py).
-    "numcodecs>=0.14",
+    # Zarr v2 compressors (storage/__init__.py). 0.16.6 refuses to decode the
+    # `pickle` codec unless the process opts in (GHSA-jqc8-qjfv-5m6r), and
+    # 0.17.0 came out before that fix. adata refuses the codec on any
+    # numcodecs, but nothing it installs should decode it for other readers.
+    "numcodecs>=0.16.6,!=0.17.0",
     "numpy>=2.3.5,<3",
     # 13.0.0 fixes the decoder advisories that reach `import image` and the
     # Visium and Xenium tissue images.

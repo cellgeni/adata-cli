@@ -8,6 +8,29 @@ nav_order: 7
 Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 `v` prefix.
 
+## 0.17.10
+
+numcodecs 0.16.6 or later is now required. numcodecs fixed the root of
+0.17.9's security issue in its own releases in October: its `pickle` codec
+no longer decodes unless the process opts in. `adata` already refused the
+codec whatever numcodecs was installed; the new floor means every
+environment `adata` installs, and its container image, carries numcodecs'
+fix for other readers too.
+
+### Fixed
+
+- **numcodecs 0.16.6 or later is required**
+  ([#134](https://github.com/cellgeni/adata-cli/issues/134)). numcodecs
+  0.15.2, 0.16.6 and 0.17.1 refuse to decode the `pickle` codec unless
+  `NUMCODECS_ALLOW_UNSAFE_PICKLE_DECODE` is set
+  ([GHSA-jqc8-qjfv-5m6r](https://github.com/zarr-developers/numcodecs/security/advisories/GHSA-jqc8-qjfv-5m6r)).
+  The floor was 0.14, so a resolution could keep a numcodecs that runs a
+  crafted store's code in any reader, and the image shipped 0.16.5. The
+  floor is now 0.16.6, skipping 0.17.0, and the image ships 0.17.1. adata's
+  own refusal (0.17.9) holds either way: a test now runs it with numcodecs
+  told to unpickle. numcodecs' advisory has not reached GitHub's advisory
+  database, so Dependabot never flagged the old pin.
+
 ## 0.17.9
 
 A security fix: upgrade if you open Zarr stores that someone else wrote. A
