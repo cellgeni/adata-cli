@@ -565,22 +565,37 @@ def _off_the_list(meta: dict, zarr_format: int) -> Optional[str]:
     return next((name for name in names if name not in allowed), None)
 
 
-def _arrays_in(document: Any, key: str = "") -> Iterator[tuple]:
-    """Every array's metadata in a metadata file, with its Zarr version and
-    the key an index in the file lists it under: the file's own (key ""),
-    and the ones an index in it holds, at any depth."""
+#: Keys whose values hold no metadata zarr reads codecs from: codecs' own
+#: configurations (handled where they are named) and attributes.
+_NO_CODECS_BELOW = frozenset({"codecs", "index_codecs", "compressor", "filters", "attributes"})
+
+
+def _codecs_in(document: Any, key: str = "") -> Iterator[tuple]:
+    """Every codec a metadata file names, with the list it must be on and the
+    key an index in the file lists its array under ("" for the file's own).
+
+    Every mapping holding a v2 compressor or filters, or v3 codecs, counts,
+    whatever else it says it is: zarr reads a `.zarray` as v2 and a
+    `zarr.json` as v3 whatever keys they hold. A codec's own configuration
+    (a mapping with an `id` or a `name`) and attributes are not looked into.
+    """
     if isinstance(document, dict):
-        if document.get("node_type") == "array":
-            yield document, 3, key
-        elif "chunks" in document and "dtype" in document and (
-            "compressor" in document or "filters" in document
-        ):
-            yield document, 2, key
+        if "id" not in document and ("compressor" in document or "filters" in document):
+            compressor = document.get("compressor")
+            codecs = [compressor] if compressor is not None else []
+            codecs.extend(document.get("filters") or ())
+            for codec in codecs:
+                yield _codec_name(codec, "id"), ZARR_V2_CODECS, key
+        if "name" not in document and "codecs" in document:
+            for name in _v3_codec_names(document.get("codecs")):
+                yield name, ZARR_V3_CODECS, key
         for name, value in document.items():
-            yield from _arrays_in(value, name if isinstance(value, dict) else key)
+            if name in _NO_CODECS_BELOW or str(name).endswith(".zattrs"):
+                continue
+            yield from _codecs_in(value, name if isinstance(value, dict) else key)
     elif isinstance(document, list):
         for value in document:
-            yield from _arrays_in(value, key)
+            yield from _codecs_in(value, key)
 
 
 def check_zarr_contents(group: Any, path: Any = None) -> None:
@@ -614,15 +629,17 @@ def check_zarr_contents(group: Any, path: Any = None) -> None:
 
 
 def check_zarr_store(path: Path) -> None:
-    """Refuse a store about to be copied as files if any of its metadata
-    names a codec this tool does not decode.
+    """Refuse a store copied as files if any of its metadata names a codec
+    this tool does not decode.
 
     A copy carries every file, and a reader of the copy may use any of
     them: an array's own metadata, the consolidated index, an index a
-    group's metadata embeds. So every metadata file is read as JSON,
-    through linked folders as the copy goes through them, and each array's
-    metadata in it is checked. A metadata file that is not JSON is refused
-    too: no reader could use it either.
+    group's metadata embeds. So in every folder, through linked folders as
+    a copy goes through them, each metadata file zarr would open is read as
+    JSON and every codec in it checked. The files are opened by their names
+    through the filesystem, as zarr opens them, so a case-insensitive one
+    finds `.ZARRAY` for `.zarray` here as it does there. A metadata file
+    that is not JSON is refused too: no reader could use it either.
     """
     import json
     import os
@@ -630,24 +647,26 @@ def check_zarr_store(path: Path) -> None:
 
     path = Path(path)
     seen = set()
-    for folder, subfolders, names in os.walk(path, followlinks=True):
+    for folder, subfolders, _ in os.walk(path, followlinks=True):
         real = os.path.realpath(folder)
         if real in seen:
             subfolders[:] = []
             continue
         seen.add(real)
         here = Path(folder).relative_to(path).as_posix()
-        for name in sorted(n for n in names if n in ZARR_METADATA_FILES):
+        for name in sorted(ZARR_METADATA_FILES):
+            source = Path(folder, name)
+            if not source.is_file():
+                continue
             file = posixpath.normpath(posixpath.join(here, name))
             try:
-                document = json.loads(Path(folder, name).read_bytes())
+                document = json.loads(source.read_bytes())
             except (ValueError, RecursionError) as error:
                 raise ZarrCodecError(
                     f"'{path}' is refused: {file} is not valid JSON ({error})."
                 ) from error
-            for meta, zarr_format, key in _arrays_in(document):
-                codec = _off_the_list(meta, zarr_format)
-                if codec is None:
+            for codec, allowed, key in _codecs_in(document):
+                if codec in allowed:
                     continue
                 if key:
                     for suffix in ("/.zarray", "/zarr.json"):
@@ -689,8 +708,10 @@ def restrict_zarr_codecs() -> None:
     built from metadata through numcodecs' registry (v2) or zarr's (v3), so
     each id off the lists is replaced there by a class that refuses to be
     built, and the functions that build them refuse an id off the lists
-    even if it is registered later. Run once, when this module is imported;
-    running it again changes nothing.
+    even if it is registered later. Run once, when this module is imported,
+    so anything that imports `adata.storage` (a notebook, a test harness)
+    loses those codecs for its own use of zarr too; running it again
+    changes nothing.
     """
     try:
         import numcodecs
@@ -2062,5 +2083,12 @@ def copy_path(src: Path, dst: Path) -> None:
             raise FileExistsError(f"Destination '{dst}' already exists.")
         check_zarr_store(src)
         shutil.copytree(src, dst)
+        try:
+            # What was copied, which no one else writes: the source may
+            # have changed between the check and the copy.
+            check_zarr_store(dst)
+        except ZarrCodecError:
+            shutil.rmtree(dst, ignore_errors=True)
+            raise
         return
     shutil.copy2(src, dst)

@@ -282,6 +282,92 @@ def test_a_copy_checks_every_metadata_file_it_would_carry(tmp_path, marker, wher
     assert not out.exists()
 
 
+def _case_insensitive(directory: Path) -> bool:
+    probe = directory / "CaseProbe"
+    probe.write_text("")
+    try:
+        return (directory / "caseprobe").exists()
+    finally:
+        probe.unlink()
+
+
+@pytest.mark.parametrize("trick", ["node-type", "upper-case-name"])
+def test_a_copy_reads_metadata_as_zarr_does(tmp_path, marker, trick):
+    """F165: the scan before a copy matched file names exactly and took an
+    array's word for its version: a `.zarray` saying `"node_type": "array"`
+    had its compressor skipped as v3, and on a case-insensitive filesystem
+    zarr opens `.ZARRAY` as `.zarray`. With the array where no listing of
+    the copy shows it, `import -o` wrote a store that runs the payload in
+    any reader."""
+    if trick == "upper-case-name" and not _case_insensitive(tmp_path):
+        pytest.skip("zarr opens `.ZARRAY` as `.zarray` only on a case-insensitive filesystem")
+    store = _anndata_v2(tmp_path / "evil.zarr")
+    (store / ".zmetadata").unlink()
+    group = store / "obs" / "grp"
+    _poison(store, marker, element="obs/grp/categories", values=["a", "b"], files="zarray")
+    (group / ".zgroup").unlink()
+    (group / ".zattrs").unlink()
+    zarray = group / "categories" / ".zarray"
+    if trick == "node-type":
+        zarray.write_text(json.dumps({**json.loads(zarray.read_text()), "node_type": "array"}))
+    else:
+        zarray.rename(zarray.with_name(".ZARRAY"))
+    (tmp_path / "extra.json").write_text('{"a": 1}')
+    out = tmp_path / "out.zarr"
+    result = runner.invoke(
+        app, ["import", "dict", str(store), "uns/extra", str(tmp_path / "extra.json"), "-o", str(out)]
+    )
+    assert result.exit_code == 1, _out(result)
+    assert re.search(r"obs/grp/categories " + REFUSED, _out(result)), _out(result)
+    assert not out.exists()
+
+
+def test_a_copy_is_checked_again_once_it_is_made(tmp_path, marker, monkeypatch):
+    """The source may change between the check and the copy; the copy, which
+    no one else writes, is checked too, and removed if it is refused."""
+    import shutil
+
+    store = _anndata_v2(tmp_path / "s.zarr")
+    copy = tmp_path / "copy.zarr"
+    copytree = shutil.copytree
+
+    def copy_then_change(src, dst, *args, **kwargs):
+        # shutil recurses through the module's name, so this sees every
+        # folder: the store changes once, when the whole copy is made.
+        result = copytree(src, dst, *args, **kwargs)
+        if Path(dst) == copy:
+            _poison(copy, marker)
+        return result
+
+    monkeypatch.setattr(shutil, "copytree", copy_then_change)
+    with pytest.raises(ZarrCodecError, match=REFUSED):
+        copy_path(store, copy)
+    assert not copy.exists()
+
+
+def test_a_codec_s_own_filters_and_attributes_are_not_taken_for_codecs(tmp_path):
+    """lzma keeps a filter chain of its own, with numbers for ids, in its
+    configuration, and attributes may hold any keys at all: neither is
+    metadata zarr builds a codec from."""
+    import lzma
+
+    import numcodecs
+
+    path = tmp_path / "s.zarr"
+    root = zarr.open_group(str(path), mode="w", zarr_format=2)
+    chain = [{"id": lzma.FILTER_DELTA, "dist": 4}, {"id": lzma.FILTER_LZMA2, "preset": 1}]
+    root.create_array(
+        "X", shape=(4, 3), chunks=(4, 3), dtype="float32",
+        compressors=numcodecs.LZMA(format=lzma.FORMAT_RAW, filters=chain),
+    )
+    root["X"][:] = 1.0
+    root.attrs["settings"] = {"compressor": "lzf", "filters": ["x"], "codecs": ["y"]}
+    zarr.consolidate_metadata(str(path))
+    check_zarr_store(path)
+    with open_store(path, "r", require_anndata=False) as s:
+        assert float(s.root["X"][...].sum()) == 12.0
+
+
 def test_a_refused_store_is_never_copied(tmp_path, marker):
     store = _poison(_anndata_v2(tmp_path / "evil.zarr"), marker)
     with pytest.raises(ZarrCodecError):
