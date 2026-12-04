@@ -54,16 +54,19 @@ written:
   every pickle of them does, never constructed from the file's arguments;
 - every sparse matrix has its indices within its shape and an `indptr`
   that rises from 0 to its number of entries, every categorical's codes
-  lie within its categories, and every table's columns hold as many rows
-  as its index. Each is checked as soon as it is complete, before
-  anything else in the file can take it apart;
+  lie within its categories, and every table's blocks hold as many rows as
+  its index and each of its columns once. Each is checked as soon as it is
+  complete, before anything else in the file can take it apart, and is
+  given its state only in the form pandas or scipy pickles it in;
 - the few builtins a pickle may call are given only what a pickle of them
   holds (`set` a list, `range` integers), and nothing is hashed, as a
-  dict's key or a set's item, but numbers, text and tuples of them;
+  dict's key, a set's item, or a name, but numbers, text and tuples of
+  them;
 - a length the file names rather than holds, such as a `range`, a
   `RangeIndex`, or the shape of an empty array or a sparse matrix, is no
-  more than the bytes the file holds, so a small file cannot make the
-  conversion take gigabytes.
+  more than the bytes the file holds (inflated, for a gzipped pickle), and
+  is counted before anything is made for it, so a small file cannot make
+  the conversion take gigabytes.
 
 Dates and times are not read; pycisTopic's objects hold none.
 
@@ -79,12 +82,14 @@ hold exactly), repeated text as categorical. Anything else on the object is
 named in a warning and left out.
 
 A column label is the column's name in the store, and HDF5 and Zarr read a
-`/` in a name as a path: a label holding one, or an empty label, is renamed
-(`a/b` to `a_b`, `""` to `_`) with a warning, to a name no other column
-has. A sample in `path_to_fragments` is a key in the same way, but one
-holding `/`, or empty, is refused instead: cell_data's `sample_id` and the
-cell names, which end with it, name the sample as it is, and a renamed key
-would no longer match them.
+`/` in a name as a path, and `""`, `.` and `..` as the group itself or its
+parent: such a label is renamed (`a/b` to `a_b`, `""` to `_`) with a
+warning, to a name no other column has. A sample in `path_to_fragments` is
+a key in the same way, but one like that is refused instead: cell_data's
+`sample_id` and the cell names, which end with it, name the sample as it
+is, and a renamed key would no longer match them. Names are read from a
+list, an array, an index or a Series of them; cell or feature names given
+as anything else, such as a table, are refused.
 
 ## Memory
 

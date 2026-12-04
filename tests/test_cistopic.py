@@ -505,6 +505,36 @@ def test_a_pickle_saved_by_pandas_3_converts_with_its_text(tmp_path):
         assert got.uns["pycistopic"]["path_to_fragments"] == {"s0": "/data/s0.tsv.gz", "s1": "/data/s1.tsv.gz"}
 
 
+@pytest.mark.parametrize("kind", ["object", "imputed"])
+@pytest.mark.parametrize("names", ["frame", "two-d"])
+def test_names_that_list_otherwise_than_they_count_are_refused(tmp_path, kind, names):
+    """Found in review: names were counted with `len` and listed with
+    `list`, which differ for a frame (its rows, its column labels): a 3 x 4
+    fragment matrix with a 4 x 2 frame for its cell names converted, with
+    exit 0, to an X anndata read as 2 x 3, two cells dropped. Names must be
+    a list, a 1-d array, an index or a Series of them."""
+    classes = _pycistopic_classes()
+    with pd.option_context("future.infer_string", False):
+        given = (pd.DataFrame(np.zeros((4, 2)), columns=["x", "y"]) if names == "frame"
+                 else np.array([[f"c{i}"] for i in range(4)], dtype=object))
+    if kind == "object":
+        obj = classes["CistopicObject"]()
+        obj.fragment_matrix = sparse.csc_matrix(np.arange(1, 13, dtype=np.int32).reshape(3, 4))
+        obj.region_names = ["r0", "r1", "r2"]
+    else:
+        obj = classes["CistopicImputedFeatures"]()
+        obj.mtx = np.ones((3, 4), dtype=np.float32)
+        obj.feature_names = ["g0", "g1", "g2"]
+    obj.cell_names = given
+    path = tmp_path / "obj.pkl"
+    path.write_bytes(pickle.dumps(obj, protocol=4))
+    out = tmp_path / "out.h5ad"
+    result = _convert(path, "-o", out)
+    assert result.exit_code == 1, _out(result)
+    assert f"its cell_names is a {type(given).__name__}, not a list of names" in _out(result)
+    assert not out.exists()
+
+
 def test_names_the_pickle_does_not_hold_are_refused_before_they_are_listed(tmp_path):
     """F180, in the converter: cell names given as a `range` of 10**7 and a
     fragment matrix of 1 x 10**7 with no entries, in a pickle of a few

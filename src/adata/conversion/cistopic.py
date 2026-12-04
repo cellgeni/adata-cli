@@ -226,11 +226,16 @@ def _names(values: Any) -> List[str]:
 
 def _count(values: Any, what: str, name: str) -> int:
     """How many names `values` holds, counted without listing them: they
-    are compared with the matrix before anything is made of them."""
-    try:
+    are compared with the matrix before anything is made of them. Only a
+    sequence of names lists as many as it counts: a frame's length is its
+    rows, but listing it gives its columns."""
+    import pandas as pd
+
+    if isinstance(values, (list, tuple, range, pd.Index, pd.Series)) or (
+        isinstance(values, np.ndarray) and values.ndim == 1
+    ):
         return len(values)
-    except TypeError:
-        raise ValueError(f"{name}: its {what} is a {type(values).__name__}, not a list of names.") from None
+    raise ValueError(f"{name}: its {what} is a {type(values).__name__}, not a list of names.")
 
 
 def _check_samples(fragments: Any, name: str) -> None:

@@ -22,8 +22,9 @@ written as anndata's writer would write it:
 
 A column is written under its label, but for one that HDF5 and Zarr cannot
 hold as a name: holding `/`, which they read as a path (`/var` would land at
-the store's root), or empty. Such a label is renamed, `/` to `_`, with a
-warning, as `convert` renames a loom's fields.
+the store's root), or `""`, `.` or `..`, which name the group itself or its
+parent. Such a label is renamed (`/` to `_`, `""` to `_`) with a warning,
+as `convert` renames a loom's fields.
 """
 
 from __future__ import annotations
@@ -61,6 +62,11 @@ def write_frame(
     names the frame in warnings (`obs`, `uns/pycistopic/metrics`).
     """
     warnings = warnings if warnings is not None else []
+    if df.attrs:
+        # pandas deep-copies a frame's attrs into each column taken from it,
+        # which would cost attrs once per column; nothing here reads them.
+        df = df.copy(deep=False)
+        df.attrs = {}
     labels = [str(v) for v in (df.index if index is None else index)]
     group = write_dataframe_header(parent, name, labels, [])
     written = []
@@ -98,7 +104,7 @@ def _column_keys(labels: List[str], warnings: List[str], what: str) -> List[Opti
     if renamed:
         warnings.append(
             f"Renamed in {what}: {', '.join(renamed)} -- HDF5 and Zarr read '/' in a name "
-            "as a path, and hold no empty name."
+            "as a path, and '', '.' and '..' as the group itself or its parent."
         )
     return keys
 
@@ -137,21 +143,27 @@ def write_column(
         return True
     if dtype.kind in "OSU" or isinstance(dtype, pd.StringDtype):
         inferred = pd.api.types.infer_dtype(column, skipna=True)
+        told = False
         if inferred in ("integer", "floating", "mixed-integer-float", "decimal"):
-            values = pd.to_numeric(column, errors="coerce")
-            if inferred == "integer" and values.dtype.kind in "iu":
-                # int64, or uint64 for integers past it: as pandas reads them.
-                write_dense(parent, name, values.to_numpy())
+            try:
+                values = pd.to_numeric(column, errors="coerce")
+            except (OverflowError, ValueError):  # an integer past what any float holds
+                warnings.append(f"{what} holds integers past what a float holds; written as text.")
+                told = True
+            else:
+                if inferred == "integer" and values.dtype.kind in "iu":
+                    # int64, or uint64 for integers past it: as pandas reads them.
+                    write_dense(parent, name, values.to_numpy())
+                    return True
+                floats = values.to_numpy(dtype=np.float64)
+                if inferred in ("integer", "mixed-integer-float") and _rounded(column, floats):
+                    warnings.append(f"{what} holds integers no float holds exactly; written as floats, rounded.")
+                write_dense(parent, name, floats)
                 return True
-            floats = values.to_numpy(dtype=np.float64)
-            if inferred in ("integer", "mixed-integer-float") and _rounded(column, floats):
-                warnings.append(f"{what} holds integers no float holds exactly; written as floats, rounded.")
-            write_dense(parent, name, floats)
-            return True
         if inferred == "boolean" and not column.isna().any():
             write_dense(parent, name, column.to_numpy(dtype=bool))
             return True
-        if categorize and inferred not in ("string", "empty", "unicode", "bytes"):
+        if categorize and not told and inferred not in ("string", "empty", "unicode", "bytes"):
             # In obs and var a column of mixed values is worth a word; in a
             # table of parameters ("lda", 15, True) it is what is expected.
             warnings.append(f"{what} holds {inferred} values; written as text.")

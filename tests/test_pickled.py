@@ -642,10 +642,11 @@ def test_a_builtin_a_pickle_may_call_is_given_only_what_its_pickle_holds(tmp_pat
 
 
 def test_a_frame_naming_columns_its_blocks_do_not_hold_is_refused_before_pandas_makes_room(tmp_path):
-    """F180: a 559-byte pickle of a frame naming a RangeIndex of 2e7
-    columns and no blocks had pandas build its map of the 2e7 columns, and
-    the check list them, before refusing it: 373 MiB, and an OOM kill at
-    1e10. The blocks' columns are counted against those named first."""
+    """F180: a pickle of a few hundred bytes, a frame naming a RangeIndex
+    of 2e7 columns and no blocks, had pandas build its map of the 2e7
+    columns, and the check list them, before it was refused: hundreds of
+    MiB, and at 1e10 columns a kill for memory rather than a refusal. The
+    blocks' columns are counted against those named first."""
     from pandas.core.internals.managers import BlockManager
 
     from tests.perf_counters import count_allocations
@@ -695,6 +696,93 @@ def test_a_length_the_pickle_names_is_held_to_the_bytes_it_holds(tmp_path, value
     for gigabytes. A range, an index, an empty array's or a sparse
     matrix's shape is no longer than the bytes the pickle holds."""
     _refused(_load_isolated(_write(tmp_path / "named.pkl", value)), phrase, "more than the")
+
+
+def _peak_refusing(path: Path) -> int:
+    """The most Python and numpy hold at once while `path` is refused here."""
+    from tests.perf_counters import count_allocations
+
+    with count_allocations() as peak:
+        with pytest.raises(pickled.RefusedPickle):
+            pickled.load(path)
+    return peak[0]
+
+
+def test_an_arrow_array_naming_more_values_than_its_offsets_is_refused_before_room_is_made(tmp_path):
+    """F180 in F179's decoder, found in review: an Arrow string array of 2e8
+    values and no buffers, a pickle of about a hundred bytes, had room made
+    for its values (1.5 GB) before its offsets were found missing. The
+    offsets are counted first."""
+    path = _bytes(tmp_path / "text.pkl", _dumps(_arrow("string", 2 * 10**8, 0, 0, [None, None, None])))
+    _refused(_load_isolated(path), "too few offsets")
+    assert _peak_refusing(path) < 1 << 20
+
+
+@pytest.mark.parametrize("key, value, phrase", [
+    ("name", "dtype", "name of CategoricalDtype"),
+    ("attrs", "pairs", "attrs of list"),
+    ("attrs", "keyed", "CategoricalDtype as a key of a dict"),
+], ids=["name", "attrs-pairs", "attrs-key"])
+def test_what_pandas_hashes_as_it_sets_a_frames_state_is_pythons_own(tmp_path, key, value, phrase):
+    """F174 and F180, found in review: pandas sets a Series' name and a
+    frame's attrs through their setters, which hash the name and attrs'
+    keys; a name, or a key, that was a CategoricalDtype over a RangeIndex
+    of 1e8 had pandas list the 1e8 categories (2 GB) before the length was
+    refused at the end of the file. Both must be Python's own values."""
+    dtype = _New(pd.CategoricalDtype, {"categories": pd.RangeIndex(10**8), "ordered": False})
+    with pd.option_context("future.infer_string", False):
+        state = dict(pd.Series([1.0, 2.0]).__getstate__())
+    state[key] = {"dtype": dtype, "pairs": [(dtype, 1)], "keyed": {dtype: 1}}[value]
+    path = _write(tmp_path / "series.pkl", _New(pd.Series, state))
+    _refused(_load_isolated(path), phrase)
+    assert _peak_refusing(path) < 1 << 20
+
+
+@pytest.mark.parametrize("locs, phrase", [
+    (slice(0, 10**8, 1), "a block of shape (1, 1) for 100,000,000 columns of 1 rows"),
+    (np.array([10**7]), "do not hold each of its 1 columns once"),
+    (np.array([-(10**7)]), "do not hold each of its 1 columns once"),
+    (slice(5, 6, 1), "do not hold each of its 1 columns once"),
+], ids=["wide", "far", "negative", "past-the-end"])
+def test_a_pandas_15_manager_state_is_checked_as_a_built_one_before_pandas_builds_it(tmp_path, locs, phrase):
+    """F174 and F180, found in review: pandas 1.5's state of a manager was
+    checked for its count of columns alone before pandas built from it,
+    and pandas makes room for each column named and writes at each column
+    a block is placed at. A one-row frame naming 1e8 columns, its one
+    value placed at all of them, took 1.6 GB before it was refused, and a
+    block placed outside the columns met pandas' own bounds check, an
+    error, rather than a refusal. The state is checked as a built manager
+    is, before pandas builds anything."""
+    from pandas._libs.internals import BlockPlacement
+    from pandas.core.internals.managers import BlockManager
+
+    with pd.option_context("future.infer_string", False):
+        rows = pd.Index(["a"])
+    columns = pd.RangeIndex(len(BlockPlacement(locs)))
+    state = _manager_state(columns, rows, [(np.ones((1, 1)), locs)])
+    path = _write(tmp_path / "frame.pkl", _frame_of(_New(BlockManager, state)))
+    _refused(_load_isolated(path), phrase)
+    assert _peak_refusing(path) < 1 << 20
+
+
+def test_frames_sharing_a_manager_check_it_once(tmp_path, monkeypatch):
+    """Found in review: each frame checked its manager in full, so a pickle
+    of 400 frames over one manager of 1e6 columns took ten times as long
+    as pickle's own reading. A manager is checked once, however many
+    frames share it; pandas, the oracle, reads the frames equal."""
+    with pd.option_context("future.infer_string", False):
+        frame = pd.DataFrame(np.arange(50.0).reshape(1, 50))
+    frames = [_New(pd.DataFrame, dict(frame.__getstate__())) for _ in range(20)]
+    data = _dumps(frames)
+    calls = []
+    real = pickled._check_manager
+    monkeypatch.setattr(pickled, "_check_manager", lambda *args: calls.append(1) or real(*args))
+    got = pickled.load(_bytes(tmp_path / "frames.pkl", data))
+    assert len(calls) == 1
+    truth = pickle.loads(data)
+    assert len(got) == 20 and all(f._mgr is got[0]._mgr for f in got)
+    for mine, theirs in zip(got, truth):
+        pd.testing.assert_frame_equal(mine, theirs)
 
 
 def test_an_array_of_items_of_no_size_is_refused(tmp_path):
@@ -778,7 +866,30 @@ def _check_cases():
         # pandas
         "index-state": (_Crafted(copyreg._reconstructor, (pd.Index, object, None), {"_data": np.array([1])}),
                         "sets the state of a pandas Index"),
-        "dtype-state": (_New(pd.Int64Dtype, {"_cache": {}, "type": 1}), "gives a pandas Int64Dtype the state"),
+        "dtype-state": (_New(pd.Int64Dtype, {"_cache": {}, "type": 1}), "gives a Int64Dtype type"),
+        "masked-dtype-state-list": (_New(pd.Int64Dtype, [1]), "gives a Int64Dtype the state list"),
+        "frame-state-ordered": (_New(pd.DataFrame, OrderedDict(_mgr=None)), "gives a DataFrame the state OrderedDict"),
+        "frame-flags": (_New(pd.DataFrame, {"_flags": {"allows_duplicate_labels": True, "x": 1}}), "_flags of dict"),
+        "frame-metadata": (_New(pd.DataFrame, {"_metadata": ["_mgr"]}), "_metadata of list"),
+        "frame-typ": (_New(pd.DataFrame, {"_typ": 1}), "_typ of int"),
+        "masked-slots": (_New(pd.arrays.IntegerArray, ({"_data": np.array([1]), "_mask": np.array([False])},
+                                                       {"_dtype": pd.CategoricalDtype([1.5])})),
+                         "gives a IntegerArray the state tuple"),
+        "masked-missing": (_New(pd.arrays.IntegerArray, {"_data": np.array([1])}), "gives a IntegerArray no _mask"),
+        "masked-dtype": (_New(pd.arrays.IntegerArray, {"_data": np.array([1]), "_mask": np.array([False]),
+                                                       "_dtype": pd.CategoricalDtype([1.5])}), "the dtype CategoricalDtype"),
+        "masked-readonly": (_New(pd.arrays.IntegerArray, {"_data": np.array([1]), "_mask": np.array([False]),
+                                                          "_readonly": "no"}), "a _readonly of str"),
+        "masked-values": (_New(pd.arrays.BooleanArray, {"_data": np.array([1.5]), "_mask": np.array([False]),
+                                                        "_dtype": pd.BooleanDtype()}), "float64 values for its dtype"),
+        "categorical-attributes": (
+            _Crafted(backed, (pd.Categorical, checksum, (pd.CategoricalDtype([1.5]), np.array([0], dtype=np.int8),
+                                                         {"isna": 1}))), "gives a Categorical isna"),
+        "categorical-dict-state": (_Crafted(backed, (pd.Categorical, checksum, None),
+                                            {"_codes": np.array([0], dtype=np.int8)}),
+                                   "gives a Categorical the state dict"),
+        "string-dtype-missing": (_New(pd.StringDtype, {"storage": "python", "_na_value": 0.0}),
+                                 "other than Python text missing values as NA or NaN"),
         "categories-array": (_New(pd.CategoricalDtype, {"categories": np.array([1.5]), "ordered": False}),
                              "the categories ndarray"),
         "categories-order": (_New(pd.CategoricalDtype, {"categories": None, "ordered": "yes"}), "the order str"),
@@ -810,8 +921,13 @@ def _check_cases():
                               "other than blocks and two indexes"),
         "manager-columns": (_Crafted(BlockManager, ((block(np.ones((1, 2))),), [pd.RangeIndex(2), pd.RangeIndex(2)])),
                             "do not hold each of its 2 columns once"),
-        "manager-state": (_New(BlockManager, ([], [], [], {"0.14.1": {"axes": "x", "blocks": []}})),
-                          "a state without its axes and blocks"),
+        "manager-state-axes": (_New(BlockManager, ([], [], [], {"0.14.1": {"axes": "x", "blocks": []}})),
+                               "axes that are not indexes"),
+        "manager-state-blocks": (_New(BlockManager, ([], [], [], {"0.14.1": {"axes": [], "blocks": "x"}})),
+                                 "a state without its axes and blocks"),
+        "manager-state-axes-count": (_New(BlockManager, _manager_state(pd.RangeIndex(1), pd.RangeIndex(1), [])[:3]
+                                          + ({"0.14.1": {"axes": [pd.RangeIndex(1)], "blocks": []}},)),
+                                     "1 axes and 0 blocks"),
         "manager-state-block": (_New(BlockManager, _manager_state(pd.RangeIndex(1), pd.RangeIndex(1),
                                                                   [([1.0], slice(0, 1, 1))])), "a block of list"),
         "frame-of-a-series-manager": (
@@ -890,7 +1006,12 @@ def test_a_string_dtype_as_pandas_before_2_3_pickled_it_holds_python_text(tmp_pa
     """pandas before 2.3 pickled a StringDtype as its storage, or built it
     from that. Text is held in Python strings here, Arrow's too, so the
     storage read is Python's; missing values stay what the storage named
-    misses them as (`pyarrow_numpy`, pandas 2.2's, as NaN)."""
+    misses them as (`pyarrow_numpy`, pandas 2.2's, as NaN), where this
+    pandas has text missing as NaN (2.3 and later)."""
+    try:
+        pd.StringDtype("python", na_value=np.nan)
+    except TypeError:  # pragma: no cover - pandas before 2.3, as the floors job has it
+        na_value = "NA"
     got = pickled.load(_write(tmp_path / "dtype.pkl", crafted()))
     assert got.storage == "python"
     assert (got.na_value is pd.NA) if na_value == "NA" else (isinstance(got.na_value, float) and np.isnan(got.na_value))
@@ -1030,9 +1151,10 @@ def test_a_text_array_whose_dtype_is_not_pythons_text_is_refused(tmp_path):
 def test_sniffing_reads_only_the_head_of_a_file(tmp_path, monkeypatch, gz):
     """F177: format detection sniffs every input for a pickle, text tables
     too, and pickletools read a table whose header starts "Barcode" as the
-    opcode BINBYTES with "arco", 1.87 GB, as its length (the oracle below):
-    173 MiB of a 1.2 MB gzipped table was inflated only to decide it was
-    not a pickle. Sniffing reads `SNIFF_BYTES` at most, whatever the file."""
+    opcode BINBYTES with "arco", 1.87 GB, as its length (the oracle below),
+    so it read on into the table, a gzipped one inflated, only to decide it
+    was not a pickle. Sniffing reads `SNIFF_BYTES` at most, whatever the
+    file."""
     import gzip
     import struct
     from contextlib import contextmanager

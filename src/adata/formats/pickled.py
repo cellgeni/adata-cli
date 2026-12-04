@@ -25,18 +25,24 @@ are given is checked too, before numpy, scipy or pandas act on it:
   blocks fill its rows and hold each column once. scipy's and pandas'
   compiled code indexes with all of these unchecked, and a pickle can hand
   an object to something that iterates or hashes it before the file ends;
+* each class's state takes only the form pandas (1.5 to 3) or scipy
+  pickles it in, its values of the kinds they hold there, checked before
+  pandas builds from it: a frame's name and attrs, which pandas' setters
+  hash, a manager's blocks, against its axes, before pandas makes room for
+  each column and writes at each one a block names;
 * the builtins that take what they are given apart are given only what a
   pickle of them holds: `set` and `frozenset` a list, `OrderedDict` a list
   of pairs, `slice`, `range` and `complex` numbers; and nothing is hashed
-  (a dict's keys, a set's items, an index's name) but Python's and numpy's
-  own values, so no pandas code runs to hash one;
+  (a dict's keys, a set's items, a name) but Python's and numpy's own
+  values, so no pandas code runs to hash one;
 * containers are filled only through `dict`, `list` and `set`, never by
   writing into an array that has been checked;
 * a length the file names rather than holds (a `range`, a `RangeIndex`, an
   empty array's or a sparse matrix's shape) is at most the bytes the file
-  holds, and a frame's columns are counted before pandas makes room for
-  them, so a pickle of a few hundred bytes cannot make the reader, or the
-  conversion after it, allocate gigabytes.
+  holds (inflated, if gzipped), and anything made for a length (pandas'
+  map of a frame's columns, Arrow text's values) is made only once it is
+  counted against what holds it, so a pickle of a few hundred bytes cannot
+  make the reader, or the conversion after it, allocate gigabytes.
 
 That keeps a crafted file from corrupting memory or reading files through
 what it names, but it is still parsed by numpy, scipy and pandas: a pickle
@@ -428,59 +434,52 @@ def _is_frame_or_series(value: Any) -> bool:
     return isinstance(value, (pd.DataFrame, pd.Series))
 
 
-def _placement_length(locs: Any) -> int:
-    """How many columns a block's placement names: a slice (of integers, as
-    a pickle can build one) or an array of integers, counted from the
-    slice's bounds or the array held, so never by listing what a slice
+def _placement(locs: Any) -> Any:
+    """A block's placement as pandas holds it: from a slice (of integers, as
+    a pickle can build one) or an array of integers. Its length comes from
+    the slice's bounds or the array held, never by listing what a slice
     names."""
     from pandas._libs.internals import BlockPlacement
 
     if isinstance(locs, BlockPlacement):
-        return len(locs)
+        return locs
     if type(locs) is not slice and not (type(locs) is np.ndarray and locs.ndim == 1 and locs.dtype.kind in "iu"):
         raise _refuse(f"places a block at {type(locs).__name__}")
     try:
-        return len(BlockPlacement(locs))
+        return BlockPlacement(locs)
     except (TypeError, ValueError, OverflowError) as exc:
         raise _refuse(f"places a block at {locs!r} ({exc})") from None
 
 
-def _check_manager(manager: Any, what: str, held: int) -> None:
-    """A DataFrame's or Series' blocks fill its axes: each block as many
-    rows as the index, and between them every column once. pandas checks
-    neither when it unpickles a frame, and indexes the blocks by the axes.
+def _check_blocks(blocks: Any, axes: Any, single: bool, what: str, held: int) -> None:
+    """A frame's or Series' blocks, (values, placement) pairs, against its
+    axes: each block as many rows as the index and as many columns as it
+    is placed at, and between them every column once. pandas checks none
+    of it when it unpickles a frame, and indexes the blocks by the axes.
 
-    The columns are counted before they are listed: blocks hold as many
-    columns as their data, except when there are no rows, and then the
-    columns a frame names may number no more than the `held` bytes."""
+    The columns are listed only once they are counted: blocks hold as many
+    columns as their data, but for a frame of no rows, whose columns may
+    number no more than the `held` bytes."""
     import pandas as pd
     from pandas.api.extensions import ExtensionArray
-    from pandas.core.internals.managers import SingleBlockManager
 
-    axes, blocks = getattr(manager, "axes", None), getattr(manager, "blocks", None)
-    if type(axes) is not list or not all(isinstance(axis, pd.Index) for axis in axes) or type(blocks) is not tuple:
-        raise _refuse(f"gives {what} a manager without its axes and blocks")
-    single = isinstance(manager, SingleBlockManager)
+    if type(axes) is not list or not all(isinstance(axis, pd.Index) for axis in axes):
+        raise _refuse(f"gives {what} axes that are not indexes")
     if len(axes) != (1 if single else 2) or (single and len(blocks) != 1):
         raise _refuse(f"gives {what} {len(axes)} axes and {len(blocks)} blocks")
     n_rows = len(axes[-1])
     placed = 0
-    for block in blocks:
-        values = getattr(block, "values", None)
+    for values, locs in blocks:
         if not (type(values) is np.ndarray or isinstance(values, ExtensionArray)):
             raise _refuse(f"gives {what} a block of {type(values).__name__}")
+        n_locs = len(locs)
         if single:
-            if block.ndim != 1 or values.shape != (n_rows,):
+            if values.shape != (n_rows,):
                 raise _refuse(f"gives {what} {values.shape} values for {n_rows:,} rows")
             continue
-        n_locs = _placement_length(block.mgr_locs)
-        fits = values.shape == (n_locs, n_rows) or (
-            values.ndim == 1 and n_locs == 1 and values.shape[0] == n_rows
-        )
-        if block.ndim != 2 or not fits:
+        if not (values.shape == (n_locs, n_rows) or (values.ndim == 1 and n_locs == 1 and values.shape[0] == n_rows)):
             raise _refuse(
-                f"gives {what} a block of shape {values.shape} for {n_locs:,} columns "
-                f"of {n_rows:,} rows"
+                f"gives {what} a block of shape {values.shape} for {n_locs:,} columns of {n_rows:,} rows"
             )
         placed += n_locs
     if single:
@@ -491,30 +490,65 @@ def _check_manager(manager: Any, what: str, held: int) -> None:
     if not n_rows and n_columns > held:
         raise _refuse(f"gives {what} {n_columns:,} columns of no rows, more than the {held:,} bytes it holds")
     columns = (
-        np.sort(np.concatenate([np.asarray(block.mgr_locs.as_array, dtype=np.int64) for block in blocks]))
+        np.sort(np.concatenate([np.asarray(locs.as_array, dtype=np.int64) for _, locs in blocks]))
         if blocks else np.zeros(0, dtype=np.int64)
     )
     if not np.array_equal(columns, np.arange(n_columns)):
         raise _refuse(f"gives {what} blocks that do not hold each of its {n_columns:,} columns once")
 
 
+def _check_manager(manager: Any, what: str, held: int) -> None:
+    """A built manager: its blocks of its own number of dimensions, and
+    filling its axes (`_check_blocks`)."""
+    from pandas.core.internals.blocks import Block
+    from pandas.core.internals.managers import SingleBlockManager
+
+    axes, blocks = getattr(manager, "axes", None), getattr(manager, "blocks", None)
+    single = isinstance(manager, SingleBlockManager)
+    if type(blocks) is not tuple or not all(isinstance(b, Block) and b.ndim == (1 if single else 2) for b in blocks):
+        raise _refuse(f"gives {what} a manager without its blocks")
+    _check_blocks([(block.values, block.mgr_locs) for block in blocks], axes, single, what, held)
+
+
+def _state_dict(name: str, state: Any, keys: Iterable[str], required: Iterable[str] = ()) -> Dict[str, Any]:
+    """A state that is a dict of `keys` (`required` among them), as pandas
+    pickles the class, without its `_cache`: what pandas worked out from
+    the rest once the object was used (a dtype's numpy dtype), pickled with
+    it, and dropped here for pandas to work out again from what is checked.
+    A view's `_readonly` flag (pandas 3) must be a flag."""
+    what = f"a {name}"
+    if type(state) is not dict:
+        raise _refuse(f"gives {what} the state {type(state).__name__}")
+    unknown = sorted(map(str, set(state) - set(keys) - {"_cache"}))
+    if unknown:
+        raise _refuse(f"gives {what} {', '.join(unknown)}")
+    missing = sorted(set(required) - set(state))
+    if missing:
+        raise _refuse(f"gives {what} no {', '.join(missing)}")
+    if not isinstance(state.get("_readonly", False), (bool, np.bool_)):
+        raise _refuse(f"gives {what} a _readonly of {type(state['_readonly']).__name__}")
+    return {k: v for k, v in state.items() if k != "_cache"}
+
+
+def _backed_state(name: str, state: Any) -> tuple:
+    """A Categorical's or a StringArray's state as pandas pickles it: its
+    dtype and values, and before pandas 3 a dict of its attributes, which
+    pandas sets on it as they stand: empty, or a view's read-only flag."""
+    if type(state) is not tuple or len(state) not in (2, 3):
+        raise _refuse(f"gives a {name} the state {type(state).__name__}")
+    if len(state) == 2:
+        return state
+    return state[0], state[1], _state_dict(name, state[2], {"_readonly"})
+
+
 def _check_pandas(value: Any, held: int) -> None:
-    """pandas objects whose integer codes and blocks its compiled code
-    indexes with unchecked: within what they index. `held` is the bytes
-    the pickle has given so far."""
+    """pandas objects whose integer codes its compiled code indexes with
+    unchecked: within what they index. Frames and their managers are
+    checked by the unpickler, once each."""
     import pandas as pd
     from pandas.core.arrays.masked import BaseMaskedArray
-    from pandas.core.internals.managers import BlockManager, SingleBlockManager
 
-    if _is_frame_or_series(value):
-        manager = vars(value).get("_mgr")
-        kind = SingleBlockManager if isinstance(value, pd.Series) else BlockManager
-        if type(manager) is not kind:
-            raise _refuse(f"gives a {type(value).__name__} a {type(manager).__name__} for its data")
-        _check_manager(manager, f"a {type(value).__name__}", held)
-    elif type(value) in (BlockManager, SingleBlockManager):
-        _check_manager(value, f"a {type(value).__name__}", held)
-    elif isinstance(value, pd.Categorical):
+    if isinstance(value, pd.Categorical):
         what = "a Categorical"
         codes, dtype = value._ndarray, value._dtype
         categories = getattr(dtype, "_categories", None) if isinstance(dtype, pd.CategoricalDtype) else None
@@ -542,12 +576,21 @@ def _check_pandas(value: Any, held: int) -> None:
         if (type(data) is not np.ndarray or type(mask) is not np.ndarray
                 or mask.dtype != np.bool_ or data.shape != mask.shape):
             raise _refuse(f"gives a {type(value).__name__} a mask that does not match its values")
+        if getattr(value.dtype, "numpy_dtype", None) != data.dtype:
+            raise _refuse(f"gives a {type(value).__name__} {data.dtype} values for its dtype {value.dtype}")
     elif isinstance(value, pd.arrays.StringArray):
         values = value._ndarray
         if type(values) is not np.ndarray or values.ndim != 1 or values.dtype != object:
             raise _refuse("gives a StringArray values that are not text")
-        if not isinstance(value._dtype, pd.StringDtype) or getattr(value._dtype, "storage", None) != "python":
-            raise _refuse(f"gives a StringArray the dtype {value._dtype!r}")
+        if not isinstance(value._dtype, pd.StringDtype):
+            raise _refuse(f"gives a StringArray the dtype {type(value._dtype).__name__}")
+    if isinstance(value, pd.StringDtype) or isinstance(getattr(value, "_dtype", None), pd.StringDtype):
+        dtype = value if isinstance(value, pd.StringDtype) else value._dtype
+        missing = getattr(dtype, "na_value", None)
+        if getattr(dtype, "storage", None) != "python" or not (
+            missing is pd.NA or (isinstance(missing, float) and np.isnan(missing))
+        ):
+            raise _refuse("gives a StringDtype other than Python text missing values as NA or NaN")
 
 
 class _Counted:
@@ -593,6 +636,8 @@ class _Unpickler(pickle._Unpickler):
         #: The longest length the pickle names without holding the data
         #: for it, and what names it.
         self._named: Tuple[int, str] = (0, "")
+        #: Managers checked, by identity: frames that share one check it once.
+        self._managers: Dict[int, Any] = {}
 
     def load(self) -> Any:
         value = super().load()
@@ -685,12 +730,27 @@ class _Unpickler(pickle._Unpickler):
 
     def _check(self, obj: Any) -> None:
         """A scipy or pandas object, complete: checked before anything can
-        hold it."""
+        hold it. A frame's manager is checked once, however many frames
+        share it."""
         if type(obj).__module__.startswith("scipy"):
             check_sparse(obj)
             self._names_length(max(obj._shape), f"a scipy {type(obj).__name__} of shape {obj._shape}")
-        else:
-            _check_pandas(obj, self._source.count)
+            return
+        import pandas as pd
+        from pandas.core.internals.managers import BlockManager, SingleBlockManager
+
+        manager = obj
+        if _is_frame_or_series(obj):
+            manager = vars(obj).get("_mgr")
+            kind = SingleBlockManager if isinstance(obj, pd.Series) else BlockManager
+            if type(manager) is not kind:
+                raise _refuse(f"gives a {type(obj).__name__} a {type(manager).__name__} for its data")
+        if type(manager) in (BlockManager, SingleBlockManager):
+            if self._managers.get(id(manager)) is not manager:
+                _check_manager(manager, f"a {type(obj).__name__}", self._source.count)
+                self._managers[id(manager)] = manager
+            return
+        _check_pandas(obj, self._source.count)
 
     def _held(self, items: Iterable[Any], by: str) -> None:
         """Refuse an object handed on before it has its state: what it is
@@ -783,7 +843,7 @@ class _Unpickler(pickle._Unpickler):
 
         what = f"a {func.__name__}"
         if func is BlockPlacement:
-            _placement_length(args[0])
+            _placement(args[0])
         elif func is SingleBlockManager:
             if len(args) != 2 or not isinstance(args[0], Block) or not isinstance(args[1], pd.Index):
                 raise _refuse(f"builds {what} from {', '.join(type(a).__name__ for a in args)}")
@@ -793,7 +853,7 @@ class _Unpickler(pickle._Unpickler):
                     or type(axes) is not list or len(axes) != 2
                     or not all(isinstance(a, pd.Index) for a in axes)):
                 raise _refuse(f"builds {what} from something other than blocks and two indexes")
-            if sum(_placement_length(block.mgr_locs) for block in blocks) != len(axes[0]):
+            if sum(len(_placement(block.mgr_locs)) for block in blocks) != len(axes[0]):
                 raise _refuse(f"gives {what} blocks that do not hold each of its {len(axes[0]):,} columns once")
 
     def _block_arguments(self, args: tuple) -> None:
@@ -808,7 +868,7 @@ class _Unpickler(pickle._Unpickler):
             _is_integer(ndim) and ndim in (1, 2)
         ):
             raise _refuse(f"builds a pandas block from {described}")
-        _placement_length(locs)
+        _placement(locs)
 
     def load_reduce(self) -> None:
         stack = self.stack
@@ -876,84 +936,99 @@ class _Unpickler(pickle._Unpickler):
     dispatch[pickle.BUILD[0]] = load_build
 
     def _build_pandas(self, inst: Any, state: Any) -> None:
-        """A pandas object's state: what pandas pickles it with, checked
-        before pandas builds from it where pandas would act on it, and the
-        object checked once built."""
+        """A pandas object's state, in the form pandas pickles its class
+        with (pandas 1.5 to 3), checked before pandas builds from it, and the
+        object checked once built. No other pandas object is given a state
+        by a pickle: an index is rebuilt from `_new_Index`'s keys, a block by
+        `_unpickle_block`."""
         import pandas as pd
-        from pandas.api.extensions import ExtensionDtype
+        from pandas.core.arrays.masked import BaseMaskedArray
+        from pandas.core.dtypes.dtypes import BaseMaskedDtype
         from pandas.core.internals.managers import BlockManager, SingleBlockManager
 
-        if isinstance(inst, pd.Index):
-            # An index is rebuilt from `_new_Index`'s keys alone: a pickle
-            # never gives one a state.
-            raise _refuse(f"sets the state of a pandas {type(inst).__name__}")
         if _is_frame_or_series(inst):
-            if type(state) is dict:
-                unknown = sorted(map(str, set(state) - _FRAME_STATE))
-                if unknown:
-                    raise _refuse(f"gives a {type(inst).__name__} {', '.join(unknown)}")
-        elif type(state) is dict and "_cache" in state:
-            # What pandas worked out from the rest (an array's dtype, a
-            # dtype's numpy dtype), pickled with it once used: dropped, for
-            # pandas to work out again from what is checked.
-            state = {k: v for k, v in state.items() if k != "_cache"}
-        if type(inst) in (BlockManager, SingleBlockManager):
+            self._check_frame_state(inst, state)
+            inst.__setstate__(state)
+        elif type(inst) in (BlockManager, SingleBlockManager):
             self._check_manager_state(inst, state)
-        elif isinstance(inst, ExtensionDtype) and not isinstance(inst, (pd.CategoricalDtype, pd.StringDtype)):
-            # `Int64Dtype` and the like are complete when created; a pickle
-            # gives one at most its cache.
-            if state:
-                raise _refuse(f"gives a pandas {type(inst).__name__} the state {state!r}")
-            self._check(inst)
-            return
-        elif isinstance(inst, pd.StringDtype) and type(state) is dict:
-            # pandas before 2.3 pickled a StringDtype as its storage; text is
-            # held in Python strings here, Arrow's too.
-            if state.get("storage") == "pyarrow_numpy":
-                state = {**state, "storage": "python", "_na_value": np.nan}
-            elif state.get("storage") == "pyarrow":
-                state = {**state, "storage": "python"}
-        if isinstance(inst, pd.arrays.StringArray) and type(state) is dict and isinstance(
+            inst.__setstate__(state)
+        elif isinstance(inst, pd.arrays.StringArray) and type(state) is dict and isinstance(
             state.get("_pa_array", state.get("_data")), _ArrowText
         ):
             inst.__setstate__(self._from_arrow(state))
+        elif isinstance(inst, (pd.Categorical, pd.arrays.StringArray)):
+            inst.__setstate__(_backed_state(type(inst).__name__, state))
+        elif isinstance(inst, BaseMaskedArray):
+            state = _state_dict(type(inst).__name__, state, {"_data", "_mask", "_dtype", "_readonly"},
+                                required={"_data", "_mask"})
+            if "_dtype" in state and not isinstance(state["_dtype"], BaseMaskedDtype):
+                raise _refuse(f"gives a {type(inst).__name__} the dtype {type(state['_dtype']).__name__}")
+            inst.__dict__.update(state)
+        elif isinstance(inst, pd.CategoricalDtype):
+            inst.__setstate__(_state_dict(type(inst).__name__, state, {"categories", "ordered"}))
+        elif isinstance(inst, pd.StringDtype):
+            # Before pandas 2.3, a StringDtype was pickled as its storage.
+            # Text is held in Python strings here, Arrow's too.
+            state = _state_dict(type(inst).__name__, state, {"storage", "_na_value"})
+            if state.get("storage") == "pyarrow_numpy":
+                state.update(storage="python", _na_value=np.nan)
+            elif state.get("storage") == "pyarrow":
+                state["storage"] = "python"
+            setstate = getattr(inst, "__setstate__", None)
+            if setstate is not None:
+                setstate(state)
+            else:  # pragma: no cover - pandas before 2.3, as the floors job has it
+                inst.__dict__.update(state)
+        elif isinstance(inst, BaseMaskedDtype):
+            _state_dict(type(inst).__name__, state, set())  # complete when created: at most its cache
         else:
-            self.stack.append(state)
-            super().load_build()
+            raise _refuse(f"sets the state of a pandas {type(inst).__name__}")
         self._check(inst)
 
+    def _check_frame_state(self, frame: Any, state: Any) -> None:
+        """A DataFrame's or Series' state as pandas pickles it: a dict of
+        `_FRAME_STATE`'s keys, each holding what pandas puts there. pandas
+        sets a name and attrs through the class's own setters, which hash
+        the name and attrs' keys: both must be Python's own values."""
+        what = f"a {type(frame).__name__}"
+        if type(state) is not dict:
+            raise _refuse(f"gives {what} the state {type(state).__name__}")
+        unknown = sorted(map(str, set(state) - _FRAME_STATE))
+        if unknown:
+            raise _refuse(f"gives {what} {', '.join(unknown)}")
+        for key, value in state.items():
+            if key in ("name", "_name"):
+                fits = _is_plain_key(value)
+            elif key in ("attrs", "_attrs"):
+                fits = value is None or (type(value) is dict and all(_is_plain_key(k) for k in value))
+            elif key == "_flags":
+                fits = type(value) is dict and set(value) <= {"allows_duplicate_labels"} and all(
+                    isinstance(v, (bool, np.bool_)) for v in value.values()
+                )
+            elif key == "_metadata":
+                fits = type(value) is list and all(v in ("name", "_name") for v in value)
+            elif key == "_typ":
+                fits = type(value) is str
+            else:  # its manager, checked once the frame is built
+                fits = True
+            if not fits:
+                raise _refuse(f"gives {what} {key} of {type(value).__name__}")
+
     def _check_manager_state(self, manager: Any, state: Any) -> None:
-        """A manager's state as pandas 1.5 pickles it, before pandas builds
-        the manager from it, which makes room for each column it names: as
-        many columns placed as named, and, with no rows to hold them, no more
-        than the bytes the pickle holds."""
-        import pandas as pd
-        from pandas.api.extensions import ExtensionArray
+        """A manager's state as pandas 1.5 pickles it, checked as a built
+        manager is, but before pandas builds the manager from it: pandas
+        makes room for each column it names, and writes at each column its
+        blocks are placed at."""
         from pandas.core.internals.managers import SingleBlockManager
 
         what = f"a {type(manager).__name__}"
         legacy = state[3].get("0.14.1") if type(state) is tuple and len(state) >= 4 and type(state[3]) is dict else None
         axes = legacy.get("axes") if type(legacy) is dict else None
         blocks = legacy.get("blocks") if type(legacy) is dict else None
-        n_axes = 1 if isinstance(manager, SingleBlockManager) else 2
-        if (type(axes) is not list or len(axes) != n_axes or not all(isinstance(a, pd.Index) for a in axes)
-                or type(blocks) is not list):
+        if type(blocks) is not list or not all(type(block) is dict for block in blocks):
             raise _refuse(f"gives {what} a state without its axes and blocks")
-        placed = 0
-        for block in blocks:
-            values = block.get("values") if type(block) is dict else None
-            if not (type(values) is np.ndarray or isinstance(values, ExtensionArray)):
-                raise _refuse(f"gives {what} a block of {type(values).__name__}")
-            placed += _placement_length(block.get("mgr_locs"))
-        if n_axes == 2:
-            n_columns = len(axes[0])
-            if placed != n_columns:
-                raise _refuse(f"gives {what} blocks that do not hold each of its {n_columns:,} columns once")
-            if not len(axes[1]) and n_columns > self._source.count:
-                raise _refuse(
-                    f"gives {what} {n_columns:,} columns of no rows, more than the "
-                    f"{self._source.count:,} bytes it holds"
-                )
+        pairs = [(block.get("values"), _placement(block.get("mgr_locs"))) for block in blocks]
+        _check_blocks(pairs, axes, isinstance(manager, SingleBlockManager), what, self._source.count)
 
     # -- containers: only dict, list and set are filled --------------------
 
@@ -1160,6 +1235,8 @@ class _Unpickler(pickle._Unpickler):
 
         if cls not in (pd.Categorical, pd.arrays.StringArray):
             raise _refuse(f"builds {cls!r} through pandas' __pyx_unpickle_NDArrayBacked")
+        if state is not None:
+            state = _backed_state(cls.__name__, state)
         built = _ndarray_backed()(cls, checksum, state)
         return self._created(built, fresh=state is None, built=state is not None)
 
@@ -1201,9 +1278,10 @@ class _Unpickler(pickle._Unpickler):
 
     def _arrow_array(self, data: Any) -> _ArrowText:
         """pyarrow's `_restore_array`, for an Arrow string array: decoded to
-        Python strings, every offset first checked to rise within the text
-        it indexes, the validity bitmap to cover the values, and the text
-        to be UTF-8."""
+        Python strings. Its length is held to the offsets it has before
+        anything is made for its values, every offset is checked to rise
+        within the text it indexes, the validity bitmap to cover the values,
+        and the text to be UTF-8."""
         if type(data) is not tuple or len(data) != 7:
             raise _refuse(f"rebuilds an Arrow array from {type(data).__name__}")
         kind, length, null_count, offset, buffers, children, dictionary = data
@@ -1215,23 +1293,22 @@ class _Unpickler(pickle._Unpickler):
                 or not all(b is None or type(b) is bytes for b in buffers)):
             raise _refuse("rebuilds an Arrow string array from parts a string array never has")
         validity, offsets, text = buffers
-        length, offset = int(length), int(offset)
-        values = np.full(length, None, dtype=object)
-        missing = np.zeros(length, dtype=bool)
+        length, offset, width = int(length), int(offset), kind.width
         if not length:
-            return _ArrowText(values, missing)
-        width = kind.width
+            return _ArrowText(np.empty(0, dtype=object), np.zeros(0, dtype=bool))
         if offsets is None or len(offsets) // width < offset + length + 1:
             raise _refuse(f"gives an Arrow string array of {length:,} values too few offsets")
         bounds = np.frombuffer(offsets, dtype=f"<i{width}", count=offset + length + 1)[offset:].astype(np.int64)
         text = text or b""
         if bounds[0] < 0 or bounds[-1] > len(text) or (np.diff(bounds) < 0).any():
             raise _refuse(f"gives an Arrow string array offsets outside its {len(text):,} bytes of text")
+        missing = np.zeros(length, dtype=bool)
         if validity is not None:
             if len(validity) * 8 < offset + length:
                 raise _refuse("gives an Arrow string array a validity bitmap shorter than its values")
             bits = np.unpackbits(np.frombuffer(validity, dtype=np.uint8), count=offset + length, bitorder="little")
             missing = ~bits[offset:].astype(bool)
+        values = np.full(length, None, dtype=object)
         starts, ends = bounds[:-1].tolist(), bounds[1:].tolist()
         try:
             for i in np.flatnonzero(~missing).tolist():

@@ -152,3 +152,40 @@ def test_object_integers_keep_their_values_past_int64(new_store):
         assert any(w.startswith(f"t[{column!r}] holds integers no float holds exactly") for w in warnings), column
     assert got["small_gap"].tolist()[0] == 3.0 and np.isnan(got["small_gap"].iloc[1])
     assert not any("small_gap" in w for w in warnings), "3 is a float exactly"
+
+
+def test_object_integers_past_any_float_are_written_as_text(new_store):
+    """Found in review: an object column holding 10**400, past what any
+    float holds, made `pd.to_numeric` raise mid-write and the conversion
+    fail. It is written as text, with a warning; the text is Python's own
+    (the oracle: `str`)."""
+    path, opener = new_store()
+    warnings = []
+    frame = pd.DataFrame({"huge": pd.Series([10**400, 1], dtype=object, index=["r0", "r1"])})
+    with opener("a") as root:
+        write_frame(root["uns"], "table", frame, warnings=warnings, what="t")
+    assert _read(path).uns["table"]["huge"].tolist() == [str(10**400), "1"]
+    assert any(w.startswith("t['huge'] holds integers past what a float holds") for w in warnings), warnings
+
+
+def test_a_frames_attrs_are_copied_at_most_once_however_many_columns(new_store):
+    """Found in review: pandas deep-copies a frame's attrs into each column
+    taken from it, so writing a frame cost its attrs once per column, 12.6
+    s for a frame of 200 columns with large attrs. They are copied at most
+    once; anndata, the oracle, reads every column back."""
+    copies = []
+
+    class Counted:
+        def __deepcopy__(self, memo):
+            copies.append(1)
+            return self
+
+    path, opener = new_store()
+    frame = pd.DataFrame({f"c{i}": [float(i), i + 0.5] for i in range(30)}, index=["r0", "r1"])
+    frame.attrs["note"] = Counted()
+    with opener("a") as root:
+        write_frame(root["uns"], "table", frame)
+    assert len(copies) <= 1, len(copies)
+    got = _read(path).uns["table"]
+    assert all(got[c].tolist() == frame[c].tolist() for c in frame.columns)
+    assert frame.attrs["note"].__class__ is Counted, "the frame given is left as it was"
