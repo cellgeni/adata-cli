@@ -24,7 +24,7 @@ store is worse than a refusal:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple, Union
 
 import numpy as np
 from rich.console import Console
@@ -471,6 +471,10 @@ def transpose_sparse_in_memory(
     )
 
 
+#: A free-space check: given the bytes about to be written, or a function
+#: that works them out, it raises if the disk cannot hold them.
+Room = Callable[[Union[int, Callable[[], int]]], None]
+
 #: Kept under its old name: the scratch group moved to `core.csr_build`.
 _scratch_group = scratch_group
 
@@ -740,7 +744,7 @@ def sparsify(
     in_memory: bool = False,
     console: Optional[Console] = None,
     compression: Optional[str] = None,
-    room: Optional[Callable[[int], None]] = None,
+    room: Optional[Room] = None,
 ) -> Tuple[int, float]:
     """Write a dense array out as CSR or CSC, `chunk_rows` rows at a time.
 
@@ -752,11 +756,23 @@ def sparsify(
     `chunk_rows` columns of every row at a time, n_obs x --chunk values
     (F030), and each of those reads decoded every chunk of a row-chunked
     source, once per block of columns. `room(nbytes)` is called before the
-    transpose with what it will write, nnz being known only then, so that a
-    free-space check can refuse first.
+    scratch is written, with all that the scratch, the transpose and the
+    output will take, so that a free-space check can refuse first. nnz is
+    not stored, so `nbytes` is a function that counts it, a read of the
+    matrix that only a check that runs pays for; `room` is asked again
+    before the transpose, with the nnz the scratch found.
     """
     n_rows, n_cols = src.shape
     if enc == spec.CSC_MATRIX:
+        if room is not None:
+            # Before the scratch: it was written first and checked after, so
+            # a disk too small for it filled part way through an HDF5 write,
+            # where nothing can clean up (F188).
+            room(lambda: _csc_room(
+                _count_nonzeros(src, data_dtype, chunk_rows, pointer_dtype), src.shape,
+                data_dtype=data_dtype, index_dtype=index_dtype,
+                pointer_dtype=pointer_dtype, in_memory=in_memory, scratch=True,
+            ))
         with scratch_group(dst_parent, f"__{name}_sparsify_scratch__") as scratch:
             # Plain arrays: scratch has no chunk cache, so a compressed one
             # decoded and re-encoded a chunk on every append, 30 to 100
@@ -768,9 +784,12 @@ def sparsify(
                 offsets_within=pointer_dtype,
             )
             if room is not None:
-                # nnz is known only now: the buckets and the output next.
-                room(nnz * (16 + 2 * np.dtype(data_dtype).itemsize
-                            + np.dtype(index_dtype).itemsize))
+                # The scratch is written: what the transpose and the output
+                # take, with the free space as it is now.
+                room(_csc_room(
+                    nnz, src.shape, data_dtype=data_dtype, index_dtype=index_dtype,
+                    pointer_dtype=pointer_dtype, in_memory=in_memory, scratch=False,
+                ))
             _transpose(
                 describe(scratch["csr"]), dst_parent, name, in_memory=in_memory,
                 chunk=chunk, data_dtype=data_dtype, index_dtype=index_dtype,
@@ -791,6 +810,54 @@ def sparsify(
             f"larger than the dense one below about 33%.[/]"
         )
     return nnz, density
+
+
+def _count_nonzeros(
+    src: Matrix, data_dtype: np.dtype, chunk_rows: int, pointer_dtype: np.dtype
+) -> int:
+    """The nonzeros of a dense matrix cast to `data_dtype`, counted as
+    `_sparsify_rows` finds them (after the cast), a block at a time.
+
+    Refused, as `_sparsify_rows` refuses, as soon as the count passes what
+    `pointer_dtype` offsets can reach, rather than once all of it is read.
+    """
+    limit = int(np.iinfo(pointer_dtype).max)
+    nnz = 0
+    for lo, hi in row_bands(src.obj, chunk_rows):
+        with np.errstate(invalid="ignore", over="ignore"):
+            block = np.asarray(src.obj[lo:hi, :]).astype(data_dtype, copy=False)
+        nnz += int(np.count_nonzero(block))
+        if nnz > limit:
+            check_index_range("indptr", pointer_dtype, nnz, src.shape, None)
+    return nnz
+
+
+def _csc_room(
+    nnz: int,
+    shape: Tuple[int, int],
+    *,
+    data_dtype: np.dtype,
+    index_dtype: np.dtype,
+    pointer_dtype: np.dtype,
+    in_memory: bool,
+    scratch: bool,
+) -> int:
+    """Bytes a dense matrix of `nnz` nonzeros takes on its way to CSC.
+
+    With `scratch`, the CSR it goes through first: int64 coordinates and
+    offsets beside the values, uncompressed, and the last, partly filled
+    chunk each growing array takes whole. Then the streaming transpose's
+    buckets, an int64 major and minor and the value an entry (none with
+    `in_memory`), and the output, as if it did not compress.
+    """
+    value = np.dtype(data_dtype).itemsize
+    needed = nnz * (value + np.dtype(index_dtype).itemsize)
+    needed += (shape[1] + 1) * np.dtype(pointer_dtype).itemsize
+    if not in_memory:
+        needed += nnz * (16 + value)
+    if scratch:
+        needed += (nnz + ELEMENT_CHUNK) * (8 + value) + 8 * (shape[0] + 1)
+    return needed
 
 
 def _sparsify_rows(
@@ -1081,7 +1148,7 @@ def convert_matrix(
     in_memory: bool = False,
     force: bool = False,
     console: Optional[Console] = None,
-    room: Optional[Callable[[int], None]] = None,
+    room: Optional[Room] = None,
 ) -> None:
     """Write `obj` into `dst_parent` under `name`, converted.
 

@@ -127,11 +127,15 @@ before changing anything that writes:
   existing output aside to `out.adata-old.<ext>`, rename into place, then
   delete the old one. It refuses to start over leftovers (naming them all),
   claims each output with a lock file (`out.h5ad.adata-lock`, taken over
-  when its process is dead on this host) so two runs cannot write one
-  output, follows an output that is a symlink, turns SIGTERM and SIGHUP into
+  when its process is dead on this host, by one run at a time) so two runs
+  cannot write one output, undoes a swap that fails part way by renaming,
+  follows an output that is a symlink, turns SIGTERM and SIGHUP into
   its cleanup, and syncs a replacement and gives it the old output's mode and
   group before the old one goes. With `--inplace` the source is the output, so open it
   *inside* the staging block, where it is closed before being renamed aside.
+  Scratch beside an output comes from `staging.scratch_file`, which names it
+  after the output (`out.h5ad.adata-scratch-*.h5`), so that the scratch of a
+  run killed outright is among the leftovers the next run names.
 - **`Store.close` raises.** A failed HDF5 flush or Zarr consolidation leaves
   an incomplete store; raising it is what lets staging discard it. It stays
   quiet only while another exception propagates.

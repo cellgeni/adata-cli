@@ -264,9 +264,33 @@ def test_the_csc_scratch_is_checked_for_space_even_for_a_zarr_output(tmp_path, m
     out = tmp_path / "out.zarr"
     with pytest.raises(OSError, match="Not enough free space"):
         concat_on_disk([a, b], out, QUIET)
-    assert not out.exists() and not list(tmp_path.glob(".*scratch*"))
+    assert not out.exists() and not list(tmp_path.glob("*scratch*"))
     concat_on_disk([a, b], out, QUIET, space_check=False)
     assert _read(out).shape == (40, 10)
+
+
+def test_the_csc_scratch_is_checked_where_a_symlinked_output_puts_it(tmp_path, monkeypatch):
+    """F191 review: the scratch goes beside the store a symlinked output
+    points at, which may be on another disk than the link, but its
+    free-space check measured the link's folder. The concatenation still
+    matches anndata's, and the link is kept."""
+    genes = [f"g{i}" for i in range(10)]
+    a = _csc_input(tmp_path / "a.zarr", "zarr3", "a", 20, genes, seed=0)
+    b = _csc_input(tmp_path / "b.zarr", "zarr3", "b", 20, genes, seed=1)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    target = elsewhere / "real.zarr"
+    link = tmp_path / "out.zarr"
+    link.symlink_to(target)
+    checked = []
+    monkeypatch.setattr(concat_mod, "check_free_space",
+                        lambda path, needed, check=True: checked.append(Path(path)))
+
+    concat_on_disk([a, b], link, QUIET)
+    assert [p.parent for p in checked] == [elsewhere], checked
+    assert link.is_symlink() and target.is_dir()
+    expected = ad.concat([_read(a), _read(b)])
+    assert np.array_equal(_read(link).X.toarray(), expected.X.toarray())
 
 
 def test_an_h5ad_outputs_estimate_adds_the_csc_scratch(tmp_path, monkeypatch):

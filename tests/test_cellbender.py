@@ -440,6 +440,42 @@ def test_raw_that_is_not_a_10x_matrix_is_refused_clearly(tmp_path, given):
     assert not out.exists()
 
 
+@pytest.mark.parametrize("alias", ["itself", "hard link", "symlink"])
+def test_an_output_naming_the_raw_input_is_refused(tmp_path, alias):
+    """F167: the output was checked against the CellBender file alone, and
+    --raw is taken by its content whatever its name, so `--raw raw.h5ad -o
+    raw.h5ad --overwrite` replaced the raw matrix the run reads with the
+    output, exit 0. --raw is now an input to the output check like the
+    source, under any alias."""
+    import os
+
+    sparse = pytest.importorskip("scipy.sparse")
+    truth = _cellbender(tmp_path, filtered=True)
+    raw = write_10x_h5(
+        tmp_path / "raw.h5ad", _raw_counts(), barcodes=_barcodes(), ids=IDS,
+        names=NAMES, types=TYPES,
+    )
+    out = raw
+    if alias == "hard link":
+        out = tmp_path / "alias.h5ad"
+        os.link(raw, out)
+    elif alias == "symlink":
+        out = tmp_path / "link.h5ad"
+        out.symlink_to(raw)
+    before = raw.read_bytes()
+
+    result = _convert(truth.path, "--raw", raw, "-o", out, "--overwrite")
+    assert result.exit_code == 1, _out(result)
+    assert "Output path is the input" in _out(result)
+    assert raw.read_bytes() == before
+    with h5py.File(raw) as f:
+        m = f["matrix"]
+        counts = sparse.csc_matrix(
+            (m["data"][:], m["indices"][:], m["indptr"][:]), shape=tuple(m["shape"][:])
+        )
+    assert np.array_equal(counts.toarray().T, _raw_counts()), "the raw counts are Cell Ranger's still"
+
+
 def _layout(store: Path, path: str) -> dict:
     """dtype, chunks and compression of each array of a sparse matrix."""
     found = {}

@@ -436,6 +436,42 @@ The codecs read:
   numcodecs' `numcodecs.*` wrappers of the v2 codecs above. zarr resolves no
   v3 codec that runs code; the list keeps a plugin from adding one.
 
+### Links in a store
+
+zarr reads a store's files through links, wherever they point, and so does
+anndata: datalad, git-annex and DVC keep every file of a store as a link
+into an object store outside it. This tool reads them through the same
+way, in every command that reads elements.
+
+`import` copies a Zarr store as its files, and there a link is copied as
+zarr would read it. A link that is a file zarr reads is copied as the file
+it points at. Those are the files of the nodes zarr reaches, going down the
+store's groups from its root, in the store's own Zarr version (v3 when the
+root's `zarr.json` describes a node, which zarr looks for first; else v2),
+each with metadata zarr could read as a node of that version:
+
+- a node's metadata: its `zarr.json` in v3; in v2 an array's `.zarray`, a
+  group's `.zgroup`, either's `.zattrs`, and the root's `.zmetadata`, the
+  consolidated index zarr reads where it opens the store;
+- a chunk of an array, under the key the array's chunk key encoding gives
+  a chunk of its grid: v2's `0.0`, or `0/0` with `dimension_separator: /`,
+  and `0` for a 0-d array; v3's `c/0/0`, `c.0.0` with the `.` separator, `c`
+  for a 0-d array, or v2's keys under the `v2` encoding.
+
+Any other link is copied as the link it is, whatever it is named and
+whatever metadata sits beside it, so a file outside the store never becomes
+part of the copy: a key past an array's grid, of another rank or another
+encoding, `.zattrs` in a folder that is no node, or metadata of a node
+zarr never reaches, inside an array, below a folder that is no group, or
+of the other Zarr version. A link among an array's chunks, in an array whose metadata names a
+chunk grid or key encoding zarr does not have, is refused rather than
+guessed at. A link to a folder is refused, since following one can lead out
+of the store (a link to `/` would copy the disk), as is a link to nothing,
+or to anything but a regular file, where zarr reads a file: zarr reads a
+missing chunk as fill values. Nothing walks every chunk when a store is
+opened, and the copy looks through links only: the rest is copied from what
+each folder's listing says.
+
 ## Sources
 
 - AnnData “on-disk format” prose docs (modern, ≥0.8): https://anndata.readthedocs.io/en/stable/fileformat-prose.html

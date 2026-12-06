@@ -203,9 +203,13 @@ of that with one choice. Elements are not re-encoded, so a store written by
 anndata 0.7 keeps its legacy layout.
 
 The input and the options are checked before anything is written; what only
-the data can show, such as an index out of range, stops the copy. A
-pycisTopic pickle is refused if it holds anything a pycisTopic object's
-pickle never does, or names a length its bytes do not hold (see
+the data can show, such as an index out of range, stops the copy. Every
+input, CellBender's `--raw` as much as the source, is checked for data held
+in another file (see [Data held outside the
+file](spec-h5ad.md#data-held-outside-the-file)) before anything opens it to
+tell its format, and none may be the output. A pycisTopic pickle is refused
+if it holds anything a pycisTopic object's pickle never does, or names a
+length its bytes do not hold (see
 [pycisTopic pickles](formats/cistopic.md#pickles-are-trusted-input)), or if
 a sample in its `path_to_fragments` holds `/` or is empty, which a store
 cannot hold as a key. Either way
@@ -272,8 +276,10 @@ coordinates checked before writing and its nonzero count as it is counted.
 `--chunk` counts rows of a dense matrix, in every layout: densifying a CSC
 matrix or writing a dense one as CSC goes through a CSR in scratch, so no block
 spans every row. Sparse matrices are read about a million entries at a time.
-The free-space check counts that scratch; a dense matrix written as CSC learns
-its nonzero count only by reading it, so it checks again before its transpose.
+The free-space check counts that scratch. A dense matrix written as CSC does
+not store its nonzero count, so before writing any scratch it counts them, in
+a read of the matrix that only the check pays for (`--no-space-check` skips
+both), and checks again before its transpose.
 
 The output path may not name the input; use `--inplace`. Either way the new
 store is written beside its destination and moved into place only once the
@@ -302,7 +308,7 @@ adata split data.h5ad --by cluster -o out/ --min-size 50
 | `--by`, `-b` | Column to split on |
 | `--output-dir`, `-o` | Where to write the stores |
 | `--axis` | `obs` (default) or `var` |
-| `--min-size` | Skip groups smaller than this |
+| `--min-size` | Skip groups smaller than this; one that skips every group is refused, before anything is written |
 | `--suffix` | Output extension, which picks the backend (`.zarr` for Zarr); defaults to the source's, `.h5ad` or `.zarr` |
 | `--dry-run` | Print the plan without writing |
 | `--manifest / --no-manifest` | Write a CSV listing the outputs (default on) |
@@ -544,6 +550,19 @@ output as they were. The copy needs room for the whole store: each
 subcommand checks the free space first and takes `--no-space-check` to skip
 that (see [Writing outputs](#writing-outputs)).
 
+A Zarr store is copied as its files, and a file that is a link is copied as
+zarr reads it. datalad, git-annex and DVC keep every file of a store as a
+link into an object store outside it, so a link that is one of the files
+zarr reads, a node's metadata or a chunk of an array, by the key the
+array's metadata gives a chunk of its grid, is copied as the file it points
+at. Any other link is copied as the link it is, whatever it is named: what
+it points at, anywhere on the disk, never becomes a file of the copy. A
+store holding a link to a folder, which a copy does not follow since it can
+lead out of the store, is refused, and so is one holding a link to nothing
+where zarr reads a file (a git-annex file whose content was never fetched),
+which zarr would read as a chunk of fill values. See [Links in a
+store](spec-zarr.md#links-in-a-store).
+
 ```bash
 adata import dataframe data.h5ad obs cells.csv --inplace -i cell_id
 adata import array     data.h5ad obsm/X_umap umap.npy --inplace
@@ -652,9 +671,12 @@ as it writes.
 
 What every command that writes a store or file checks, and how it writes.
 
-**The output is checked before anything is opened.** It may not be the
+**The output is checked before anything is opened.** It may not be an
 input, under any name that reaches it: a symlink, `..`, a hard link, or a
-change of case on a case-insensitive filesystem (macOS, Windows). A store
+change of case on a case-insensitive filesystem (macOS, Windows). Every
+input counts, a second one such as `convert`'s `--raw` as much as the
+first, and no output, a `--to 10x-mtx` folder included, may lie inside a
+Zarr input, through a link among its folders as much as by name. A store
 output (`-o` on `subset`, `recast`, `concat`, `import`, and `create`'s path)
 may replace an existing store (or an empty folder), but not a folder that is
 not a Zarr store or a file that is not HDF5: `-o results/`, as if it were
@@ -666,7 +688,12 @@ together are refused, rather than `-o` being ignored.
 into place only once complete; an existing output is renamed aside to
 `out.adata-old.h5ad` and deleted once the new one is in place. A failure at
 any point, including the last flush to disk when the store is closed, leaves
-the existing output (or, with `--inplace`, the source) as it was. Before an
+the existing output (or, with `--inplace`, the source) as it was. When
+several outputs are moved into place and one fails, those already moved are
+put back by renaming; a step that cannot be undone, or a temporary that
+cannot be deleted, is named in a warning before the error, and so is an
+output a move left in two places, on a filesystem whose rename copies (an
+object store's FUSE mount). Before an
 existing output is replaced, its successor is synced to disk, so a power cut
 just after cannot lose both, and it takes over the old one's permissions and
 group: a private `0640` store stays private. An output that is a symlink,
@@ -679,8 +706,18 @@ beside it (`out.h5ad.adata-lock`, naming its host and process) for as long
 as it writes, so a second run writing the same output, a pipeline's retry
 while the first attempt still runs, is refused instead of mixing its data
 into the first's. A lock left by a run that was killed on the same host is
-taken over; one from another host is refused, since that run may still be
+taken over, by one run at a time, which holds `out.h5ad.adata-lock.takeover`
+while it does; one from another host is refused, since that run may still be
 writing.
+
+**Scratch goes beside the output, named after it.** A CSC matrix put
+together by `concat`, a transpose or a densify in `recast`, and an `import`
+or `convert` whose entries arrive out of order sort their entries through
+scratch. For an HDF5 output, and for `concat` whatever the output, that is
+a file in the output's folder, `out.h5ad.adata-scratch-*.h5`; for a Zarr
+output it is a group inside the store being written. It is deleted when the
+command ends, and a scratch file left by a run killed outright is named
+with the rest of its leftovers by the next run.
 
 **A scheduler's SIGTERM** (a time limit, `scancel`, `bkill`), or SIGHUP from
 a closed terminal, gets the same cleanup as a failure: the partial output is
@@ -698,11 +735,20 @@ space fails with an ordinary error and is removed, so it is not checked. The
 estimate follows the source's size on disk: the fraction a `subset` or
 `split` keeps, the whole store for `recast` plus what the converted matrices
 gain (a wider dtype, a densified matrix), the inputs together for `concat`,
-the store plus the file for `import`, the input file or store for `convert`
-(a folder input, such as Space Ranger's `outs/`, holds images and BAMs the
-output never carries, so it is not measured). It is an estimate, and a
-quota can be smaller than the free space it sees, so `--no-space-check`
-skips it.
+the store plus the file for `import`, the input file or store for `convert`.
+A folder input to `convert` (Space Ranger's `outs/`, a Xenium bundle, an MTX
+folder, a Parse run), or a Visium or Xenium matrix named on its own, is
+measured by the files the conversion reads, its matrix and the tables beside
+it, not the images and BAMs the output never carries, and a Xenium
+`analysis.tar.gz` by its tables as they are unpacked beside the output while
+it is written. A Zarr store whose files are links (datalad, git-annex, DVC)
+is measured by the files they point at. CellBender's `--raw` is not counted:
+the output takes only the cells' rows of a matrix of every droplet. For
+`subset` and `split`, each element is scaled by the share it keeps of the
+axes it is aligned to: X and the layers by obs and var, obs, obsm and obsp
+by obs, var, varm and varp by var, and uns not at all, so each of `split`'s
+stores counts all of it. It is an estimate, and a quota can be smaller than
+the free space it sees, so `--no-space-check` skips it.
 
 **`--chunk` is at least 1** wherever it appears. A zero or negative value is
 a usage error (exit 2), where it used to write an all-zero dense matrix.

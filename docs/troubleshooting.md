@@ -331,16 +331,21 @@ could clean up, or the HDF5 library stopped it when the disk filled. A
 scheduler's time limit or `scancel` sends SIGTERM first, which cleans up and
 leaves nothing. Commands write to `out.adata-tmp.<ext>` and rename it into
 place at the end, moving an existing output aside to `out.adata-old.<ext>`
-first. When there are several, as after a `split`, the message lists them
-all:
+first, and sort entries that arrive out of order through scratch beside it.
+When there are several, as after a `split`, the message lists them all:
 
 - **`*.adata-tmp.*`** is always incomplete. Delete it.
 - **`*.adata-old.*`** is the previous output, left because the run died
   between the two renames. If the output itself is missing, rename the
   `adata-old` store back to it; otherwise delete it.
+- **`out.h5ad.adata-scratch-*.h5`** is the run's scratch, entries on their
+  way into a matrix and never part of any output. Delete it. Before 0.17.11
+  it was hidden, as `.adata-*.concat-scratch.h5` or
+  `.adata-*.transpose-scratch.h5`, and no message named it: look for those
+  beside outputs of runs killed outright.
 
 {: .important }
-The command refuses rather than deleting either itself, since an `adata-old`
+The command refuses rather than deleting any of them itself, since an `adata-old`
 store may be the only copy of your data. See
 [Pipelines and containers](guides/pipelines.md#outputs-appear-whole-or-not-at-all).
 
@@ -352,8 +357,21 @@ pipeline's retry while the first attempt still runs, a duplicated array
 task), wait for it or write elsewhere. A lock left by a run killed on the
 same host is taken over without asking; this message means the run is alive,
 or ran on another host, where it cannot be checked. If it is no longer
-running, delete the lock and run again: any `adata-tmp` or `adata-old` it
-left is then reported, as above.
+running, delete the lock and run again: any `adata-tmp`, `adata-old` or
+`adata-scratch` file it left is then reported, as above.
+
+### `'out.h5ad.adata-lock' was left by a run that is no longer alive (process 4242 on node7), and another adata run is taking it over or has done so: ...`
+
+Several runs started on an output whose last run was killed, as a
+pipeline's retries do. One run at a time takes the dead run's lock over,
+holding `out.h5ad.adata-lock.takeover` for the few steps that takes, and
+the others give way: the lock is that run's now, and it is writing the
+output. Do not delete the lock; wait for that run, or write elsewhere.
+
+A run killed in those few steps can leave `out.h5ad.adata-lock.takeover`
+behind. The next run that has to take that lock over is then refused, and
+the message names that file as well. Once no adata run is writing the
+output, delete both and run again.
 
 ### `Could not finish writing 'out.adata-tmp.h5ad': ...`
 
@@ -380,6 +398,30 @@ reads are listed in the [Zarr specification](reference/spec-zarr.md#codecs-read)
 If the store is your own, from a pipeline that once wrote text with that
 codec, rewrite the array with `numcodecs.VLenUTF8()` in Python, where you
 trust what runs, and adata reads it.
+
+### `'data.zarr' is refused: uns/extra is a link to a folder, which a copy does not follow, as it can lead out of the store.`
+
+`import` copies a Zarr store as its files, reading a link through where it
+is one of the files zarr reads, and keeping any other link as it is; a link
+to a folder could lead anywhere, the whole disk for a link to `/`, so it is
+not followed. Replace the link with the folder it points at (`cp -RL`), or
+convert the store, which reads its elements rather than its files:
+`adata convert data.zarr -o copy.zarr`.
+
+### `'data.zarr' is refused: X/0.0 is a link to ..., which does not exist, where zarr reads a file of the store.`
+
+A chunk or a metadata file of the store is a link to nothing: in a datalad
+or git-annex dataset, content that was never fetched. zarr reads a missing
+chunk as fill values, so a copy would carry zeros where the data should be.
+Fetch it first (`datalad get data.zarr`, `git annex get data.zarr`, `dvc
+pull`).
+
+### `'data.zarr' is refused: X/c/0/0 is a link where the array X keeps its chunks, and its metadata does not say which files those are`
+
+The array's metadata names a chunk grid or a chunk key encoding zarr does
+not have, so which of its files are chunks, to be copied as the files they
+point at, cannot be told. zarr cannot read that array either; fix its
+`zarr.json` (or `.zarray`) where it came from.
 
 ### anndata cannot open a Zarr store `adata` wrote
 

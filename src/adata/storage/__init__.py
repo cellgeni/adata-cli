@@ -3,7 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Any, Iterable, Iterator, Optional, Sequence
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence
+import re
 import shutil
 import warnings
 
@@ -317,7 +318,8 @@ def open_store(
 
 
 class ExternalDataError(ValueError):
-    """An HDF5 file holds a dataset or link whose data lives in another file."""
+    """An HDF5 file holds a dataset or link whose data lives in another
+    file, or a reference that a copy cannot carry."""
 
 
 def _outside_data(obj: Any) -> Optional[str]:
@@ -350,94 +352,337 @@ def _dataset_id_outside(dsid: Any) -> Optional[str]:
     return None
 
 
-def _references(oid: Any) -> list:
-    """The object references `oid` holds: in its attributes, and as its
-    values when it is a dataset of them. Other values are not read."""
-    refs: list = []
-    for index in range(h5py.h5a.get_num_attrs(oid)):
-        attr = h5py.h5a.open(oid, index=index)
-        if h5py.check_ref_dtype(attr.dtype) is None or attr.shape is None:
-            continue
-        values = np.empty(attr.shape, dtype=attr.dtype)
-        attr.read(values)
-        refs.extend(values.reshape(-1))
-    if isinstance(oid, h5py.h5d.DatasetID) and h5py.check_ref_dtype(oid.dtype) is not None:
-        refs.extend(np.asarray(h5py.Dataset(oid)[()]).reshape(-1))
-    return refs
+#: Object references the guard reads at a time from a dataset of them, as
+#: raw 8-byte addresses: 8 MiB. A dataset whose chunks hold more is refused,
+#: since reading any part of a chunk decompresses all of it.
+REFERENCE_BLOCK = 1 << 20
+
+#: The most object references, and chunks of them, the guard follows in one
+#: dataset: what it reads stays within seconds whatever a file claims.
+#: anndata writes no dataset of references at all.
+REFERENCE_LIMIT = 1 << 24
+REFERENCE_CHUNKS = 1 << 16
+
+#: The most object references the guard follows in one attribute, which
+#: HDF5 reads whole: anndata 0.7 writes one.
+REFERENCE_ATTRIBUTE_LIMIT = 1 << 16
+
+#: Why an input reading data from another file is refused.
+_OUTSIDE = "adata reads only data held in the file itself"
+
+#: References in a form other than plain object references, by
+#: `_reference_kind`.
+_REFERENCE_WORDS = {
+    "nested": "object references inside a compound, array or variable-length type",
+    "other": "region references, or references of a kind anndata never writes",
+}
 
 
-def _object_problem(oid: Any, within: Optional[str]) -> Optional[str]:
-    """Why `oid` cannot be read, or copied as part of `within`, or None.
+def _reference_kind(tid: Any) -> Optional[str]:
+    """How values of the HDF5 type `tid` hold references, or None if they
+    hold none.
 
-    A reference reaches an object no link does -- one created without a
-    name, which a walk of the links never meets -- so its target is
-    refused unless it has a name of its own (and then the walk checks it).
-    Copied as part of `within`, a reference must stay inside it: HDF5 takes
-    what it points to along, so a target elsewhere would be duplicated into
-    the output as a stray copy, or, if it read another file, carry that.
+    "object" is a plain object reference, as anndata 0.7 wrote for a
+    categorical's categories: HDF5's copy of a whole element repoints one
+    at the copy of its target. "nested" is a reference inside a compound,
+    array or variable-length type, which that copy leaves pointing at an
+    address in the source file. "other" is a region reference, or one of
+    the kinds HDF5 1.12 added, which anndata never writes either. Judged
+    from the HDF5 type itself: h5py has no numpy type for the newer kinds.
     """
+    cls = tid.get_class()
+    if cls == h5py.h5t.REFERENCE:
+        return "object" if tid.equal(h5py.h5t.STD_REF_OBJ) else "other"
+    if cls == h5py.h5t.COMPOUND:
+        inner = [tid.get_member_type(i) for i in range(tid.get_nmembers())]
+    elif cls in (h5py.h5t.ARRAY, h5py.h5t.VLEN):
+        inner = [tid.get_super()]
+    else:
+        return None
+    return "nested" if any(_reference_kind(t) is not None for t in inner) else None
+
+
+def _object_problem(oid: Any, within: Optional[str]) -> tuple:
+    """Why `oid` cannot be read, or copied as part of `within`, as far as
+    its metadata shows (or None); and whether it holds object references,
+    which `_references_problem` follows once the walk has met every object.
+
+    A dataset holding references in any form but plain object references
+    is refused: anndata writes none, following them would mean reading
+    the dataset, and a copy leaves them pointing into the source file.
+    An attribute holding them is refused only by a copy (`within`):
+    netCDF-4 and h5py's dimension scales keep such references in
+    attributes, and nothing reads through them, but a copy would carry
+    them as pointers to nothing.
+    """
+    follow = False
     if isinstance(oid, h5py.h5d.DatasetID):
         reason = _dataset_id_outside(oid)
         if reason:
-            return reason
-    for ref in _references(oid):
-        if not ref:
-            continue
-        target = h5py.h5r.dereference(ref, oid)
-        name = h5py.h5i.get_name(target) if target is not None else None
-        if name is None:
-            return "refers to an object with no name in the file"
-        name = name.decode("utf-8", "replace")
-        if within is not None and not (
-            name == within or name.startswith(within.rstrip("/") + "/")
-        ):
+            return f"{reason}. {_OUTSIDE}", False
+        kind = _reference_kind(oid.get_type())
+        if kind == "object":
+            reason = _too_many_references(oid)
+            if reason:
+                return reason, False
+            follow = True
+        elif kind is not None:
             return (
-                f"refers to {name}, outside {within}, which a copy of "
-                f"{within} cannot take along"
+                f"holds {_REFERENCE_WORDS[kind]}: anndata never writes them, and a "
+                "copy cannot repoint them at their targets' copies",
+                False,
             )
+    for index in range(h5py.h5a.get_num_attrs(oid)):
+        attr = h5py.h5a.open(oid, index=index)
+        kind = _reference_kind(attr.get_type())
+        if kind == "object":
+            held = _prod(attr.shape) if attr.shape is not None else 0
+            if held > REFERENCE_ATTRIBUTE_LIMIT:
+                name = attr.name.decode("utf-8", "replace")
+                return (
+                    f"has an attribute {name!r} of {held:,} object references, more "
+                    f"than the {REFERENCE_ATTRIBUTE_LIMIT:,} adata follows in one",
+                    False,
+                )
+            follow = True
+        elif kind is not None and within is not None:
+            name = attr.name.decode("utf-8", "replace")
+            return (
+                f"has an attribute {name!r} holding {_REFERENCE_WORDS[kind]}, "
+                "which a copy cannot repoint at their targets' copies",
+                False,
+            )
+    return None, follow
+
+
+def _too_many_references(dsid: Any) -> Optional[str]:
+    """Why a dataset of object references holds more than the guard follows,
+    or None: judged from its layout and its index alone, before anything of
+    it is read."""
+    plist = dsid.get_create_plist()
+    if plist.get_layout() == h5py.h5d.CHUNKED:
+        chunk = _prod(plist.get_chunk())
+        if chunk > REFERENCE_BLOCK:
+            return (
+                f"is a dataset of object references in chunks of {chunk:,}, more "
+                f"than the {REFERENCE_BLOCK:,} adata reads at once to follow them"
+            )
+        written = dsid.get_num_chunks()
+        if written > REFERENCE_CHUNKS:
+            return (
+                f"is a dataset of object references in {written:,} chunks, more "
+                f"than the {REFERENCE_CHUNKS:,} adata follows"
+            )
+        stored = written * chunk
+    else:
+        stored = _prod(dsid.shape) if dsid.get_storage_size() else 0
+    if stored > REFERENCE_LIMIT:
+        return (
+            f"holds {stored:,} object references, more than the "
+            f"{REFERENCE_LIMIT:,} adata follows"
+        )
+    return None
+
+
+def _tiles(shape: Sequence[int], budget: int) -> Iterator[tuple]:
+    """Boxes covering an array of `shape`, of at most `budget` elements each."""
+    import itertools
+
+    steps: list = []
+    room = budget
+    for extent in reversed(shape):
+        step = max(1, min(extent, room))
+        steps.append(step)
+        room = max(1, room // step)
+    steps.reverse()
+    for corner in itertools.product(*(range(0, e, s) for e, s in zip(shape, steps))):
+        yield tuple(slice(c, min(c + s, e)) for c, s, e in zip(corner, steps, shape))
+
+
+def _stored_boxes(dsid: Any) -> Iterator[tuple]:
+    """The parts of a dataset its file holds values for, as boxes of at
+    most `REFERENCE_BLOCK` elements: each chunk written, or the whole once
+    it has storage. Nothing else is read: the rest reads as the fill value,
+    and a dataset of a few bytes on disk can claim billions of elements."""
+    shape = tuple(dsid.shape)
+    if not shape:
+        if dsid.get_storage_size():
+            yield ()
+        return
+    if 0 in shape:
+        return
+    plist = dsid.get_create_plist()
+    if plist.get_layout() == h5py.h5d.CHUNKED:
+        chunk = plist.get_chunk()
+        offsets: list = []
+        if hasattr(dsid, "chunk_iter"):
+            dsid.chunk_iter(lambda info: offsets.append(info.chunk_offset))
+        else:  # pragma: no cover - h5py built against an HDF5 before 1.14
+            offsets = [dsid.get_chunk_info(i).chunk_offset for i in range(dsid.get_num_chunks())]
+        for offset in offsets:
+            yield tuple(slice(o, min(o + c, s)) for o, c, s in zip(offset, chunk, shape))
+    elif dsid.get_storage_size():
+        yield from _tiles(shape, REFERENCE_BLOCK)
+
+
+def _stored_references(oid: Any) -> Iterator[tuple]:
+    """The object references `oid` holds, as raw addresses (0 for a null
+    one), a block at a time, each block with a way to read one of them as
+    a reference: those in its attributes, read whole, as HDF5 reads an
+    attribute; and its values, when it is a dataset of them, from what
+    the file holds of it (`_stored_boxes`)."""
+    for index in range(h5py.h5a.get_num_attrs(oid)):
+        attr = h5py.h5a.open(oid, index=index)
+        if attr.shape is None or _reference_kind(attr.get_type()) != "object":
+            continue
+        raw = np.empty(attr.shape, dtype=np.uint64)
+        attr.read(raw, mtype=h5py.h5t.STD_REF_OBJ)
+
+        def fetch(i: int, attr: Any = attr) -> Any:
+            values = np.empty(attr.shape, dtype=h5py.ref_dtype)
+            attr.read(values)
+            return values.reshape(-1)[i]
+
+        yield raw.reshape(-1), fetch
+    if not isinstance(oid, h5py.h5d.DatasetID) or _reference_kind(oid.get_type()) != "object":
+        return
+    dataset = h5py.Dataset(oid)
+    for box in _stored_boxes(oid):
+        shape = tuple(s.stop - s.start for s in box)
+        raw = np.empty(shape, dtype=np.uint64)
+        if box:
+            fspace = oid.get_space()
+            fspace.select_hyperslab(tuple(s.start for s in box), shape)
+            mspace = h5py.h5s.create_simple(shape)
+        else:
+            fspace = mspace = h5py.h5s.ALL
+        oid.read(mspace, fspace, raw, mtype=h5py.h5t.STD_REF_OBJ)
+
+        def fetch(i: int, box: tuple = box, shape: tuple = shape) -> Any:
+            where = np.unravel_index(i, shape) if shape else ()
+            return dataset[tuple(int(s.start + w) for s, w in zip(box, where))]
+
+        yield raw.reshape(-1), fetch
+
+
+def _target(ref: Any, oid: Any, within: Optional[str]) -> Optional[str]:
+    """Why the object a reference held by `oid` points to cannot be read,
+    or copied as part of `within`, or None."""
+    try:
+        target = h5py.h5r.dereference(ref, oid)
+    except Exception:  # an address that is no object of this file
+        return f"refers to something that is not an object in the file. {_OUTSIDE}"
+    name = h5py.h5i.get_name(target) if target is not None else None
+    if name is None:
+        return f"refers to an object with no name in the file. {_OUTSIDE}"
+    name = name.decode("utf-8", "replace")
+    if within is not None and not (name == within or name.startswith(within.rstrip("/") + "/")):
+        return (
+            f"refers to {name}, outside {within}, which a copy of {within} "
+            f"cannot take along. {_OUTSIDE}"
+        )
+    return None
+
+
+def _references_problem(
+    oid: Any, within: Optional[str], inside: set, cleared: set
+) -> Optional[str]:
+    """Why the object references `oid` holds cannot be read, or copied as
+    part of `within`, or None.
+
+    A reference reaches an object no link does -- one created without a
+    name, which a walk of the links never meets -- so its target is refused
+    unless it has a name of its own (and then the walk checks it). Copied
+    as part of `within`, a reference must stay inside it: HDF5 takes what
+    it points to along, so a target elsewhere would be duplicated into the
+    output as a stray copy, or, if it read another file, carry that.
+
+    References are read as raw addresses, and each distinct one is judged
+    once. One the walk met (`inside`, the objects below the group checked)
+    needs nothing more; any other is read as a reference and dereferenced,
+    which says what it points to. `cleared` holds the addresses judged
+    fine so far.
+    """
+    if isinstance(oid, h5py.h5d.DatasetID) and _reference_kind(oid.get_type()) == "object":
+        # What the file holds no values for reads as the fill value.
+        fill = h5py.Dataset(oid).fillvalue
+        if fill:
+            reason = _target(fill, oid, within)
+            if reason:
+                return reason
+    for addresses, fetch in _stored_references(oid):
+        held = np.flatnonzero(addresses)
+        if not held.size:
+            continue
+        unique, first = np.unique(addresses[held], return_index=True)
+        for address, index in zip(unique.tolist(), held[first].tolist()):
+            if address in inside or address in cleared:
+                continue
+            reason = _target(fetch(index), oid, within)
+            if reason:
+                return reason
+            cleared.add(address)
     return None
 
 
 def check_hdf5_contents(group: Any, path: Any = None, *, within: Optional[str] = None) -> None:
-    """Refuse an HDF5 file, or a group of one, that reads data from elsewhere.
+    """Refuse an HDF5 file, or a group of one, that reads data from
+    elsewhere, or holds references a copy cannot carry.
 
     Every link below `group` is looked at once, without reading any data:
     an external link opens another file, and a dataset stored externally or
     virtually reads one. None of these is something anndata writes, and
     any of them would quietly copy another file's contents into an output,
-    so the input is refused before anything is read from it. The object
-    references each object holds are followed too (`_object_problem`);
-    `within` names the element being copied, which they must stay inside.
+    so the input is refused before anything is read from it. References in
+    a form a copy cannot carry are refused too (`_object_problem`). Then
+    the plain object references each object holds are followed
+    (`_references_problem`), reading only what the file holds of them, a
+    block at a time; `within` names the element being copied, which they
+    must stay inside.
     """
     found: list = []
-    root_problem = _object_problem(group.id, within)
-    if root_problem:
-        found.append(("", root_problem))
+    inside: set = set()
+    holders: list = []
+
+    def examine(where: str, address: int, oid: Any) -> None:
+        if address in inside:
+            return  # another link to an object already looked at
+        inside.add(address)
+        reason, follow = _object_problem(oid, within)
+        if reason:
+            found.append((where, reason))
+        elif follow:
+            holders.append((where, oid))
 
     def visit(name: bytes, info: Any) -> None:
         if found:
             return
         where = name.decode("utf-8", "replace")
         if info.type == h5py.h5l.TYPE_EXTERNAL:
-            found.append((where, "is an external link into another file"))
+            found.append((where, f"is an external link into another file. {_OUTSIDE}"))
         elif info.type == h5py.h5l.TYPE_HARD:
-            reason = _object_problem(h5py.h5o.open(group.id, name), within)
-            if reason:
-                found.append((where, reason))
+            # A hard link's own record holds its object's address: asking
+            # the object would also measure a chunked dataset's index.
+            examine(where, info.u, h5py.h5o.open(group.id, name))
         elif info.type != h5py.h5l.TYPE_SOFT:
-            found.append((where, "is a user-defined link"))
+            found.append((where, f"is a user-defined link. {_OUTSIDE}"))
 
-    if is_hdf5_group(group):
+    examine("", h5py.h5o.get_info(group.id).addr, group.id)
+    if not found and is_hdf5_group(group):
         group.id.links.visit(visit, info=True)
+    cleared: set = set()
+    for where, oid in holders:
+        if found:
+            break
+        reason = _references_problem(oid, within, inside, cleared)
+        if reason:
+            found.append((where, reason))
     if found:
         where, reason = found[0]
         base = getattr(group, "name", "/") or "/"
         element = f"{base.rstrip('/')}/{where}".rstrip("/") or "/"
         source = f"'{path}'" if path is not None else "The input"
-        raise ExternalDataError(
-            f"{source} is refused: {element} {reason}. adata reads only "
-            "data held in the file itself."
-        )
+        raise ExternalDataError(f"{source} is refused: {element} {reason}.")
 
 
 def check_hdf5_file(path: Path) -> None:
@@ -453,7 +698,13 @@ HDF5_SUFFIXES = (".h5", ".hdf5", ".h5ad", ".h5mu", ".loom")
 
 def check_hdf5_inputs(path: Path) -> None:
     """`check_hdf5_file` for a source that is not opened through
-    `open_store`: an HDF5 file, or the HDF5 files in a folder of outputs."""
+    `open_store`: an HDF5 file, or the HDF5 files in a folder of outputs.
+
+    Run before anything opens the source to tell its format. A source, or
+    a file of a folder where an HDF5 file is looked for, that is no regular
+    file (a pipe, a socket, a device, or a link to one) is refused: opening
+    it to look inside can wait for ever.
+    """
     import os
 
     path = Path(path)
@@ -469,15 +720,29 @@ def check_hdf5_inputs(path: Path) -> None:
                 subfolders[:] = []
                 continue
             seen.add(real)
-            files.extend(
-                Path(folder, n) for n in sorted(names)
-                if Path(n).suffix in HDF5_SUFFIXES and Path(folder, n).is_file()
-            )
+            for name in sorted(names):
+                file = Path(folder, name)
+                if Path(name).suffix not in HDF5_SUFFIXES:
+                    continue
+                if file.is_file():
+                    files.append(file)
+                elif file.exists():
+                    _refuse_special(file)
+    elif path.exists() and not path.is_dir():
+        _refuse_special(path)
     else:
         return
     for file in files:
         if h5py.is_hdf5(file):
             check_hdf5_file(file)
+
+
+def _refuse_special(path: Path) -> None:
+    raise ValueError(
+        f"'{path}' is not a regular file (a pipe, a socket or a device): adata "
+        "reads stores from files, and opening this one to look inside could "
+        "wait for ever."
+    )
 
 
 class ZarrCodecError(ValueError):
@@ -634,25 +899,21 @@ def check_zarr_store(path: Path) -> None:
 
     A copy carries every file, and a reader of the copy may use any of
     them: an array's own metadata, the consolidated index, an index a
-    group's metadata embeds. So in every folder, through linked folders as
-    a copy goes through them, each metadata file zarr would open is read as
-    JSON and every codec in it checked. The files are opened by their names
-    through the filesystem, as zarr opens them, so a case-insensitive one
-    finds `.ZARRAY` for `.zarray` here as it does there. A metadata file
-    that is not JSON is refused too: no reader could use it either.
+    group's metadata embeds. So in every folder each metadata file zarr
+    would open is read as JSON, through a link as zarr reads it, and every
+    codec in it checked. A linked folder is not gone into: a copy refuses
+    one (`copy_path`), and one can lead anywhere, the whole disk for a link
+    to /. The files are opened by their names through the filesystem, as
+    zarr opens them, so a case-insensitive one finds `.ZARRAY` for
+    `.zarray` here as it does there. A metadata file that is not JSON is
+    refused too: no reader could use it either.
     """
     import json
     import os
     import posixpath
 
     path = Path(path)
-    seen = set()
-    for folder, subfolders, _ in os.walk(path, followlinks=True):
-        real = os.path.realpath(folder)
-        if real in seen:
-            subfolders[:] = []
-            continue
-        seen.add(real)
+    for folder, _, _ in os.walk(path):
         here = Path(folder).relative_to(path).as_posix()
         for name in sorted(ZARR_METADATA_FILES):
             source = Path(folder, name)
@@ -830,11 +1091,42 @@ def _decoded(value: Any) -> Any:
     return value
 
 
+def holds_references(dtype: Any) -> bool:
+    """Does a value of this dtype, as h5py reads an HDF5 type, hold an HDF5
+    reference: as itself, in a field, in a subarray, or in a
+    variable-length sequence?"""
+    if dtype is None:
+        return False
+    dtype = np.dtype(dtype)
+    if h5py.check_ref_dtype(dtype) is not None:
+        return True
+    if dtype.names:
+        return any(holds_references(dtype.fields[name][0]) for name in dtype.names)
+    if dtype.subdtype is not None:
+        return holds_references(dtype.subdtype[0])
+    base = h5py.check_vlen_dtype(dtype)
+    return isinstance(base, np.dtype) and holds_references(base)
+
+
 def _is_reference(value: Any) -> bool:
+    """Does an attribute's value hold an HDF5 reference, at any depth?
+
+    h5py does not always say so in the dtype: a record's reference field
+    and a variable-length sequence of references come back as `object`,
+    so their values are looked at too.
+    """
     if isinstance(value, (h5py.Reference, h5py.RegionReference)):
         return True
     dtype = getattr(value, "dtype", None)
-    return dtype is not None and h5py.check_ref_dtype(dtype) is not None
+    if dtype is None:
+        return False
+    if holds_references(dtype):
+        return True
+    if dtype.names:
+        return any(_is_reference(value[name]) for name in dtype.names)
+    if dtype.kind == "O":
+        return any(_is_reference(item) for item in np.asarray(value).flat)
+    return False
 
 
 def _attrs_owner(attrs: Any) -> str:
@@ -1862,7 +2154,8 @@ def _refuse_unportable(src: Any, target_backend: str) -> None:
     dtype = src.dtype
     fields = [dtype.fields[f][0] for f in dtype.names] if dtype.names else [dtype]
     for sub in fields:
-        if h5py.check_ref_dtype(sub) is not None:
+        # In a subarray or a variable-length sequence as much as bare.
+        if holds_references(sub):
             raise ValueError(
                 f"{src.name} holds HDF5 object references, which cannot be "
                 "copied out of its file on their own."
@@ -2075,19 +2368,303 @@ def copy_store_contents(
         copy_tree(src_root[key], dst_root, key, compression=compression)
 
 
+class ZarrLinkError(ValueError):
+    """A Zarr store holds a link, or a file, that a copy will not take."""
+
+
+#: The files zarr reads from a node's folder besides an array's chunks.
+_ZARR_NODE_FILES = ZARR_METADATA_FILES | {".zattrs"}
+
+#: An index in a chunk key, as zarr writes one: no sign, no leading zero.
+_KEY_INDEX = re.compile(r"0|[1-9][0-9]*")
+
+#: The metadata files zarr reads in a node's folder, by Zarr version and
+#: kind of node; and, in v2, the consolidated index at the root, where
+#: zarr opens a store.
+_NODE_FILES = {
+    (2, "array"): frozenset({".zarray", ".zattrs"}),
+    (2, "group"): frozenset({".zgroup", ".zattrs"}),
+    (3, "array"): frozenset({"zarr.json"}),
+    (3, "group"): frozenset({"zarr.json"}),
+}
+
+
+def _metadata_document(path: Path) -> Any:
+    """A metadata file's JSON, read as zarr reads it (through a link), or
+    None when there is none to read."""
+    import json
+
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _store_version(root: Path) -> int:
+    """The Zarr version zarr opens a store as: 3 when its root's zarr.json,
+    which zarr looks for first, describes a node; else 2."""
+    document = _metadata_document(root / "zarr.json")
+    return 3 if (
+        isinstance(document, dict) and document.get("zarr_format") == 3
+        and document.get("node_type") in ("array", "group")
+    ) else 2
+
+
+def _node_kind(folder: Path, version: int) -> Optional[str]:
+    """What `folder`'s own metadata makes it in a store of `version`:
+    "array", "group", or None. Asked of the filesystem, as zarr asks it,
+    and only metadata zarr could read counts: a JSON object of the
+    store's version, saying what node it is."""
+
+    def document(name: str) -> dict:
+        found = _metadata_document(folder / name)
+        return found if isinstance(found, dict) and found.get("zarr_format") == version else {}
+
+    if version == 3:
+        kind = document("zarr.json").get("node_type")
+        return kind if kind in ("array", "group") else None
+    array, group = bool(document(".zarray")), bool(document(".zgroup"))
+    if array == group:
+        return None  # neither, or both, which zarr refuses
+    return "array" if array else "group"
+
+
+def _chunk_keys(folder: Path, version: int) -> Any:
+    """Which paths below an array's folder zarr reads as its chunks: a
+    test of a path relative to the folder, true for the key the array's
+    chunk key encoding gives each chunk of its grid, and nothing else.
+
+    A v2 array joins a chunk's indices with its `dimension_separator` (`.`
+    unless it says `/`), `0` for a 0-d array; a v3 array's `default`
+    encoding writes `c` and each index after its separator (`/` unless it
+    says `.`), and its `v2` encoding writes v2's keys. Metadata this cannot
+    read for that raises ValueError, saying what.
+    """
+    import json
+
+    if version == 2:
+        document = json.loads((folder / ".zarray").read_bytes())
+        shape, chunks = document["shape"], document["chunks"]
+        separator, prefix = document.get("dimension_separator") or ".", None
+    else:
+        document = json.loads((folder / "zarr.json").read_bytes())
+        grid = document["chunk_grid"]
+        if grid.get("name") != "regular":
+            raise ValueError(f"a {grid.get('name')!r} chunk grid")
+        shape, chunks = document["shape"], grid["configuration"]["chunk_shape"]
+        encoding = document.get("chunk_key_encoding") or {"name": "default"}
+        configuration = encoding.get("configuration") or {}
+        if encoding.get("name") == "default":
+            separator, prefix = configuration.get("separator", "/"), "c"
+        elif encoding.get("name") == "v2":
+            separator, prefix = configuration.get("separator", "."), None
+        else:
+            raise ValueError(f"the chunk key encoding {encoding.get('name')!r}")
+    if (
+        separator not in (".", "/")
+        or not isinstance(shape, list) or not isinstance(chunks, list)
+        or len(shape) != len(chunks)
+        or not all(type(n) is int and n >= 0 for n in shape)
+        or not all(type(n) is int and n > 0 for n in chunks)
+    ):
+        raise ValueError(f"shape {shape!r} in chunks {chunks!r}")
+    counts = [-(-n // c) for n, c in zip(shape, chunks)]
+
+    def is_chunk(key: str) -> bool:
+        if prefix is not None:
+            if key == prefix:
+                return not counts
+            if not key.startswith(prefix + separator):
+                return False
+            key = key[len(prefix) + 1:]
+        elif not counts:
+            return key == "0"
+        parts = key.split(separator)
+        return len(parts) == len(counts) and all(
+            _KEY_INDEX.fullmatch(part) is not None and int(part) < count
+            for part, count in zip(parts, counts)
+        )
+
+    return is_chunk
+
+
+def _same_entry(left: Path, right: Path) -> bool:
+    import os
+
+    try:
+        a, b = os.lstat(left), os.lstat(right)
+    except OSError:
+        return False
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _keep_link(source: str, target: Path) -> None:
+    """Make `target` the link `source` is, in a folder the copy may have
+    made read-only already, as the source's was."""
+    import os
+    import stat
+
+    pointing = os.readlink(source)
+    try:
+        os.symlink(pointing, target)
+    except PermissionError:
+        mode = target.parent.stat().st_mode
+        os.chmod(target.parent, mode | stat.S_IWUSR)
+        try:
+            os.symlink(pointing, target)
+        finally:
+            os.chmod(target.parent, stat.S_IMODE(mode))
+
+
+def _copy_zarr_files(src: Path, dst: Path) -> None:
+    """Copy a Zarr store as files into `dst`, a folder made for it, as
+    `shutil.copytree` does, except for links.
+
+    zarr reads a store's files through links, and datalad, git-annex and
+    DVC keep every file of a store as one, so a link that is a file zarr
+    reads is copied as the file it points at, as anndata would read it.
+    Those are the files of the nodes zarr reaches, going down the store's
+    groups from its root, in the store's own Zarr version, each with
+    metadata zarr could read: each node's metadata (`zarr.json`; a v2
+    node's `.zarray` or `.zgroup` and `.zattrs`, and the root's `.zmetadata`
+    in v2), and an array's chunks, each by the key the array's chunk key
+    encoding gives a chunk of its grid. Any other
+    link is copied as the link it is, whatever it is named and whatever
+    metadata sits beside it: it is part of no element, and what it points
+    at, anywhere on the disk, never becomes a file of the copy. A link
+    where an array keeps its chunks, in an array whose metadata does not
+    say which files those are, is refused. So is a link to a folder, since
+    following one can lead out of the store (a link to / would copy the
+    disk), and, where zarr reads a file, a link to nothing, since the copy
+    would read as a missing chunk's fill values, or to anything but a
+    regular file, which could be a pipe that never ends. A file that is
+    neither regular nor a folder is refused for the same reason. Each is
+    refused before anything in its folder is copied. Only links are looked
+    through: the rest is copied as copytree copies it, from what each
+    folder's listing says.
+    """
+    import os
+    import stat
+
+    version = _store_version(src)
+    nodes: Dict[Path, Optional[str]] = {}
+    keys: Dict[Path, Any] = {}
+    #: Links to copy as links, once copytree has made their folders.
+    kept: List[tuple] = []
+
+    def where(path: Path) -> str:
+        return path.relative_to(src).as_posix()
+
+    def refuse(path: Path, what: str) -> ZarrLinkError:
+        return ZarrLinkError(f"'{src}' is refused: {where(path)} {what}.")
+
+    def node(folder: Path) -> Optional[str]:
+        """What zarr reaches `folder` as, going down the store's groups
+        from its root: "array", "group", or None. Metadata planted in a
+        folder zarr does not reach that way -- inside an array, below a
+        folder that is no group, or of the other Zarr version -- makes it
+        no node."""
+        if folder not in nodes:
+            if folder == src:
+                nodes[folder] = _node_kind(folder, version)
+            elif src not in folder.parents or node(folder.parent) != "group":
+                nodes[folder] = None
+            else:
+                nodes[folder] = _node_kind(folder, version)
+        return nodes[folder]
+
+    def array_of(folder: Path) -> Optional[Path]:
+        """The folder of the array whose chunks `folder` would hold."""
+        while True:
+            kind = node(folder)
+            if kind is not None or folder == src or src not in folder.parents:
+                return folder if kind == "array" else None
+            folder = folder.parent
+
+    def zarr_reads(path: Path) -> bool:
+        name, folder = path.name, path.parent
+        if name not in _ZARR_NODE_FILES and name.lower() in _ZARR_NODE_FILES and _same_entry(
+            folder / name.lower(), path
+        ):
+            name = name.lower()  # as a case-insensitive filesystem finds it
+        kind = node(folder)
+        if kind is not None and name in _NODE_FILES[version, kind]:
+            return True
+        if name == ".zmetadata" and folder == src and (version, kind) == (2, "group"):
+            return True
+        array = array_of(folder)
+        if array is None:
+            return False
+        if array not in keys:
+            try:
+                keys[array] = _chunk_keys(array, version)
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+                raise refuse(
+                    path,
+                    f"is a link where the array {where(array) if array != src else '(the root)'} "
+                    f"keeps its chunks, and its metadata does not say which files those are "
+                    f"({type(error).__name__}: {error})",
+                ) from None
+        return keys[array](path.relative_to(array).as_posix())
+
+    def check(folder: str, names: List[str]) -> set:
+        skip = set()
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if not entry.is_symlink():
+                    if not (entry.is_file(follow_symlinks=False) or entry.is_dir(follow_symlinks=False)):
+                        raise refuse(path, "is neither a file nor a folder")
+                    continue
+                try:
+                    mode: Optional[int] = os.stat(path).st_mode
+                except OSError:  # a link to nothing, or a loop of links
+                    mode = None
+                if mode is not None and stat.S_ISDIR(mode):
+                    raise refuse(
+                        path,
+                        "is a link to a folder, which a copy does not follow, as "
+                        "it can lead out of the store. Replace the link with the "
+                        "folder it points at",
+                    )
+                if not zarr_reads(path):
+                    skip.add(entry.name)
+                    kept.append((entry.path, dst / where(path)))
+                elif mode is None or not stat.S_ISREG(mode):
+                    raise refuse(
+                        path,
+                        f"is a link to {os.readlink(path)}, which "
+                        + ("does not exist" if mode is None else "is not a regular file")
+                        + ", where zarr reads a file of the store",
+                    )
+        return skip
+
+    shutil.copytree(src, dst, ignore=check, dirs_exist_ok=True)
+    for source, target in kept:
+        _keep_link(source, target)
+
+
 def copy_path(src: Path, dst: Path) -> None:
+    """Copy a store to `dst`, which must not exist: an HDF5 file as it is,
+    a Zarr store as its files (`_copy_zarr_files`), checked for codecs
+    before and after."""
+    import os
+
     src = Path(src)
     dst = Path(dst)
     if is_zarr_path(src):
-        if dst.exists():
+        if dst.exists() or dst.is_symlink():
             raise FileExistsError(f"Destination '{dst}' already exists.")
         check_zarr_store(src)
-        shutil.copytree(src, dst)
+        os.mkdir(dst)
         try:
+            _copy_zarr_files(src, dst)
             # What was copied, which no one else writes: the source may
             # have changed between the check and the copy.
             check_zarr_store(dst)
-        except ZarrCodecError:
+        except BaseException:
             shutil.rmtree(dst, ignore_errors=True)
             raise
         return

@@ -69,7 +69,13 @@ from adata.storage import (
 )
 from adata.util.markup import literal
 from adata.util.names import natural_sorted
-from adata.util.staging import check_free_space, disk_size, staged_outputs
+from adata.util.staging import (
+    SCRATCH_TAG,
+    check_free_space,
+    disk_size,
+    scratch_file,
+    staged_outputs,
+)
 
 MERGE_STRATEGIES = ("same", "unique", "first", "only")
 #: What the CLI accepts. "drop" is the default and maps to no merge at all.
@@ -971,21 +977,23 @@ def _bucket_scratch(dst_parent: Any) -> Iterator[Any]:
     """A group for the buckets, in a temporary HDF5 file beside the output,
     whatever the output is, and gone afterwards.
 
-    Beside the output rather than in the system temp directory, which on a
-    cluster node is often far too small. HDF5 for a Zarr output too: inside
-    a Zarr store every write to a bucket rewrites that array's metadata, and
-    putting a CSC matrix together there took sixty times as long.
+    Beside the output and named after it (`staging.scratch_file`), so that a
+    run killed outright leaves it where the next run's leftover check finds
+    it. HDF5 for a Zarr output too: inside a Zarr store every write to a
+    bucket rewrites that array's metadata, and putting a CSC matrix together
+    there took sixty times as long.
     """
     if is_zarr_group(dst_parent):
         root = getattr(dst_parent.store, "root", None)
-        where = Path(root).parent if root is not None else None
+        store = Path(root) if root is not None else None
     else:
-        where = Path(str(dst_parent.file.filename)).parent
-    fd, path = tempfile.mkstemp(
-        prefix=".adata-", suffix=".concat-scratch.h5",
-        dir=str(where) if where is not None and where.is_dir() else None,
-    )
-    os.close(fd)
+        store = Path(str(dst_parent.file.filename))
+    if store is not None:
+        path = scratch_file(store)
+    else:  # pragma: no cover - a Zarr store with no folder of its own
+        fd, name = tempfile.mkstemp(prefix="adata-", suffix=".concat-scratch.h5")
+        os.close(fd)
+        path = Path(name)
     try:
         with h5py.File(path, "w") as handle:
             yield handle.create_group("buckets")
@@ -1840,7 +1848,10 @@ def _check_space(inputs: _Inputs, output: Path, check: bool) -> None:
         return
     scratch = _scratch_size(inputs)
     if scratch:
-        check_free_space(output.with_name(f".{output.name}.scratch.h5"), scratch)
+        # Where `scratch_file` puts it: beside the store an output that is a
+        # symlink points at, which may be on another disk than the link.
+        target = Path(os.path.realpath(output))
+        check_free_space(target.with_name(f"{target.name}{SCRATCH_TAG}*.h5"), scratch)
 
 
 def _inputs_zarr_format(formats: Sequence[Optional[int]]) -> Optional[int]:

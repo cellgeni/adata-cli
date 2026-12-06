@@ -644,7 +644,7 @@ def test_every_store_writer_checks_free_space_first(tmp_path, monkeypatch):
         assert "--no-space-check" in _out(result)
         assert _snapshot(src) == before
         assert not out.exists()
-        assert not list((tmp_path / "parts").glob("*.*")) if (tmp_path / "parts").exists() else True
+        assert not (tmp_path / "parts").exists(), "split made its folder first"
     assert _debris(tmp_path) == []
 
 
@@ -683,15 +683,192 @@ def test_the_subset_estimate_follows_the_selection(tmp_path, monkeypatch):
     from adata.core import subset as subset_mod
     from adata.util.staging import disk_size
 
-    src = _rich_store(tmp_path / "in.h5ad")
+    src = tmp_path / "in.h5ad"
+    ad.AnnData(
+        X=np.random.default_rng(0).random((2000, 500), dtype="float32"),
+        obs=pd.DataFrame({"grp": ["a"] * 20 + ["b"] * 1980},
+                         index=[f"c{i}" for i in range(2000)]),
+    ).write_h5ad(src)
     seen = []
     monkeypatch.setattr(
         subset_mod, "check_free_space", lambda out, needed, check: seen.append(needed())
     )
     for query in ("grp == a", "grp in a,b"):
-        runner.invoke(app, _args(["subset", src, "-o", tmp_path / f"{len(seen)}.h5ad",
-                                  "-q", query]))
-    assert seen == [pytest.approx(disk_size(src) / 2), disk_size(src)]
+        result = runner.invoke(app, _args(["subset", src, "-o",
+                                           tmp_path / f"{len(seen)}.h5ad", "-q", query]))
+        assert result.exit_code == 0, _out(result)
+    assert disk_size(tmp_path / "0.h5ad") <= seen[0] < disk_size(src) / 10
+    assert seen[1] == disk_size(src)
+
+
+def test_a_var_subset_estimate_counts_what_does_not_shrink_with_var(tmp_path, monkeypatch):
+    """F189: the estimate scaled the whole store by the shares of obs and of
+    var kept, as if obs, obsm and obsp shrank with var. Keeping 1 of 100
+    genes of a store whose obsm was most of it asked for 1% of an output
+    nearly its size, so a disk with a third of that free passed the check.
+    Each element is sized by the axes it is aligned to now, against the
+    output itself as the oracle."""
+    from adata.core import subset as subset_mod
+    from adata.util.staging import disk_size
+
+    n = 4000
+    src = tmp_path / "in.h5ad"
+    whole = ad.AnnData(
+        X=np.zeros((n, 100), dtype="float32"),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(n)]),
+        var=pd.DataFrame(index=[f"g{i}" for i in range(100)]),
+        obsm={"X_big": np.random.default_rng(0).random((n, 300))},
+    )
+    whole.write_h5ad(src)
+    names = tmp_path / "genes.txt"
+    names.write_text("g0\n")
+
+    seen = []
+    real = subset_mod.check_free_space
+    monkeypatch.setattr(subset_mod, "check_free_space",
+                        lambda out, needed, check=True: seen.append(needed()))
+    out = tmp_path / "out.h5ad"
+    result = runner.invoke(app, _args(["subset", src, "-o", out, "--var", names]))
+    assert result.exit_code == 0, _out(result)
+    written = disk_size(out)
+    assert written > disk_size(src) / 2, "obsm is copied whole"
+    assert abs(seen[0] - written) <= 0.05 * written, (seen[0], written)
+    got = ad.read_h5ad(out)
+    assert got.shape == (n, 1)
+    assert np.array_equal(got.obsm["X_big"], whole.obsm["X_big"])
+
+    # A disk with room for 30% of it, which the old estimate passed.
+    monkeypatch.setattr(subset_mod, "check_free_space", real)
+    _tiny_disk(monkeypatch, free=int(written * 0.3))
+    again = tmp_path / "again.h5ad"
+    result = runner.invoke(app, _args(["subset", src, "-o", again, "--var", names]))
+    assert result.exit_code == 1
+    assert "Not enough free space" in _out(result)
+    assert not again.exists()
+
+
+def test_a_split_estimate_counts_what_every_group_copies_whole(tmp_path, monkeypatch):
+    """F189, in split: its estimate scaled the whole store by the rows its
+    groups keep, about the store's own size, though every group's store
+    holds the whole of uns and of var. Ten groups of a store whose uns held
+    an image asked for about a quarter of what they wrote."""
+    from adata.commands import split as split_mod
+    from adata.util.staging import disk_size
+
+    sp = pytest.importorskip("scipy.sparse")
+    src = tmp_path / "in.h5ad"
+    ad.AnnData(
+        X=sp.random(3000, 400, density=0.1, format="csr", dtype="float32", random_state=0),
+        obs=pd.DataFrame({"s": [f"s{i % 10}" for i in range(3000)]},
+                         index=[f"c{i}" for i in range(3000)]),
+        uns={"image": np.random.default_rng(1).integers(0, 255, (400, 400, 3), dtype="uint8")},
+    ).write_h5ad(src)
+    seen = []
+    monkeypatch.setattr(split_mod, "check_free_space",
+                        lambda out, needed, check=True: seen.append(needed()))
+    parts = tmp_path / "parts"
+    result = runner.invoke(app, _args(["split", src, "--by", "s", "-o", parts,
+                                       "--no-manifest"]))
+    assert result.exit_code == 0, _out(result)
+    stores = sorted(parts.glob("*.h5ad"))
+    assert len(stores) == 10
+    written = sum(disk_size(p) for p in stores)
+    assert 0.8 * written <= seen[0] <= 1.25 * written, (seen[0], written)
+    for store in stores:
+        assert ad.read_h5ad(store).uns["image"].shape == (400, 400, 3)
+
+
+def test_a_var_subset_estimate_keeps_a_csr_matrixs_offsets_whole(tmp_path, monkeypatch):
+    """F189 review: a CSR matrix's indptr holds an offset for every row
+    however few columns are kept, and the estimate scaled it by the share
+    of var too: keeping a few genes of a store of millions of cells missed
+    8 bytes a cell for each matrix."""
+    from adata.core import subset as subset_mod
+    from adata.util.staging import disk_size
+
+    sp = pytest.importorskip("scipy.sparse")
+    n = 50_000
+
+    def matrix(seed):
+        csr = sp.random(n, 100, density=0.001, format="csr", dtype="float32",
+                        random_state=seed)
+        csr.indptr = csr.indptr.astype("int64")
+        return csr
+
+    src = tmp_path / "in.h5ad"
+    whole = ad.AnnData(
+        X=matrix(0),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(n)]),
+        var=pd.DataFrame(index=[f"g{i}" for i in range(100)]),
+        layers={f"l{k}": matrix(k + 1) for k in range(4)},
+    )
+    whole.write_h5ad(src)
+    names = tmp_path / "genes.txt"
+    names.write_text("g0\n")
+    seen = []
+    monkeypatch.setattr(subset_mod, "check_free_space",
+                        lambda out, needed, check=True: seen.append(needed()))
+    out = tmp_path / "out.h5ad"
+    result = runner.invoke(app, _args(["subset", src, "-o", out, "--var", names]))
+    assert result.exit_code == 0, _out(result)
+
+    import h5py
+
+    with h5py.File(out, "r") as handle:
+        offsets = sum(handle[f"{m}/indptr"].id.get_storage_size()
+                      for m in ["X"] + [f"layers/l{k}" for k in range(4)])
+    assert offsets >= 5 * (n + 1) * 8, "the offsets stay whole"
+    # The offsets are about half the output: scaled by var, the estimate
+    # came to half of it.
+    assert abs(seen[0] - disk_size(out)) <= 0.2 * disk_size(out), (seen[0], disk_size(out))
+    got = ad.read_h5ad(out)
+    assert np.array_equal(got.X.toarray(), whole[:, ["g0"]].X.toarray())
+    assert np.array_equal(got.layers["l3"].toarray(), whole[:, ["g0"]].layers["l3"].toarray())
+
+
+def test_a_zarr_sources_estimate_walks_it_once(tmp_path, monkeypatch):
+    """F189 review: for a Zarr source and an HDF5 output, each element was
+    sized by asking zarr for its stored bytes, a second listing of every
+    folder in the store on top of the walk that sized the whole. One walk
+    now gives both."""
+    from adata.core import subset as subset_mod
+    from adata.storage import open_store
+    from adata.util.staging import disk_size
+
+    n = 4000
+    src = tmp_path / "in.zarr"
+    with ad.settings.override(zarr_write_format=3):
+        ad.AnnData(
+            X=np.zeros((n, 100), dtype="float32"),
+            obs=pd.DataFrame(index=[f"c{i}" for i in range(n)]),
+            var=pd.DataFrame(index=[f"g{i}" for i in range(100)]),
+            obsm={"X_big": np.random.default_rng(0).random((n, 300))},
+        ).write_zarr(src)
+    folders = sum(1 for _ in os.walk(src))
+    real_scandir = os.scandir
+    listed = []
+
+    def scandir(path="."):
+        if not isinstance(path, int):
+            where = Path(os.fsdecode(path))
+            if where == src or src in where.parents:
+                listed.append(where)
+        return real_scandir(path)
+
+    with open_store(src, "r") as store:
+        monkeypatch.setattr(os, "scandir", scandir)
+        estimate = subset_mod.estimated_size(src, store.root, [(None, np.array([0]))])
+        monkeypatch.setattr(os, "scandir", real_scandir)
+    assert len(listed) == folders, (len(listed), folders)
+
+    # And it is about what the subset writes: Zarr compresses obsm, which
+    # the HDF5 output does not.
+    names = tmp_path / "genes.txt"
+    names.write_text("g0\n")
+    out = tmp_path / "out.h5ad"
+    result = runner.invoke(app, _args(["subset", src, "-o", out, "--var", names]))
+    assert result.exit_code == 0, _out(result)
+    assert 0.8 * disk_size(out) <= estimate <= 1.2 * disk_size(out), (estimate, disk_size(out))
 
 
 def test_the_recast_estimate_counts_only_the_matrix_that_grows(tmp_path, monkeypatch):
@@ -1327,6 +1504,65 @@ def test_every_leftover_is_named_at_once(tmp_path):
     assert "a.adata-tmp.h5ad" in text and "b.adata-tmp.h5ad" in text
     assert sorted(p.name for p in parts.iterdir()) == ["a.adata-tmp.h5ad",
                                                        "b.adata-tmp.h5ad"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("command", ["concat", "recast"])
+def test_scratch_left_by_a_killed_run_is_named_by_the_next(tmp_path, command):
+    """F191: concat's CSC buckets and recast's transpose write scratch
+    beside the output, under a hidden name of their own, deleted only in a
+    `finally`. A run killed outright (SIGKILL, the out-of-memory killer)
+    left it there, and the rerun's refusal named only the temporary output,
+    so the scratch, 16 bytes or more an entry, outlived the clean-up. It is
+    named after the output now, and the refusal names it with the rest."""
+    import shutil
+
+    sp = pytest.importorskip("scipy.sparse")
+    inputs = []
+    for i in range(2):
+        path = tmp_path / f"in{i}.h5ad"
+        ad.AnnData(X=sp.random(300, 50, density=0.2, format="csc", random_state=i,
+                               dtype=np.float32),
+                   obs=pd.DataFrame(index=[f"c{i}-{j}" for j in range(300)])).write_h5ad(path)
+        inputs.append(path)
+    out = tmp_path / "out.h5ad"
+    argv = {
+        "concat": ["concat", *inputs, "-o", out],
+        "recast": ["recast", inputs[0], "X", "-o", out, "--layout", "csr"],
+    }[command]
+    # Killed while the scratch is full: concat's buckets about to be read,
+    # the transpose's third pass about to start.
+    script = (
+        "import os, signal, sys\n"
+        "from adata.core import concat, recast\n"
+        "def kill(*a, **k):\n"
+        "    os.kill(os.getpid(), signal.SIGKILL)\n"
+        "concat._ColumnBuckets.runs = kill\n"
+        "recast._bucket_runs = kill\n"
+        "sys.argv = ['adata'] + sys.argv[1:]\n"
+        "from adata.cli import main\n"
+        "main()\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script, *map(str, argv)],
+                          capture_output=True, text=True)
+    assert proc.returncode == -signal.SIGKILL, proc.stderr[-2000:]
+    left = [p.name for p in tmp_path.iterdir()
+            if "adata-" in p.name and not p.name.endswith(".adata-lock")]
+    assert any("out.h5ad.adata-scratch-" in name for name in left), left
+
+    result = runner.invoke(app, _args(argv))
+    assert result.exit_code == 1
+    text = _flat(result)
+    assert all(name in text for name in left), (left, text)
+
+    for name in left:
+        (shutil.rmtree if (tmp_path / name).is_dir() else os.unlink)(tmp_path / name)
+    result = runner.invoke(app, _args(argv))
+    assert result.exit_code == 0, _out(result)
+    assert _debris(tmp_path) == []
+    expected = (ad.concat([ad.read_h5ad(p) for p in inputs]).X if command == "concat"
+                else ad.read_h5ad(inputs[0]).X)
+    assert np.array_equal(ad.read_h5ad(out).X.toarray(), expected.toarray())
 
 
 # ---------------------------------------------------------------------------
