@@ -289,6 +289,190 @@ def test_converting_onto_the_input_is_refused(tmp_path, backend):
     assert _read(source).shape == (30, 12)
 
 
+def _run_beside_a_fifo(fifo: Path, *args) -> str:
+    """`adata` run as the command, in a process killed if it hangs on
+    `fifo`: its exit code must be 1, and its stderr is returned."""
+    import os
+    import signal
+    import subprocess
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "from adata.cli import main; main()", *map(str, args)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=True,
+    )
+    try:
+        _, err = proc.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        try:  # let go of a reader still waiting on the FIFO
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+        proc.wait()
+        pytest.fail(f"adata {' '.join(map(str, args))} hung opening {fifo.name}")
+    assert proc.returncode == 1, err
+    return " ".join(err.split())
+
+
+def test_an_external_link_is_refused_before_a_sniffer_follows_it(tmp_path):
+    """F166: convert told an input's format before the HDF5 guard ran, and
+    the loom sniffer opened /matrix through its external link: one to a
+    FIFO hung the run for good, where the guard would have refused the
+    link. The guard now runs on every input before anything else opens it.
+    Run as the command, in a process that can be killed if it hangs."""
+    import os
+
+    fifo = tmp_path / "pipe.h5"
+    os.mkfifo(fifo)
+    src = tmp_path / "in.loom"
+    with h5py.File(src, "w") as f:
+        f["matrix"] = h5py.ExternalLink(str(fifo), "/m")
+        f.create_group("row_attrs")
+        f.create_group("col_attrs")
+    err = _run_beside_a_fifo(fifo, "convert", src, "-o", tmp_path / "out.h5ad")
+    assert "/matrix is an external link into another file" in err
+    assert not (tmp_path / "out.h5ad").exists()
+
+
+@pytest.mark.parametrize("where", ["matrix-of-a-folder", "source"])
+def test_a_pipe_where_an_hdf5_file_is_read_is_refused(tmp_path, where):
+    """F166: the guard looked at regular files only, so a pipe in a folder
+    source where its matrix belongs, or given as the source, went
+    unchecked, and the sniffer opening it to tell its format waited for
+    ever. A file that is no regular file, where an HDF5 file is read, is
+    refused before anything opens it."""
+    import os
+
+    from tests.conftest import write_visium_outs
+
+    if where == "source":
+        fifo = src = tmp_path / "pipe.h5ad"
+    else:
+        src = write_visium_outs(tmp_path / "run").outs
+        fifo = src / "filtered_feature_bc_matrix.h5"
+        fifo.unlink()
+    os.mkfifo(fifo)
+    err = _run_beside_a_fifo(fifo, "convert", src, "-o", tmp_path / "out.h5ad")
+    assert f"'{fifo}' is not a regular file" in err
+    assert not (tmp_path / "out.h5ad").exists()
+
+
+def _folder_source(kind: str, tmp_path: Path):
+    """A folder of outputs as the tool that writes it lays it out, and the
+    counts its matrix holds."""
+    from tests import conftest
+
+    if kind == "visium":
+        truth = conftest.write_visium_outs(tmp_path / "run")
+        return truth.outs, truth.counts
+    if kind == "xenium":
+        truth = conftest.write_xenium_bundle(tmp_path / "xenium")
+        return truth.bundle, truth.counts
+    if kind == "parse":
+        run = conftest.write_parse_run(tmp_path / "parse")
+        return run.root, run.dge().counts
+    counts = np.random.default_rng(0).poisson(1.0, (20, 5))
+    folder = conftest.write_10x_mtx(
+        tmp_path / "mtx", counts, barcodes=[f"c{i}-1" for i in range(20)],
+        ids=[f"g{i}" for i in range(5)], names=[f"G{i}" for i in range(5)],
+    )
+    return folder, counts
+
+
+@pytest.mark.parametrize("kind", ["visium", "xenium", "10x-mtx", "parse"])
+def test_a_folder_source_is_checked_for_free_space(tmp_path, kind, monkeypatch):
+    """F168: the free-space check ran only for a file or a Zarr source, so
+    a Space Ranger outs/, a Xenium bundle, an MTX folder or a Parse run
+    converted to .h5ad was written however little room the disk had, where
+    a full disk can abort the HDF5 library past any cleanup. A folder is
+    measured by the files its conversion reads, its matrix and tables:
+    a BAM beside them, which no conversion reads, is not counted."""
+    from collections import namedtuple
+
+    import adata.util.staging as staging
+
+    folder, counts = _folder_source(kind, tmp_path)
+    (folder / "possorted_genome_bam.bam").write_bytes(bytes(8 << 20))
+    usage = namedtuple("usage", "total used free")
+    out = tmp_path / "out.h5ad"
+
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda p: usage(10**12, 10**12 - 1, 1))
+    result = runner.invoke(app, ["convert", str(folder), "-o", str(out)])
+    assert result.exit_code == 1, _out(result)
+    assert "Not enough free space" in _out(result) and "--no-space-check" in _out(result)
+    assert not out.exists()
+
+    # Room for what is read, not for the BAM.
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda p: usage(10**12, 0, 4 << 20))
+    result = runner.invoke(app, ["convert", str(folder), "-o", str(out)])
+    assert result.exit_code == 0, _out(result)
+    np.testing.assert_array_equal(_read(out).X.toarray(), counts)
+
+
+def test_a_store_kept_as_links_is_measured_by_what_they_point_at(tmp_path, monkeypatch):
+    """F168: a Zarr store whose files are links, as datalad, git-annex and
+    DVC keep one, was measured by the size of its links, a few bytes each,
+    so converting it to .h5ad was never refused for space. It is measured
+    by the files the links point at."""
+    import os
+    from collections import namedtuple
+
+    import adata.util.staging as staging
+
+    obj = _object()
+    src = _write(obj, tmp_path / "in.zarr", "zarr2")
+    files = sorted(p for p in src.rglob("*") if p.is_file())
+    held = sum(p.stat().st_size for p in files)
+    objects = tmp_path / ".git" / "annex" / "objects"
+    objects.mkdir(parents=True)
+    for i, file in enumerate(files):
+        kept = objects / f"key{i}"
+        file.rename(kept)
+        file.symlink_to(os.path.relpath(kept, file.parent))
+    assert sum(p.lstat().st_size for p in files) < held // 4
+    usage = namedtuple("usage", "total used free")
+    out = tmp_path / "out.h5ad"
+
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda p: usage(10**12, 0, held // 2))
+    result = runner.invoke(app, ["convert", str(src), "-o", str(out)])
+    assert result.exit_code == 1, _out(result)
+    assert "Not enough free space" in _out(result)
+
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda p: usage(10**12, 0, held * 2))
+    result = runner.invoke(app, ["convert", str(src), "-o", str(out)])
+    assert result.exit_code == 0, _out(result)
+    back = _read(out)
+    np.testing.assert_array_equal(back.X.toarray(), obj.X.toarray())
+    assert list(back.obs_names) == list(obj.obs_names)
+
+
+def test_the_estimate_walks_no_list_of_names(tmp_path):
+    """F168: measuring the files a plan reads walked every list in it, an
+    item at a time, the text importer's row names included: two million
+    took 2.8 s and 75 MB before anything was written. A list whose first
+    item is text or a number holds no path, and is not walked."""
+    import dataclasses
+
+    from adata.commands.convert import _named_files
+
+    class Untouchable(list):
+        def __iter__(self):
+            raise AssertionError("a list of names was walked")
+
+    @dataclasses.dataclass
+    class Detail:
+        matrix: Path
+        names: list
+        tables: list
+
+    matrix, table = tmp_path / "matrix.h5", tmp_path / "cells.csv"
+    matrix.write_bytes(b"m")
+    table.write_bytes(b"t")
+    detail = Detail(matrix, Untouchable(["cell_0", "cell_1"]), [table])
+    assert sorted(_named_files(detail)) == sorted([matrix, table])
+
+
 def test_a_failure_part_way_leaves_the_old_output_and_no_debris(
     h5ad, tmp_path, monkeypatch
 ):
