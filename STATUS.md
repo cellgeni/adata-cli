@@ -7,7 +7,7 @@ moves; the plan of record for the current item is in the section below.
 
 | Version | What | Issues |
 |---|---|---|
-| 0.17.11 | December audit fixes, wave 1 (safety): untrusted HDF5, Zarr, pickle and image inputs checked more closely; a failed swap of several outputs undone whole, a dead run's lock taken over by one run at a time, a killed run's scratch named; every `import` checks before it copies, and an imported `obs` column is one anndata reads; a reader that stops early ends any command with exit 0; only a reviewed tag on `main` publishes | #135, #136, #137, #138, #139, #140 |
+| 0.17.11 | December audit fixes, wave 1 (safety): HDF5, Zarr, pickle and image inputs checked more closely; a failed swap of several outputs undone whole, a dead run's lock taken over by one run at a time, a killed run's scratch named (Xenium's unpack folder aside); every `import` checks before it copies, and an imported `obs` column is one anndata reads; a reader that stops early ends any command with exit 0; only a reviewed tag on `main` publishes | #135, #136, #137, #138, #139, #140 |
 | 0.17.10 | numcodecs 0.16.6 or later, which refuses to unpickle unless asked; the image no longer ships 0.16.5 | #134 |
 | 0.17.9 | A Zarr store naming a codec adata does not decode is refused when opened: numcodecs' `pickle`, which a v2 store could name for any text array, ran its author's code on the first read | #132 |
 | 0.17.8 | Sparse matrices read at least 32 MiB at a time (`subset` of a narrow matrix on Lustre in a quarter of the time); no numpy huge pages, which stalled writes on nodes with fragmented memory; Performance on cluster storage page and the `benchmarks/lustre/` probe | #129, #130 |
@@ -43,16 +43,18 @@ Repository settings: the workflow token, the publishing environments and
 the tag ruleset were applied on 2026-12-04, and the `quay` environment,
 secret scanning with push protection, Dependabot security updates, private
 vulnerability reporting and CodeQL on 2026-12-06. The ruleset on `main`
-waits for B12 (#146) to rename two jobs; it and the housekeeping are in S
-(#148).
+waits for B12 (#146) to rename two jobs; it, deleting merged branches and
+the housekeeping are in S (#148).
 
 Dependabot's first pull requests wait until 0.17.11 is out:
 - #159 (the lock) needs two tests in `test_write_safety.py` changed for
   typer 0.29, which words the `--chunk` refusal differently and whose
   options have no `.type`;
-- #158 (the actions, most across a major version) needs each action's
-  breaking changes read against the release workflows, then a TestPyPI
-  dispatch from `main` before 0.17.12.
+- #158 (the actions, most across a major version) makes F232's bumps,
+  which B12 (#146) owns. Either merge it, once each action's breaking
+  changes are read against the release workflows, and run a TestPyPI
+  dispatch from `main` before 0.17.12, leaving B12 the rest; or close it
+  for B12.
 
 The fixes from the October 2026 audit (epic #87, 164 findings in 16
 batches) finished with 0.17.6. The batch names B1 to B10 in the follow-ups
@@ -61,11 +63,13 @@ below are October's.
 ## Follow-ups noticed
 
 - From wave 1 of the December audit fixes (0.17.11):
-  - F251, from B3's review (#155): `import dict m.h5mu mod x.json` on a
-    MuData store replaces every modality and exits 0, and with `--inplace`
-    they are gone once the run succeeds. A dict written at `mod`, `obsmap`
-    or `varmap` itself should be refused, as `check_target` refuses a whole
-    mapping group (`obsm`, `layers`). It needs a batch.
+  - F251, from B3's review (#155): in a MuData store, an import replaces
+    `mod`, `obsmap`, `varmap` or a whole modality (`mod/rna`) as it would
+    any other target. `import dict m.h5mu mod x.json` or `import array
+    m.h5mu mod x.npy` replaces every modality and exits 0, `mod/rna`
+    replaces that one, and with `--inplace` they are gone once the run
+    succeeds. An import at those paths should be refused, as `check_target`
+    refuses a whole mapping group (`obsm`, `layers`). It needs a batch.
   - Other MuData gaps (#153, #156): inside an `.h5mu`, a modality's own
     layout is not checked, so an array as `mod/rna/obs` or `mod/rna/obsm`
     breaks the modality; and an import restamps an `.h5mu`'s root as
@@ -93,14 +97,14 @@ below are October's.
     column or field with one of those labels writes a Zarr v2 store anndata
     cannot open, with exit 0, from a pickle, a loom or a SCope loom alike
     (#154).
-  - Links: `staging.disk_size`, behind the estimates of `import`, `subset`
-    and `split`, measures a Zarr store kept as links (datalad, git-annex,
-    DVC) by the links themselves; `convert` follows them since 0.17.11
-    (#156, #157). And `storage.check_hdf5_inputs` walks a folder source
-    through linked folders, as it has since F041 for the converters' globs,
-    so a link to `/` inside a Space Ranger `outs/` walks the disk, and an
-    unrelated HDF5 file with an external link behind a linked folder
-    refuses the conversion (#156).
+  - Links: `staging.disk_size`, behind the estimates of `import`, `recast`
+    and `concat`, and `core/subset._sizer`, behind those of `subset` and
+    `split`, measure a Zarr store kept as links (datalad, git-annex, DVC)
+    by the links themselves; `convert` follows them since 0.17.11 (#156,
+    #157). And `storage.check_hdf5_inputs` follows linked folders in a
+    folder source, as it has since F041 for the converters' globs, so it
+    can walk far outside the source, and an unrelated HDF5 file reached
+    that way can refuse the conversion (#156).
   - Xenium: planning decompresses `analysis.tar.gz` to list its members,
     and writing decompresses it again to unpack them (#156). A SIGKILL
     leaves the unpack folder, hidden beside the output under a name not
@@ -119,11 +123,14 @@ below are October's.
     from finding the group still say "No group found": `open_store` passes
     `storage.name_refused_codec` only zarr's codec errors, where the
     import's pre-check passes it any failure to open (#155).
-  - `formats/common.stdout_reader_may_stop`, which each export still uses,
-    duplicates what `cli._fail` now does on a closed pipe; the two could be
-    one (#155). `--help` on a closed pipe still exits 1, through typer's
-    own Rich console, but the help fits in a pipe's buffer, so
-    `--help | head` exits 0.
+  - `formats/common.stdout_reader_may_stop`, which every export but
+    `export image` still uses, duplicates what `cli._fail` now does on a
+    closed pipe; the two could be one (#155). `--help` on a closed pipe
+    still exits 1, through typer's own Rich console, but the help fits in a
+    pipe's buffer, so `--help | head` exits 0.
+  - `ls -1` escapes control characters but not backslashes, so a name
+    holding a newline and one holding `\` then `n` print alike, and the
+    docs don't say so (#155).
   - For B12 (#146), from #152 and #154: the `workflow lint` job runs
     `zizmor .github/workflows`, which skips `.github/dependabot.yml`
     (`zizmor .github` would lint it); `publish.yml` could queue release
