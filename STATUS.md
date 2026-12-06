@@ -7,6 +7,7 @@ moves; the plan of record for the current item is in the section below.
 
 | Version | What | Issues |
 |---|---|---|
+| 0.17.11 | December audit fixes, wave 1 (safety): untrusted HDF5, Zarr, pickle and image inputs checked more closely; a failed swap of several outputs undone whole, a dead run's lock taken over by one run at a time, a killed run's scratch named; every `import` checks before it copies, and an imported `obs` column is one anndata reads; a reader that stops early ends any command with exit 0; only a reviewed tag on `main` publishes | #135, #136, #137, #138, #139, #140 |
 | 0.17.10 | numcodecs 0.16.6 or later, which refuses to unpickle unless asked; the image no longer ships 0.16.5 | #134 |
 | 0.17.9 | A Zarr store naming a codec adata does not decode is refused when opened: numcodecs' `pickle`, which a v2 store could name for any text array, ran its author's code on the first read | #132 |
 | 0.17.8 | Sparse matrices read at least 32 MiB at a time (`subset` of a narrow matrix on Lustre in a quarter of the time); no numpy huge pages, which stalled writes on nodes with fragmented memory; Performance on cluster storage page and the `benchmarks/lustre/` probe | #129, #130 |
@@ -33,10 +34,25 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings
 (F165-F250) in 16 batches, #133-#148. Wave 0 is done: B0 (#133), Zarr
 codecs that ran code, in 0.17.9 with advisory GHSA-q5v7-469m-2xj2; and B0b
-(#134), a patched numcodecs, in 0.17.10. Next is wave 1 (B1-B6, #135-#140)
-for 0.17.11, once the epic's proposed decisions for it are confirmed.
-Repository settings steps 1 to 3 are applied (2026-12-04); the rest are in
-S (#148).
+(#134), a patched numcodecs, in 0.17.10. Wave 1 (B1-B6, #135-#140), on
+safety, is done in 0.17.11. Next is wave 2 (B7 and B8, #141 and #142, on
+fidelity) for 0.17.12. F251, which B3's review found, has no batch yet
+(below).
+
+Repository settings: the workflow token, the publishing environments and
+the tag ruleset were applied on 2026-12-04, and the `quay` environment,
+secret scanning with push protection, Dependabot security updates, private
+vulnerability reporting and CodeQL on 2026-12-06. The ruleset on `main`
+waits for B12 (#146) to rename two jobs; it and the housekeeping are in S
+(#148).
+
+Dependabot's first pull requests wait until 0.17.11 is out:
+- #159 (the lock) needs two tests in `test_write_safety.py` changed for
+  typer 0.29, which words the `--chunk` refusal differently and whose
+  options have no `.type`;
+- #158 (the actions, most across a major version) needs each action's
+  breaking changes read against the release workflows, then a TestPyPI
+  dispatch from `main` before 0.17.12.
 
 The fixes from the October 2026 audit (epic #87, 164 findings in 16
 batches) finished with 0.17.6. The batch names B1 to B10 in the follow-ups
@@ -44,6 +60,77 @@ below are October's.
 
 ## Follow-ups noticed
 
+- From wave 1 of the December audit fixes (0.17.11):
+  - F251, from B3's review (#155): `import dict m.h5mu mod x.json` on a
+    MuData store replaces every modality and exits 0, and with `--inplace`
+    they are gone once the run succeeds. A dict written at `mod`, `obsmap`
+    or `varmap` itself should be refused, as `check_target` refuses a whole
+    mapping group (`obsm`, `layers`). It needs a batch.
+  - Other MuData gaps (#153, #156): inside an `.h5mu`, a modality's own
+    layout is not checked, so an array as `mod/rna/obs` or `mod/rna/obsm`
+    breaks the modality; and an import restamps an `.h5mu`'s root as
+    `encoding-type: anndata`, because `open_store` stamps the AnnData root
+    attributes on any store it opens to write.
+  - Paths inside an element fail or misjudge (#153, #155):
+    `obs/<categorical>/categories` is measured against obs as if it were a
+    column; `obs/<col>/codes` into a dataset fails with an
+    `AttributeError`; `X/sub` on a dense X fails with numpy's "truth value
+    … is ambiguous"; and `import dict in.h5ad uns/k/sub x.json`, where
+    `uns/k` is an array, fails only after the copy, with the library's
+    message. One refusal before the copy, "the parent is not a group",
+    would cover them.
+  - `import dict uns/table/score …` and `import dataframe uns/table/sub …`
+    (into a frame in `uns` or `obsm`) exit 0, but anndata never shows the
+    member: F199's symptom for other kinds. The fix belongs in
+    `formats/json_data.py` and `formats/dataframe.py` (#153).
+  - `import array` accepts a 3-D array into `X` or `layers`, which anndata
+    0.13 reads but refuses to write back; writes into a sparse X's group
+    (`X/data`) unchecked; and fails only after the copy on a `.npy` it
+    cannot read at all, such as Python objects or a file cut short (#153,
+    #155).
+  - `util/names.storable` renames `/`, `""`, `.` and `..`, but not Zarr
+    v2's metadata names (`.zarray`, `.zattrs`, `.zgroup`, `.zmetadata`). A
+    column or field with one of those labels writes a Zarr v2 store anndata
+    cannot open, with exit 0, from a pickle, a loom or a SCope loom alike
+    (#154).
+  - Links: `staging.disk_size`, behind the estimates of `import`, `subset`
+    and `split`, measures a Zarr store kept as links (datalad, git-annex,
+    DVC) by the links themselves; `convert` follows them since 0.17.11
+    (#156, #157). And `storage.check_hdf5_inputs` walks a folder source
+    through linked folders, as it has since F041 for the converters' globs,
+    so a link to `/` inside a Space Ranger `outs/` walks the disk, and an
+    unrelated HDF5 file with an external link behind a linked folder
+    refuses the conversion (#156).
+  - Xenium: planning decompresses `analysis.tar.gz` to list its members,
+    and writing decompresses it again to unpack them (#156). A SIGKILL
+    leaves the unpack folder, hidden beside the output under a name not
+    tied to it, so no later run names it (#157).
+  - Free-space estimates still run low in places (#157): each of a split's
+    stores has its own HDF5 structure, which is counted once (a 30-group
+    split of a small store came out about 12% low); a Zarr source
+    compresses what an HDF5 output may not (about 9% low in one check); and
+    the transpose's buckets take whole 65,536-entry chunks, which neither
+    recast's estimate nor `sparsify`'s check counts (about 6% of the
+    buckets' share at the CLI's chunk; F229's fixed regions, in #145, make
+    it exact).
+  - Staging: a suffix-less Zarr output `out` and `out.zarr` in one folder
+    share the temporary name `out.adata-tmp.zarr` (#157).
+  - `view` and `export` on a Zarr store whose tampered metadata keeps zarr
+    from finding the group still say "No group found": `open_store` passes
+    `storage.name_refused_codec` only zarr's codec errors, where the
+    import's pre-check passes it any failure to open (#155).
+  - `formats/common.stdout_reader_may_stop`, which each export still uses,
+    duplicates what `cli._fail` now does on a closed pipe; the two could be
+    one (#155). `--help` on a closed pipe still exits 1, through typer's
+    own Rich console, but the help fits in a pipe's buffer, so
+    `--help | head` exits 0.
+  - For B12 (#146), from #152 and #154: the `workflow lint` job runs
+    `zizmor .github/workflows`, which skips `.github/dependabot.yml`
+    (`zizmor .github` would lint it); `publish.yml` could queue release
+    tags with `concurrency.queue: max` once actionlint accepts the key,
+    which would retire "push one tag at a time"; and the unit suite never
+    runs at pandas 2.2.3, the `pickle` extra's floor, since the floors job
+    resolves the dev extra's pandas 3.
 - From the Lustre probe (0.17.8; docs/reference/cluster-storage.md), what
   could make `adata` faster, in order:
   - compress gzip HDF5 outputs on several cores (gzip h5ad, 10x `.h5` and
@@ -89,8 +176,9 @@ below are October's.
     also kept pytest from exiting; a daemon thread would at least let the
     run end (B10).
 - From wave 2 of the October audit fixes:
-  - The container's base image to Debian trixie (B9; the rest of that
-    item, the 3.14 leg, Dependabot and Codecov, is in #139 and #146).
+  - The container's base image to Debian trixie (B9; of the rest of that
+    item, Dependabot came with #139 in 0.17.11, and the 3.14 leg and
+    Codecov are in #146).
   - Under an outer join, an input lacking some genes counts as lacking varm
     and varp entirely; anndata pads them (B3b; the var columns are F205 in
     #141).
@@ -98,8 +186,8 @@ below are October's.
   - The dense tile path's temporaries run to about 10-17x the budget, a
     constant factor rather than growth with the input (B2a).
   - The free-space estimate runs low for a dense loom output: no false
-    refusals, a weaker check (B1; the var-only subset and the transpose's
-    scratch are F189 and F188 in #138).
+    refusals, a weaker check (B1; the var-only subset and the dense-to-CSC
+    scratch, F189 and F188, were fixed by #138 in 0.17.11).
 - `cell_id` (with `in_cell`, `in_nucleus`) on 2 µm bins, from Space Ranger
   4's `barcode_mappings.parquet` (a 0.17.x after the audit fixes).
 - Dropped: spatial bundles whose matrix is a MEX folder only. 10x always
