@@ -131,6 +131,15 @@ below are October's.
     which would retire "push one tag at a time"; and the unit suite never
     runs at pandas 2.2.3, the `pickle` extra's floor, since the floors job
     resolves the dev extra's pandas 3.
+- `test_formats.py::test_npy_export_streams_rather_than_mapping_the_output[zarr3]`
+  fails now and then in CI: on 2026-10-30 (`tests (py3.12)`) and on `main`
+  at `a89115c` (the floors job on 3.12), whose tree had passed the same job
+  as #155. Both times the stdout pass peaked at about 3.95 MB, against the
+  0.5 MB it allows. `export_npy` holds one block at a time, but tracemalloc
+  counts every thread's allocations, zarr's I/O threads included, so
+  something allocated elsewhere in the window may be what tips it. The
+  memory guards in `test_performance.py` measure a fresh process's peak
+  RSS as the input grows, which a one-off allocation does not tip.
 - From the Lustre probe (0.17.8; docs/reference/cluster-storage.md), what
   could make `adata` faster, in order:
   - compress gzip HDF5 outputs on several cores (gzip h5ad, 10x `.h5` and
