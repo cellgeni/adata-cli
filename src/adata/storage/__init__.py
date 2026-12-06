@@ -363,6 +363,10 @@ REFERENCE_BLOCK = 1 << 20
 REFERENCE_LIMIT = 1 << 24
 REFERENCE_CHUNKS = 1 << 16
 
+#: The most object references the guard follows in one attribute, which
+#: HDF5 reads whole: anndata 0.7 writes one.
+REFERENCE_ATTRIBUTE_LIMIT = 1 << 16
+
 #: Why an input reading data from another file is refused.
 _OUTSIDE = "adata reads only data held in the file itself"
 
@@ -432,6 +436,14 @@ def _object_problem(oid: Any, within: Optional[str]) -> tuple:
         attr = h5py.h5a.open(oid, index=index)
         kind = _reference_kind(attr.get_type())
         if kind == "object":
+            held = _prod(attr.shape) if attr.shape is not None else 0
+            if held > REFERENCE_ATTRIBUTE_LIMIT:
+                name = attr.name.decode("utf-8", "replace")
+                return (
+                    f"has an attribute {name!r} of {held:,} object references, more "
+                    f"than the {REFERENCE_ATTRIBUTE_LIMIT:,} adata follows in one",
+                    False,
+                )
             follow = True
         elif kind is not None and within is not None:
             name = attr.name.decode("utf-8", "replace")
@@ -2366,42 +2378,53 @@ _ZARR_NODE_FILES = ZARR_METADATA_FILES | {".zattrs"}
 #: An index in a chunk key, as zarr writes one: no sign, no leading zero.
 _KEY_INDEX = re.compile(r"0|[1-9][0-9]*")
 
+#: The metadata files zarr reads in a node's folder, by Zarr version and
+#: kind of node.
+_NODE_FILES = {
+    (2, "array"): frozenset({".zarray", ".zattrs"}),
+    (2, "group"): frozenset({".zgroup", ".zattrs", ".zmetadata"}),
+    (3, "array"): frozenset({"zarr.json"}),
+    (3, "group"): frozenset({"zarr.json"}),
+}
 
-def _is_array_folder(folder: Path) -> bool:
-    """Does zarr open `folder` as an array: a v2 `.zarray`, or a v3
-    `zarr.json` saying so? Asked of the filesystem, as zarr asks it."""
+
+def _metadata_document(path: Path) -> Any:
+    """A metadata file's JSON, read as zarr reads it (through a link), or
+    None when there is none to read."""
     import json
 
-    if (folder / ".zarray").is_file():
-        return True
-    metadata = folder / "zarr.json"
-    if not metadata.is_file():
-        return False
+    if not path.is_file():
+        return None
     try:
-        document = json.loads(metadata.read_bytes())
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(document, dict) and document.get("node_type") == "array"
+        return json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
-def _is_group_folder(folder: Path) -> bool:
-    """Does zarr open `folder` as a group: a v2 `.zgroup`, or a v3
-    `zarr.json` saying so?"""
-    import json
-
-    if (folder / ".zgroup").is_file():
-        return True
-    metadata = folder / "zarr.json"
-    if not metadata.is_file():
-        return False
-    try:
-        document = json.loads(metadata.read_bytes())
-    except (ValueError, RecursionError):
-        return False
-    return isinstance(document, dict) and document.get("node_type") == "group"
+def _store_version(root: Path) -> int:
+    """The Zarr version zarr opens a store as: 3 when its root's zarr.json,
+    which zarr looks for first, describes a node; else 2."""
+    document = _metadata_document(root / "zarr.json")
+    return 3 if (
+        isinstance(document, dict) and document.get("zarr_format") == 3
+        and document.get("node_type") in ("array", "group")
+    ) else 2
 
 
-def _chunk_keys(folder: Path) -> Any:
+def _node_kind(folder: Path, version: int) -> Optional[str]:
+    """What `folder`'s own metadata makes it in a store of `version`:
+    "array", "group", or None. Asked of the filesystem, as zarr asks it."""
+    if version == 3:
+        document = _metadata_document(folder / "zarr.json")
+        kind = document.get("node_type") if isinstance(document, dict) else None
+        return kind if kind in ("array", "group") else None
+    array, group = (folder / ".zarray").is_file(), (folder / ".zgroup").is_file()
+    if array == group:
+        return None  # neither, or both, which zarr refuses
+    return "array" if array else "group"
+
+
+def _chunk_keys(folder: Path, version: int) -> Any:
     """Which paths below an array's folder zarr reads as its chunks: a
     test of a path relative to the folder, true for the key the array's
     chunk key encoding gives each chunk of its grid, and nothing else.
@@ -2414,9 +2437,8 @@ def _chunk_keys(folder: Path) -> Any:
     """
     import json
 
-    v2 = folder / ".zarray"
-    if v2.is_file():
-        document = json.loads(v2.read_bytes())
+    if version == 2:
+        document = json.loads((folder / ".zarray").read_bytes())
         shape, chunks = document["shape"], document["chunks"]
         separator, prefix = document.get("dimension_separator") or ".", None
     else:
@@ -2495,27 +2517,31 @@ def _copy_zarr_files(src: Path, dst: Path) -> None:
 
     zarr reads a store's files through links, and datalad, git-annex and
     DVC keep every file of a store as one, so a link that is a file zarr
-    reads is copied as the file it points at, as anndata would read it:
-    the metadata naming a node (`.zarray`, `.zgroup`, `zarr.json`), a v2
-    node's `.zattrs` and a v2 group's `.zmetadata`, and an array's chunks,
-    each by the key the array's chunk key encoding gives a chunk of its
-    grid. Any other link is copied as the link it is: it is part of no
-    element, and what it points at, anywhere on the disk, never becomes a
-    file of the copy, whatever name it has. A link where an array keeps its
-    chunks, in an array whose metadata does not say which files those are,
-    is refused. So is a link to a folder, since following one can lead out
-    of the store (a link to / would copy the disk), and, where zarr reads a
-    file, a link to nothing, since the copy would read as a missing chunk's
-    fill values, or to anything but a regular file, which could be a pipe
-    that never ends. A file that is neither regular nor a folder is refused
-    for the same reason. Each is refused before anything in its folder is
-    copied. Only links are looked through: the rest is copied as copytree
-    copies it, from what each folder's listing says.
+    reads is copied as the file it points at, as anndata would read it.
+    Those are the files of the nodes zarr reaches, going down the store's
+    groups from its root, in the store's own Zarr version: each node's
+    metadata (`zarr.json`; a v2 node's `.zarray` or `.zgroup` and `.zattrs`,
+    and a v2 group's `.zmetadata`), and an array's chunks, each by the key
+    the array's chunk key encoding gives a chunk of its grid. Any other
+    link is copied as the link it is, whatever it is named and whatever
+    metadata sits beside it: it is part of no element, and what it points
+    at, anywhere on the disk, never becomes a file of the copy. A link
+    where an array keeps its chunks, in an array whose metadata does not
+    say which files those are, is refused. So is a link to a folder, since
+    following one can lead out of the store (a link to / would copy the
+    disk), and, where zarr reads a file, a link to nothing, since the copy
+    would read as a missing chunk's fill values, or to anything but a
+    regular file, which could be a pipe that never ends. A file that is
+    neither regular nor a folder is refused for the same reason. Each is
+    refused before anything in its folder is copied. Only links are looked
+    through: the rest is copied as copytree copies it, from what each
+    folder's listing says.
     """
     import os
     import stat
 
-    arrays: Dict[Path, Optional[Path]] = {}
+    version = _store_version(src)
+    nodes: Dict[Path, Optional[str]] = {}
     keys: Dict[Path, Any] = {}
     #: Links to copy as links, once copytree has made their folders.
     kept: List[tuple] = []
@@ -2526,16 +2552,28 @@ def _copy_zarr_files(src: Path, dst: Path) -> None:
     def refuse(path: Path, what: str) -> ZarrLinkError:
         return ZarrLinkError(f"'{src}' is refused: {where(path)} {what}.")
 
+    def node(folder: Path) -> Optional[str]:
+        """What zarr reaches `folder` as, going down the store's groups
+        from its root: "array", "group", or None. Metadata planted in a
+        folder zarr does not reach that way -- inside an array, below a
+        folder that is no group, or of the other Zarr version -- makes it
+        no node."""
+        if folder not in nodes:
+            if folder == src:
+                nodes[folder] = _node_kind(folder, version)
+            elif src not in folder.parents or node(folder.parent) != "group":
+                nodes[folder] = None
+            else:
+                nodes[folder] = _node_kind(folder, version)
+        return nodes[folder]
+
     def array_of(folder: Path) -> Optional[Path]:
         """The folder of the array whose chunks `folder` would hold."""
-        if folder not in arrays:
-            if _is_array_folder(folder):
-                arrays[folder] = folder
-            elif folder == src or src not in folder.parents or _is_group_folder(folder):
-                arrays[folder] = None
-            else:
-                arrays[folder] = array_of(folder.parent)
-        return arrays[folder]
+        while True:
+            kind = node(folder)
+            if kind is not None or folder == src or src not in folder.parents:
+                return folder if kind == "array" else None
+            folder = folder.parent
 
     def zarr_reads(path: Path) -> bool:
         name, folder = path.name, path.parent
@@ -2543,18 +2581,15 @@ def _copy_zarr_files(src: Path, dst: Path) -> None:
             folder / name.lower(), path
         ):
             name = name.lower()  # as a case-insensitive filesystem finds it
-        if name in ZARR_METADATA_FILES - {".zmetadata"}:
+        kind = node(folder)
+        if kind is not None and name in _NODE_FILES[version, kind]:
             return True
-        if name == ".zattrs":
-            return (folder / ".zarray").is_file() or (folder / ".zgroup").is_file()
-        if name == ".zmetadata":
-            return (folder / ".zgroup").is_file()
         array = array_of(folder)
         if array is None:
             return False
         if array not in keys:
             try:
-                keys[array] = _chunk_keys(array)
+                keys[array] = _chunk_keys(array, version)
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
                 raise refuse(
                     path,

@@ -445,19 +445,23 @@ way, in every command that reads elements.
 
 `import` copies a Zarr store as its files, and there a link is copied as
 zarr would read it. A link that is a file zarr reads is copied as the file
-it points at:
+it points at. Those are the files of the nodes zarr reaches, going down the
+store's groups from its root, in the store's own Zarr version (v3 when the
+root's `zarr.json` describes a node, which zarr looks for first; else v2):
 
-- the metadata naming a node, `.zarray`, `.zgroup` or `zarr.json`, a v2
-  node's `.zattrs`, and a v2 group's `.zmetadata`;
+- a node's metadata: its `zarr.json` in v3; in v2 an array's `.zarray`, a
+  group's `.zgroup` and `.zmetadata`, and either's `.zattrs`;
 - a chunk of an array, under the key the array's chunk key encoding gives
   a chunk of its grid: v2's `0.0`, or `0/0` with `dimension_separator: /`,
   and `0` for a 0-d array; v3's `c/0/0`, `c.0.0` with the `.` separator, `c`
   for a 0-d array, or v2's keys under the `v2` encoding.
 
-Any other link is copied as the link it is, whatever it is named, so a file
-outside the store never becomes part of the copy: a key past an array's
-grid, of another rank or another encoding, or `.zattrs` in a folder that is
-no node. A link among an array's chunks, in an array whose metadata names a
+Any other link is copied as the link it is, whatever it is named and
+whatever metadata sits beside it, so a file outside the store never becomes
+part of the copy: a key past an array's grid, of another rank or another
+encoding, `.zattrs` in a folder that is no node, or metadata of a node
+zarr never reaches, inside an array, below a folder that is no group, or
+of the other Zarr version. A link among an array's chunks, in an array whose metadata names a
 chunk grid or key encoding zarr does not have, is refused rather than
 guessed at. A link to a folder is refused, since following one can lead out
 of the store (a link to `/` would copy the disk), as is a link to nothing,

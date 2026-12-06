@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
+import numpy as np
 from rich.console import Console
 
 from adata.conversion import (
@@ -164,7 +165,8 @@ def _named_files(detail: Any) -> List[Path]:
 
     Converters keep what `write` reads as paths, in dataclasses, lists,
     tuples and dicts; nothing else in a plan (arrays, h5py objects) is
-    looked into.
+    looked into, nor a list or dict whose first item is text or a number,
+    such as the text importer's millions of row names.
     """
     found: Dict[str, Path] = {}
     seen: Set[int] = set()
@@ -181,7 +183,14 @@ def _named_files(detail: Any) -> List[Path]:
         if dataclasses.is_dataclass(item) and not isinstance(item, type):
             pending.extend(getattr(item, f.name) for f in dataclasses.fields(item))
         elif isinstance(item, Mapping):
-            pending.extend(item.values())
+            if _may_name_files(next(iter(item.values()), None)):
+                pending.extend(item.values())
         elif isinstance(item, (list, tuple)):
-            pending.extend(item)
+            if item and _may_name_files(item[0]):
+                pending.extend(item)
     return list(found.values())
+
+
+def _may_name_files(item: Any) -> bool:
+    """Could a container whose first item is `item` hold a path?"""
+    return not isinstance(item, (str, bytes, int, float, np.generic, type(None)))

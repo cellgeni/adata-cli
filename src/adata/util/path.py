@@ -46,18 +46,17 @@ def _inside(path: Path, store: Path) -> bool:
 
     Only a Zarr store: a file written into a Space Ranger `outs/` or an MTX
     folder that is being read does no harm. The folders `path` is written
-    into are judged as the filesystem resolves them, as well as by name: a
-    link among them leads wherever it points, and `-o link/out.h5ad`, with
-    `link` pointing into the store, writes there.
+    into are judged as the filesystem resolves them, not by name: a link
+    among them leads wherever it points, so `-o link/out.h5ad`, with `link`
+    pointing into the store, writes there, and `-o in.zarr/../out.h5ad`
+    writes beside it.
     """
     directory = Path(store)
     if not is_zarr_path(directory):
         return False
-    named = Path(path).absolute().parents
-    resolved = Path(os.path.realpath(path)).parents
     return any(
         parent.exists() and same_path(parent, directory)
-        for parent in (*named, *resolved)
+        for parent in Path(os.path.realpath(path)).parents
     )
 
 

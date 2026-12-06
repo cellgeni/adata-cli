@@ -604,6 +604,17 @@ def test_an_output_through_a_link_into_the_zarr_input_is_refused(cr3, tmp_path, 
     assert list(adata.var_names) == IDS
 
 
+def test_an_output_beside_the_zarr_input_named_through_it_is_written(cr3, tmp_path):
+    """F173, the same check: it matched the folders an output is written
+    into by name, so `-o in.zarr/../out.h5ad`, beside the store, was
+    refused as one inside it. Judged as the filesystem resolves it, it is
+    written."""
+    store = tmp_path / "in.zarr"
+    _ok(cr3, "-o", store)
+    _ok(store, "-o", store / ".." / "out.h5ad")
+    assert np.array_equal(_read(tmp_path / "out.h5ad").X.toarray(), _counts())
+
+
 @pytest.mark.parametrize(
     "args,message",
     [

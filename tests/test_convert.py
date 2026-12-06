@@ -447,6 +447,32 @@ def test_a_store_kept_as_links_is_measured_by_what_they_point_at(tmp_path, monke
     assert list(back.obs_names) == list(obj.obs_names)
 
 
+def test_the_estimate_walks_no_list_of_names(tmp_path):
+    """F168: measuring the files a plan reads walked every list in it, an
+    item at a time, the text importer's row names included: two million
+    took 2.8 s and 75 MB before anything was written. A list whose first
+    item is text or a number holds no path, and is not walked."""
+    import dataclasses
+
+    from adata.commands.convert import _named_files
+
+    class Untouchable(list):
+        def __iter__(self):
+            raise AssertionError("a list of names was walked")
+
+    @dataclasses.dataclass
+    class Detail:
+        matrix: Path
+        names: list
+        tables: list
+
+    matrix, table = tmp_path / "matrix.h5", tmp_path / "cells.csv"
+    matrix.write_bytes(b"m")
+    table.write_bytes(b"t")
+    detail = Detail(matrix, Untouchable(["cell_0", "cell_1"]), [table])
+    assert sorted(_named_files(detail)) == sorted([matrix, table])
+
+
 def test_a_failure_part_way_leaves_the_old_output_and_no_debris(
     h5ad, tmp_path, monkeypatch
 ):

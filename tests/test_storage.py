@@ -1049,6 +1049,31 @@ def test_a_dataset_of_references_in_more_chunks_than_the_guard_follows_is_refuse
         open_store(path, "r", require_anndata=False)
 
 
+def test_an_attribute_of_more_references_than_the_guard_follows_is_refused(temp_dir, monkeypatch):
+    """F171: an attribute of references was read whole, and then whole
+    again as Python objects to follow one of them: one of a million took
+    74 MB, ten times its bytes, on every open. anndata 0.7 writes one
+    reference an attribute; one holding more than the guard follows is
+    refused from its shape before it is read. The limit, 65,536, is made
+    small here."""
+    import h5py
+
+    import adata.storage as storage
+
+    monkeypatch.setattr(storage, "REFERENCE_ATTRIBUTE_LIMIT", 10)
+    path = temp_dir / "refs.h5"
+    with h5py.File(path, "w") as f:
+        target = f.create_dataset("target", data=np.arange(3))
+        holder = f.create_dataset("holder", data=np.arange(3))
+        holder.attrs.create("refs", np.full(11, target.ref, dtype=h5py.ref_dtype), dtype=h5py.ref_dtype)
+        holder.attrs.create("few", np.full(10, target.ref, dtype=h5py.ref_dtype), dtype=h5py.ref_dtype)
+    with pytest.raises(
+        storage.ExternalDataError,
+        match="/holder has an attribute 'refs' of 11 object references, more than the 10 adata follows in one",
+    ):
+        open_store(path, "r", require_anndata=False)
+
+
 @pytest.mark.perf
 def test_ls_of_a_file_claiming_millions_of_references_adds_no_memory(temp_dir):
     """F171, as the audit measured it: `adata ls` of a file of a few
@@ -1273,6 +1298,63 @@ def test_a_link_named_like_a_file_zarr_reads_elsewhere_stays_a_link(temp_dir, ve
     copied = [p for p in out.rglob("*") if p.is_file() and not p.is_symlink()]
     assert not [p for p in copied if b"SECRET" in p.read_bytes()]
     np.testing.assert_array_equal(ad.read_zarr(out).X, obj.X)
+
+
+_PLANTED_ARRAY = {
+    "zarr_format": 2, "shape": [10], "chunks": [1], "dtype": "<f4", "order": "C",
+    "compressor": None, "filters": None, "fill_value": 0,
+}
+
+
+@pytest.mark.parametrize(
+    "version,planted,name",
+    [
+        (2, {"X/fake/.zgroup": {"zarr_format": 2}}, "X/fake/.zattrs"),
+        (3, {"X/fake/.zgroup": {"zarr_format": 2}}, "X/fake/.zattrs"),
+        (3, {"uns/fake/.zgroup": {"zarr_format": 2}}, "uns/fake/.zattrs"),
+        (2, {"X/fake/.zarray": _PLANTED_ARRAY}, "X/fake/3"),
+        (3, {"uns/fake/.zarray": _PLANTED_ARRAY}, "uns/fake/3"),
+        (2, {"X/fake/.zgroup": {"zarr_format": 2}}, "X/fake/.zmetadata"),
+        (2, {}, "zarr.json"),
+        (3, {}, "uns/.zgroup"),
+        (3, {}, "uns/.zarray"),
+    ],
+    ids=[
+        "group-inside-an-array", "v2-group-inside-a-v3-array", "v2-group-in-a-v3-store",
+        "array-inside-an-array", "v2-array-in-a-v3-store", "index-of-a-group-inside-an-array",
+        "v3-metadata-in-a-v2-store", "v2-group-metadata-in-a-v3-store", "v2-array-metadata-in-a-v3-store",
+    ],
+)
+def test_metadata_planted_where_zarr_reaches_no_node_reads_no_link_through(temp_dir, version, planted, name):
+    """F172: the copy took a folder for a node by the metadata sitting in
+    it, so a store could plant a `.zgroup` or a `.zarray` where zarr never
+    goes -- inside an array, or of the other Zarr version -- and have a link
+    beside it, as its attributes, index or chunk, copied as the private
+    file it points at; a link named as the other version's metadata was
+    read through too. A node is a folder zarr reaches going down the
+    store's groups from its root, in the store's version, and only its
+    files are read through."""
+    import json
+
+    ad = pytest.importorskip("anndata")
+    src = temp_dir / "in.zarr"
+    obj = _zarr_written_by_anndata(src, version)
+    for path, document in planted.items():
+        (src / path).parent.mkdir(parents=True, exist_ok=True)
+        (src / path).write_text(json.dumps(document))
+    secret = temp_dir / "credentials.json"
+    secret.write_text('{"token": "SECRET-OUTSIDE-THE-STORE"}')
+    link = src / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(secret)
+
+    out = temp_dir / "out.zarr"
+    copy_path(src, out)
+    assert (out / name).is_symlink()
+    copied = [p for p in out.rglob("*") if p.is_file() and not p.is_symlink()]
+    assert not [p for p in copied if b"SECRET" in p.read_bytes()]
+    if name != "zarr.json":  # which zarr, reading the v2 store, takes for v3
+        np.testing.assert_array_equal(ad.read_zarr(out).X, obj.X)
 
 
 @pytest.mark.parametrize(

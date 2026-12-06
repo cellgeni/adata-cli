@@ -360,7 +360,9 @@ references is refused, since reading any part of a chunk decompresses all
 of it, and so is one holding more than 16,777,216 references, or stored in
 more than 65,536 chunks, judged from its index before any is read: the
 check runs whenever a file is opened, `ls` included, and anndata writes no
-dataset of references at all.
+dataset of references at all. An attribute holding more than 65,536
+references, which HDF5 reads whole, is refused for the same reason; anndata
+0.7 writes one.
 
 anndata 0.7 writes plain object references only, as attributes (a
 categorical's `categories`). References in any other form are refused in a
