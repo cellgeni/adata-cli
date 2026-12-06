@@ -527,31 +527,111 @@ def test_the_free_space_estimate_counts_the_scratch(
             assert command._scratch(plan, flag) == expected, (flag, per_entry)
 
 
-def test_dense_to_csc_checks_free_space_again_once_it_knows_its_nonzeros(
-    tmp_path, monkeypatch
+def test_dense_to_csc_checks_for_its_scratch_before_writing_it(tmp_path, monkeypatch):
+    """F188: dense to CSC wrote its whole CSR scratch, uncompressed with
+    int64 coordinates, before any free-space check counted it: the up-front
+    estimate counts nothing for a matrix being sparsified, whose nnz is not
+    stored, and `sparsify` asked only once the scratch was written. A 0.8 MB
+    matrix wrote 11 MB of scratch on a disk with 1.2 MB free, and a disk
+    that fills during an HDF5 write can stop the process with nothing
+    cleaned up. It counts the nonzeros first now, and refuses before any
+    scratch exists."""
+    import shutil
+
+    from adata.core import csr_build
+    from adata.util import staging
+
+    rng = np.random.default_rng(0)
+    dense = (rng.random((300, 200)) < 0.4).astype("float32")
+    path = tmp_path / "in.h5ad"
+    ad.AnnData(X=dense).write_h5ad(path, compression="gzip")
+    before = path.read_bytes()
+    # Room for the up-front estimate, the store's own size, and not for the
+    # scratch's int64 coordinates and float32 values alone.
+    free = int(path.stat().st_size * 1.5)
+    assert free < np.count_nonzero(dense) * (8 + 4)
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(staging.shutil, "disk_usage",
+                        lambda p: type(usage)(usage.total, usage.total - free, free))
+    made = []
+    real = csr_build.scratch_file
+    monkeypatch.setattr(csr_build, "scratch_file",
+                        lambda beside: made.append(beside) or real(beside))
+
+    out = tmp_path / "out.h5ad"
+    with pytest.raises(OSError, match="Not enough free space"):
+        recast_store(path, ["X"], out, QUIET, layout="csc", chunk_rows=16)
+    assert made == [], "scratch was made before the check refused"
+    assert not out.exists()
+    assert path.read_bytes() == before
+    assert [p.name for p in tmp_path.iterdir() if "adata-" in p.name] == []
+
+
+@pytest.mark.parametrize("in_memory", [False, True])
+def test_the_check_before_the_csc_scratch_covers_what_is_written(
+    tmp_path, monkeypatch, in_memory
 ):
-    """Dense to CSC goes through a CSR in scratch and the transpose's buckets,
-    sized by nnz, which is known only once the matrix has been read. The
-    up-front estimate cannot count them, so `sparsify` asks again before
-    transposing, and a disk too small for them is refused there."""
+    """F188: what dense to CSC asks room for before its scratch covers what
+    it then writes: the CSR scratch, as measured on disk just before it is
+    deleted; each entry's place in the transpose's buckets; and the output's
+    X. `room` is asked again, with the nnz the scratch found, before the
+    transpose. (The buckets' own partly filled chunks, which make their file
+    larger than its entries at a small --chunk, are F229's, in #145.)"""
+    import os
+
     import adata.commands.recast as command
+    from adata.core import csr_build
+    from adata.util.staging import SCRATCH_TAG
 
     dense = _matrix(n_obs=60, n_var=30).toarray()
     path = tmp_path / "in.h5ad"
     ad.AnnData(X=dense).write_h5ad(path)
-    asked = []
+    events, asked, scratch_sizes = [], [], []
 
     def check(output, needed, check=True):
+        events.append("check")
         asked.append(needed() if callable(needed) else needed)
-        if len(asked) == 2:
-            raise OSError("Not enough free space")
+
+    real_scratch = csr_build.scratch_file
+
+    def scratch_file(beside):
+        events.append("scratch")
+        return real_scratch(beside)
+
+    real_unlink = os.unlink
+
+    def unlink(target, *args, **kwargs):
+        if SCRATCH_TAG in os.path.basename(str(target)):
+            scratch_sizes.append(os.path.getsize(target))
+        return real_unlink(target, *args, **kwargs)
 
     monkeypatch.setattr(command, "check_free_space", check)
+    monkeypatch.setattr(csr_build, "scratch_file", scratch_file)
+    monkeypatch.setattr(os, "unlink", unlink)
     out = tmp_path / "out.h5ad"
-    with pytest.raises(OSError, match="Not enough free space"):
-        recast_store(path, ["X"], out, QUIET, layout="csc", chunk_rows=7)
+    recast_store(path, ["X"], out, QUIET, layout="csc", chunk_rows=7, chunk=64,
+                 in_memory=in_memory)
 
+    # The up-front estimate, then the check before any scratch exists.
+    assert events[:3] == ["check", "check", "scratch"], events
+    assert events.count("check") == 3, "and again before the transpose"
+    import h5py
+
+    with h5py.File(out, "r") as handle:
+        written = sum(handle[f"X/{k}"].id.get_storage_size()
+                      for k in ("data", "indices", "indptr"))
+    # The CSR scratch is the outer one, deleted last.
+    assert len(scratch_sizes) == (1 if in_memory else 2)
+    csr_scratch = scratch_sizes[-1]
+    # Asked before the scratch, less what is asked after it: the scratch's
+    # share, which covers the file it wrote, up to HDF5's own structure (as
+    # concat's scratch test allows), and overcounts no more than the one
+    # partly filled chunk of each growing array.
+    share = asked[1] - asked[2]
+    assert csr_scratch - (64 << 10) <= share <= csr_scratch + (1 << 16) * 16, (
+        share, csr_scratch)
     nnz = int(np.count_nonzero(dense))
-    assert asked[1] == nnz * (16 + 8 + 8 + 8), asked
-    assert not out.exists()
-    assert [p.name for p in tmp_path.iterdir() if "adata-" in p.name] == []
+    assert share >= nnz * (8 + 8) + 8 * (dense.shape[0] + 1)
+    # After it: the output, and streaming, each entry's place in a bucket.
+    assert asked[2] >= written + (0 if in_memory else nnz * (16 + 8))
+    _same(_read(out).X, sparse.csc_matrix(dense))

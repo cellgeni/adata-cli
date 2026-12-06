@@ -271,6 +271,55 @@ def test_split_min_size_skips_small_groups(tmp_path):
     assert "Skipping" in _out(result)
 
 
+def test_a_min_size_that_skips_every_group_is_refused(tmp_path):
+    """F187: when --min-size skipped every group, split exited 0 having
+    written no store, created the folder, and replaced any manifest with
+    one listing nothing. It is refused now, before anything is written,
+    naming the largest group as pandas counts it."""
+    src = tmp_path / "small.h5ad"
+    obs = pd.DataFrame(
+        {"group": pd.Categorical(["a", "a", "b", "b", "b", "c"])},
+        index=[f"c{i}" for i in range(6)],
+    )
+    ad.AnnData(
+        X=np.arange(12, dtype="float32").reshape(6, 2),
+        obs=obs,
+        var=pd.DataFrame(index=["g1", "g2"]),
+    ).write_h5ad(src)
+    counts = obs["group"].value_counts()
+    largest, size = counts.idxmax(), int(counts.max())
+    out_dir = tmp_path / "split"
+
+    def split(min_size, *extra):
+        return runner.invoke(app, ["split", str(src), "--by", "group", "-o", str(out_dir),
+                                   "--min-size", str(min_size), *extra])
+
+    for extra in ([], ["--dry-run"]):
+        result = split(size + 1, *extra)
+        assert result.exit_code == 1, _out(result)
+        assert f"the largest, '{largest}', has {size} obs" in _out(result)
+        assert not out_dir.exists()
+
+    out_dir.mkdir()
+    manifest = out_dir / "small_manifest.csv"
+    earlier = "id,column,value,anndatas,n\nsmall,group,b,b.h5ad,3\n"
+    manifest.write_text(earlier)
+    assert split(size + 1).exit_code == 1
+    assert manifest.read_text() == earlier
+    assert [p.name for p in out_dir.iterdir()] == ["small_manifest.csv"]
+
+    # At the largest group's size, that group alone is written, as anndata
+    # subsets it.
+    result = split(size)
+    assert result.exit_code == 0, _out(result)
+    assert sorted(p.name for p in out_dir.glob("*.h5ad")) == [f"{largest}.h5ad"]
+    whole = ad.read_h5ad(src)
+    expected = whole[whole.obs["group"] == largest]
+    got = ad.read_h5ad(out_dir / f"{largest}.h5ad")
+    assert list(got.obs_names) == list(expected.obs_names)
+    assert np.array_equal(got.X, expected.X)
+
+
 def test_split_sanitises_labels_for_filenames(tmp_path):
     src = tmp_path / "messy.h5ad"
     obs = pd.DataFrame(

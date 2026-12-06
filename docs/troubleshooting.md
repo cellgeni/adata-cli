@@ -314,16 +314,21 @@ could clean up, or the HDF5 library stopped it when the disk filled. A
 scheduler's time limit or `scancel` sends SIGTERM first, which cleans up and
 leaves nothing. Commands write to `out.adata-tmp.<ext>` and rename it into
 place at the end, moving an existing output aside to `out.adata-old.<ext>`
-first. When there are several, as after a `split`, the message lists them
-all:
+first, and sort entries that arrive out of order through scratch beside it.
+When there are several, as after a `split`, the message lists them all:
 
 - **`*.adata-tmp.*`** is always incomplete. Delete it.
 - **`*.adata-old.*`** is the previous output, left because the run died
   between the two renames. If the output itself is missing, rename the
   `adata-old` store back to it; otherwise delete it.
+- **`out.h5ad.adata-scratch-*.h5`** is the run's scratch, entries on their
+  way into a matrix and never part of any output. Delete it. Before 0.17.11
+  it was hidden, as `.adata-*.concat-scratch.h5` or
+  `.adata-*.transpose-scratch.h5`, and no message named it: look for those
+  beside outputs of runs killed outright.
 
 {: .important }
-The command refuses rather than deleting either itself, since an `adata-old`
+The command refuses rather than deleting any of them itself, since an `adata-old`
 store may be the only copy of your data. See
 [Pipelines and containers](guides/pipelines.md#outputs-appear-whole-or-not-at-all).
 
@@ -335,8 +340,21 @@ pipeline's retry while the first attempt still runs, a duplicated array
 task), wait for it or write elsewhere. A lock left by a run killed on the
 same host is taken over without asking; this message means the run is alive,
 or ran on another host, where it cannot be checked. If it is no longer
-running, delete the lock and run again: any `adata-tmp` or `adata-old` it
-left is then reported, as above.
+running, delete the lock and run again: any `adata-tmp`, `adata-old` or
+`adata-scratch` file it left is then reported, as above.
+
+### `'out.h5ad.adata-lock' was left by a run that is no longer alive (process 4242 on node7), and another adata run is taking it over or has done so: ...`
+
+Several runs started on an output whose last run was killed, as a
+pipeline's retries do. One run at a time takes the dead run's lock over,
+holding `out.h5ad.adata-lock.takeover` for the few steps that takes, and
+the others give way: the lock is that run's now, and it is writing the
+output. Do not delete the lock; wait for that run, or write elsewhere.
+
+A run killed in those few steps can leave `out.h5ad.adata-lock.takeover`
+behind. The next run that has to take that lock over is then refused, and
+the message names that file as well. Once no adata run is writing the
+output, delete both and run again.
 
 ### `Could not finish writing 'out.adata-tmp.h5ad': ...`
 
