@@ -45,14 +45,18 @@ def _inside(path: Path, store: Path) -> bool:
     """Does `path` lie inside `store`, a Zarr store, among its chunks?
 
     Only a Zarr store: a file written into a Space Ranger `outs/` or an MTX
-    folder that is being read does no harm.
+    folder that is being read does no harm. The folders `path` is written
+    into are judged as the filesystem resolves them, not by name: a link
+    among them leads wherever it points, so `-o link/out.h5ad`, with `link`
+    pointing into the store, writes there, and `-o in.zarr/../out.h5ad`
+    writes beside it.
     """
     directory = Path(store)
     if not is_zarr_path(directory):
         return False
     return any(
         parent.exists() and same_path(parent, directory)
-        for parent in Path(path).absolute().parents
+        for parent in Path(os.path.realpath(path)).parents
     )
 
 
@@ -63,6 +67,39 @@ def _is_hdf5(path: Path) -> bool:
         return bool(h5py.is_hdf5(str(path)))
     except OSError:  # pragma: no cover - unreadable
         return False
+
+
+def check_not_input(
+    output: Path, inputs: Iterable[Path], *, inplace_hint: bool = False
+) -> Path:
+    """Refuse an output that is one of `inputs`, under any alias, or lies
+    inside a Zarr one; return the output as staging will write it.
+
+    Opening an input to write empties a Zarr store before it has been read,
+    and truncates an HDF5 file; a folder written inside a Zarr store is
+    written among the chunks being read. Every input counts, a secondary
+    one such as CellBender's `--raw` as much as the main one, and every
+    kind of output, a folder of files (`--to 10x-mtx`) as much as a store.
+    An output that is a symlink is judged by what it points at, which is
+    what staging replaces.
+    """
+    output = Path(output)
+    if output.is_symlink():
+        output = Path(os.path.realpath(output))
+    for source in inputs:
+        if source is None:
+            continue
+        if same_path(source, output) or _inside(output, source):
+            raise ValueError(
+                f"Output path is the input: {output}."
+                + (
+                    " Use --inplace to replace it, which writes to a "
+                    "temporary file first."
+                    if inplace_hint
+                    else ""
+                )
+            )
+    return output
 
 
 def check_output(
@@ -76,9 +113,8 @@ def check_output(
 
     Every command that writes calls this before it opens anything:
 
-    - an output that is one of the inputs, under any alias, is refused:
-      opening it to write empties a Zarr input before it has been read, and
-      truncates an HDF5 one;
+    - an output that is one of the inputs, under any alias, or lies inside
+      a Zarr one, is refused (`check_not_input`);
     - a store output (`store=True`) that names an existing directory which
       is neither a Zarr store nor empty, or an existing non-empty file which
       is not HDF5, is refused: replacing it would delete a folder of files,
@@ -91,20 +127,7 @@ def check_output(
     for. An output that is a symlink is judged by what it points at, which
     is what staging replaces.
     """
-    output = Path(output)
-    if output.is_symlink():
-        output = Path(os.path.realpath(output))
-    for source in inputs:
-        if same_path(source, output) or _inside(output, source):
-            raise ValueError(
-                f"Output path is the input: {output}."
-                + (
-                    " Use --inplace to replace it, which writes to a "
-                    "temporary file first."
-                    if inplace_hint
-                    else ""
-                )
-            )
+    output = check_not_input(output, inputs, inplace_hint=inplace_hint)
     if not (output.exists() or output.is_symlink()):
         return
     if output.is_dir():

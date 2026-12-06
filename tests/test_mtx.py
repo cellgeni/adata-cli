@@ -555,6 +555,66 @@ def test_export_overwrites_an_existing_folder_only_when_asked(cr3, tmp_path):
     )
 
 
+@pytest.mark.parametrize("version", [2, 3])
+def test_a_folder_output_inside_the_zarr_input_is_refused(cr3, tmp_path, version):
+    """F173: an MTX output skipped the output check every store output
+    passes, so `--to 10x-mtx -o in.zarr/mtx --force` wrote matrix.mtx and
+    its tables among the chunks of the store being read, exit 0. The check
+    that refuses an output inside a Zarr input covers a folder of files
+    too."""
+    store = tmp_path / "in.zarr"
+    _ok(cr3, "-o", store, "--zarr-format", str(version))
+    before = sorted(p.relative_to(store).as_posix() for p in store.rglob("*"))
+
+    result = _convert(store, "--to", "10x-mtx", "-o", store / "mtx", "--force")
+    assert result.exit_code == 1, _out(result)
+    assert "Output path is the input" in _out(result)
+    assert sorted(p.relative_to(store).as_posix() for p in store.rglob("*")) == before
+    assert np.array_equal(_read(store).X.toarray(), _counts())
+
+
+@pytest.mark.parametrize(
+    "target,args",
+    [
+        ("mtx", ["--to", "10x-mtx", "--force"]),
+        ("out.h5ad", []),
+        ("_index", ["--to", "h5ad", "--overwrite"]),
+    ],
+    ids=["mtx-folder", "h5ad", "over-one-of-its-arrays"],
+)
+def test_an_output_through_a_link_into_the_zarr_input_is_refused(cr3, tmp_path, target, args):
+    """F173: the check compared the folders an output is written into with
+    the store by name only, so through a link into the store -- `link`
+    pointing at in.zarr/var -- `-o link/mtx` wrote into it, and `-o
+    link/_index --overwrite` replaced one of the store's own arrays with a
+    whole store, exit 0. Those folders are judged as the filesystem
+    resolves them."""
+    store = tmp_path / "in.zarr"
+    _ok(cr3, "-o", store, "--zarr-format", "2")
+    before = sorted(p.relative_to(store).as_posix() for p in store.rglob("*"))
+    link = tmp_path / "link"
+    link.symlink_to(store / "var", target_is_directory=True)
+
+    result = _convert(store, "-o", link / target, *args)
+    assert result.exit_code == 1, _out(result)
+    assert "Output path is the input" in _out(result)
+    assert sorted(p.relative_to(store).as_posix() for p in store.rglob("*")) == before
+    adata = _read(store)
+    assert np.array_equal(adata.X.toarray(), _counts())
+    assert list(adata.var_names) == IDS
+
+
+def test_an_output_beside_the_zarr_input_named_through_it_is_written(cr3, tmp_path):
+    """F173, the same check: it matched the folders an output is written
+    into by name, so `-o in.zarr/../out.h5ad`, beside the store, was
+    refused as one inside it. Judged as the filesystem resolves it, it is
+    written."""
+    store = tmp_path / "in.zarr"
+    _ok(cr3, "-o", store)
+    _ok(store, "-o", store / ".." / "out.h5ad")
+    assert np.array_equal(_read(tmp_path / "out.h5ad").X.toarray(), _counts())
+
+
 @pytest.mark.parametrize(
     "args,message",
     [
