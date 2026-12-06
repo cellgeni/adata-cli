@@ -578,7 +578,9 @@ changes between its two passes is refused.
 An element of a kind the AnnData layout does not allow where it would go is
 refused before anything is written, since anndata could not then read the
 store: anything outside the layout's top level, such as `variance_explained`
-(put it in `uns`); an array, a matrix, an image or JSON in place of
+(put it in `uns`), and MuData's `mod`, `obsmap` and `varmap` in a store
+that is no MuData, whatever the subcommand (`dict` included); an array, a
+matrix, an image or JSON in place of
 `obs`, `var` or `raw/var`; anything in place of the whole of `obsm`, `varm`,
 `obsp`, `varp` or `layers`, or of `uns` but a JSON object; JSON or a
 dataframe as `X`; an array that is not 1-D as a column of a dataframe. Name

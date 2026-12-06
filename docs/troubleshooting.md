@@ -205,6 +205,11 @@ anndata hands every element at a store's top level to `AnnData()`, so it
 cannot read a store holding one it does not know. Put the element in `uns`,
 such as `uns/variance_explained`, which holds anything.
 
+MuData's own groups, `mod`, `obsmap` and `varmap`, are refused the same way
+in a store that is no MuData, by every import, `import dict` included. The
+message then adds `'mod' belongs to a MuData store, and this is none.` In an
+`.h5mu` they are written as before, such as `mod/rna/uns/params`.
+
 ### `tissue.png is not a PNG, JPEG or TIFF image.`
 
 `import image` reads those three formats, by what the file holds rather

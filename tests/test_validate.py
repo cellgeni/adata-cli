@@ -14,7 +14,13 @@ import pytest
 from rich.console import Console
 
 from adata.elements import write as ew
-from adata.formats.validate import DATAFRAME_PATHS, TOP_LEVEL, check_target, validate_dimensions
+from adata.formats.validate import (
+    DATAFRAME_PATHS,
+    TOP_LEVEL,
+    check_layout,
+    check_target,
+    validate_dimensions,
+)
 
 console = Console(stderr=True)
 
@@ -252,3 +258,35 @@ def test_a_mudata_group_passes_in_a_store_laid_out_as_a_mudata(new_store, capsys
         validate_dimensions(root, "mod/rna/obsm/x", (N_OBS, 2), console)
         validate_dimensions(root, "obsmap/rna", (N_OBS,), console)
     assert "No dimension validation" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("path", ["mod/x", "obsmap/rna", "varmap/rna", "/mod"])
+def test_check_layout_refuses_a_mudata_group_in_a_store_that_is_no_mudata(root, path):
+    """F202 (#140): `import dict` into `mod/x` was written into an AnnData
+    store, which anndata could then not read: the store was asked whether
+    it was a MuData only in `validate_dimensions`, which a JSON import never
+    calls, since JSON has no shape. `check_layout` asks it whatever is
+    written, and `validate_dimensions` refuses through it, in its words."""
+    with pytest.raises(ValueError, match="outside the AnnData layout.*belongs to a MuData store") as asked:
+        check_layout(root, path)
+    with pytest.raises(ValueError) as measured:
+        validate_dimensions(root, path, (N_OBS,), console)
+    assert str(measured.value) == str(asked.value)
+
+
+@pytest.mark.parametrize("path", ["X", "uns/mod", "obsm/mod", "raw/var/mod", "uns/obsmap/x"])
+def test_check_layout_passes_every_path_of_the_anndata_layout(root, path):
+    """F202 (#140): only a MuData's own top-level groups are judged; a key
+    of AnnData's own groups may be called `mod`, in any store."""
+    check_layout(root, path)
+
+
+@pytest.mark.parametrize("path", ["mod/rna/uns/x", "mod/rna", "obsmap/rna", "varmap/rna"])
+def test_check_layout_lets_a_store_laid_out_as_a_mudata_hold_its_own_groups(new_store, path):
+    """F202 (#140): the store decides, by its layout (modalities under
+    `mod`), so a MuData's own groups stay targets there, JSON's included."""
+    store_path, opener = new_store()
+    with opener("a") as root:
+        ew.write_mapping(ew.write_mapping(root, "mod"), "rna")
+    with opener("r") as root:
+        check_layout(root, path)

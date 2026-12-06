@@ -23,7 +23,7 @@ from adata.formats.image import image_shape, image_target, import_image
 from adata.formats.json_data import PlannedJson, plan_json, write_json
 from adata.formats.mtx import read_header
 from adata.formats.sparse import import_mtx
-from adata.formats.validate import check_target, validate_dimensions
+from adata.formats.validate import check_layout, check_target, validate_dimensions
 from adata.storage import (
     check_zarr_contents,
     copy_path,
@@ -114,8 +114,10 @@ def _precheck(
     the import's `index_column` and `categorical`) is made here, and
     returned for the write, which makes only its second. A JSON file is
     read and planned whole (`plan_json`), and the plan returned for the
-    write; it sets no axis's length. The checks are the import's own, in
-    its order, so the message is the same.
+    write; it sets no axis's length. Every kind's target is then judged
+    against the source's layout (`check_layout`), JSON's too, and a shape
+    against its dimensions. The checks are the import's own, in its order,
+    so the message is the same.
     """
     checked: Union[ScannedTable, PlannedJson, None] = None
     shape: Optional[Tuple[int, ...]] = None
@@ -127,6 +129,7 @@ def _precheck(
         obj, shape = checked.obj, (checked.scan.n_rows,)
     elif kind == "dict":
         checked = plan_json(obj, input_file)
+        obj = checked.obj
     else:
         obj = check_target(obj, kind)
         if kind == "sparse":
@@ -134,8 +137,9 @@ def _precheck(
             shape = (header.n_rows, header.n_cols)
         else:
             shape = _npy_shape(input_file)
-    if shape is not None:
-        with _source_root(file) as root:
+    with _source_root(file) as root:
+        check_layout(root, obj)
+        if shape is not None:
             validate_dimensions(root, obj, shape, Console(quiet=True))
     return checked
 

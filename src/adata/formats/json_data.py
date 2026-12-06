@@ -13,7 +13,7 @@ from rich.console import Console
 from adata.core.read import decode_str_array
 from adata.elements import spec
 from adata.formats.common import _check_json_exportable, _resolve, stdout_reader_may_stop
-from adata.formats.validate import check_element_name, check_target
+from adata.formats.validate import check_element_name, check_layout, check_target
 from adata.elements.write import (
     write_dense,
     write_mapping,
@@ -195,8 +195,11 @@ def plan_json(obj: str, input_file: Path) -> PlannedJson:
 
 def write_json(root: Any, planned: PlannedJson, console: Console) -> None:
     """The second step of `import_json`: `planned` written at its path,
-    replacing what was there."""
+    replacing what was there, once the store's layout takes it
+    (`check_layout`), as the other imports' writes ask through
+    `validate_dimensions`."""
     obj, plan = planned.obj, planned.plan
+    check_layout(root, obj)
     parts = obj.split("/")
     parent = root
     for part in parts[:-1]:

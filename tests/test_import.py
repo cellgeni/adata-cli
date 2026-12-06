@@ -1422,3 +1422,92 @@ def test_a_modality_of_an_h5mu_is_still_a_target(temp_dir):
     with h5py.File(temp_dir / "out.h5mu", "r") as handle:
         rna = ad.io.read_elem(handle["mod/rna"])
     np.testing.assert_array_equal(rna.obsm["X_new"], np.load(temp_dir / "e.npy"))
+
+
+def _store_bytes(path: Path):
+    """Every byte of a file or store, to show a refusal left it as it was."""
+    if path.is_dir():
+        return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*")) if p.is_file()}
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("entry", ["mod/x", "obsmap/x", "varmap/x"])
+@pytest.mark.parametrize("mode", ["-o", "--inplace"])
+def test_import_dict_refuses_a_mudata_group_in_an_anndata_store_before_the_copy(
+    written, temp_dir, monkeypatch, entry, mode
+):
+    """F202 (#140): `import dict small.h5ad mod/x x.json -o out.h5ad` wrote
+    `mod/x` into an AnnData store and exited 0, and anndata could then not
+    read the output ("unexpected keyword argument 'mod'"). Only the imports
+    that measure a shape asked the store whether it was a MuData, and JSON
+    has none. It is now refused with their message, before the source is
+    copied, and leaves no output and the source as it was."""
+    from adata.commands import import_data
+
+    def copied(*args, **kwargs):
+        raise AssertionError("the source was copied before the refusal")
+
+    monkeypatch.setattr(import_data, "copy_path", copied)
+    monkeypatch.setattr(import_data, "copy_store_contents", copied)
+    (temp_dir / "x.json").write_text(json.dumps({"a": 1}))
+    np.save(temp_dir / "v.npy", np.arange(N_OBS, dtype="float64"))
+    before = _store_bytes(written)
+    out = written.with_name(f"out{written.suffix}")
+    target = ["-o", str(out)] if mode == "-o" else ["--inplace"]
+
+    result = runner.invoke(app, ["import", "dict", str(written), entry, str(temp_dir / "x.json"), *target])
+    as_array = runner.invoke(app, ["import", "array", str(written), entry, str(temp_dir / "v.npy"), *target])
+
+    assert result.exit_code == 1, _out(result)
+    assert f"Error: '{entry}' is outside the AnnData layout" in _out(result)
+    assert f"'{entry.split('/')[0]}' belongs to a MuData store, and this is none." in _out(result)
+    assert as_array.exit_code == 1 and _out(as_array) == _out(result)
+    assert not out.exists()
+    assert _store_bytes(written) == before
+    assert sorted(p.name for p in temp_dir.glob("*adata-*")) == []
+
+
+def test_import_dict_still_writes_into_a_modality_of_an_h5mu(temp_dir):
+    """F202 (#140): the store decides, not the path alone, so refusing
+    MuData's groups in an AnnData store leaves them targets in a MuData:
+    `import dict` into `mod/rna/uns/x` of an .h5mu writes there, and
+    anndata reads the modality with the entry in its uns."""
+    obj = ad.AnnData(
+        X=np.ones((N_OBS, 3), dtype="float32"),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(N_OBS)]),
+        var=pd.DataFrame(index=["g1", "g2", "g3"]),
+    )
+    obj.write_h5ad(temp_dir / "one.h5ad")
+    result = runner.invoke(app, ["convert", str(temp_dir / "one.h5ad"), "-o", str(temp_dir / "one.h5mu")])
+    assert result.exit_code == 0, _out(result)
+    (temp_dir / "x.json").write_text(json.dumps({"n": 2, "values": [1.5, 2.5], "label": "rna"}))
+
+    result = runner.invoke(
+        app,
+        ["import", "dict", str(temp_dir / "one.h5mu"), "mod/rna/uns/x", str(temp_dir / "x.json"),
+         "-o", str(temp_dir / "out.h5mu")],
+    )
+
+    assert result.exit_code == 0, _out(result)
+    with h5py.File(temp_dir / "out.h5mu", "r") as handle:
+        rna = ad.io.read_elem(handle["mod/rna"])
+    assert rna.uns["x"]["n"] == 2
+    np.testing.assert_array_equal(rna.uns["x"]["values"], [1.5, 2.5])
+    assert rna.uns["x"]["label"] == "rna"
+    assert rna.shape == (N_OBS, 3)
+    assert list(rna.obs_names) == [f"c{i}" for i in range(N_OBS)]
+
+
+def test_the_json_imports_own_write_refuses_a_mudata_group(new_store, temp_dir):
+    """F202 (#140): the JSON import's write asks the store too, as the other
+    imports' writes do through `validate_dimensions`: `import_json`, called
+    without the command's check before the copy, wrote `mod/x` into an
+    AnnData store."""
+    from adata.formats.json_data import import_json
+
+    (temp_dir / "x.json").write_text(json.dumps({"a": 1}))
+    path, opener = new_store()
+    with opener("a") as root:
+        with pytest.raises(ValueError, match="'mod/x' is outside the AnnData layout.*belongs to a MuData store"):
+            import_json(root, "mod/x", temp_dir / "x.json", QUIET)
+        assert "mod" not in root

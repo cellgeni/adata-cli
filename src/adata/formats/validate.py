@@ -37,8 +37,8 @@ TOP_LEVEL = ("X", "obs", "var", "obsm", "varm", "obsp", "varp", "layers", "uns",
 #: A MuData store's own top-level groups, written to as they are: an .h5mu
 #: is an HDF5 file like any other here, and its modalities, such as
 #: `mod/rna/obsm/X_umap`, are AnnData. `check_target` cannot see the store
-#: and lets them through; `validate_dimensions`, which can, refuses them in
-#: a store that is no MuData, where anndata could not read them.
+#: and lets them through; `check_layout`, which can, refuses them in a store
+#: that is no MuData, where anndata could not read them.
 _MUDATA_TOP_LEVEL = ("mod", "obsmap", "varmap")
 
 #: Paths that must hold a dataframe, so writing an array there would corrupt
@@ -117,7 +117,7 @@ def check_target(obj_path: str, kind: str) -> str:
     the layout's top level is refused: a top-level `variance_explained` was
     measured against var, as if it were one of var's, and refused for that
     (F202), but written it would leave a store anndata cannot read.
-    MuData's own groups pass here, for `validate_dimensions` to judge.
+    MuData's own groups pass here, for `check_layout` to judge.
     """
     path = norm_path(obj_path).strip("/")
     what = _WHAT[kind]
@@ -207,6 +207,23 @@ def _is_mudata(root: Any) -> bool:
     into says "anndata" even when it is an .h5mu.
     """
     return "mod" in root and is_group(root["mod"])
+
+
+def check_layout(root: Any, obj_path: str) -> None:
+    """Refuse a MuData store's own groups (`mod`, `obsmap`, `varmap`) in a
+    store that is no MuData, where they leave one anndata cannot read.
+
+    `check_target` cannot see the store, and lets them through. This asks
+    the store, whatever is written: `import` runs it on the source before
+    the copy, for every kind, and again on the copy as it writes, through
+    `validate_dimensions` or, for JSON, `write_json`. It was asked only in
+    `validate_dimensions`, which `import dict` never calls, since JSON has
+    no shape, so `mod/x` was written into an AnnData store (F202).
+    """
+    path = norm_path(obj_path).strip("/")
+    top = path.split("/", 1)[0]
+    if top in _MUDATA_TOP_LEVEL and not _is_mudata(root):
+        raise _outside_layout(path, "it", f" '{top}' belongs to a MuData store, and this is none.")
 
 
 def _check_ndim(
@@ -440,15 +457,13 @@ def validate_dimensions(
     named as its index. A path none of this covers passes, with a note.
 
     MuData's own groups (`mod`, `obsmap`, `varmap`), which `check_target`
-    lets through, are refused unless the store is a MuData: written into
-    an AnnData store, they leave one anndata cannot read.
+    lets through, are refused unless the store is a MuData (`check_layout`):
+    written into an AnnData store, they leave one anndata cannot read.
     """
     path = norm_path(obj_path).strip("/")
     data_shape = tuple(data_shape)
 
-    top = path.split("/", 1)[0]
-    if top in _MUDATA_TOP_LEVEL and not _is_mudata(root):
-        raise _outside_layout(path, "it", f" '{top}' belongs to a MuData store, and this is none.")
+    check_layout(root, path)
 
     column = _validate_column(root, path, data_shape)
     known = _validate_raw(root, path, data_shape) or _validate_aligned(root, path, data_shape)
