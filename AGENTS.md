@@ -94,6 +94,14 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     run it turns off numpy's requests for huge pages (`_small_pages`), which
     stall every page fault on a node with fragmented memory, unless
     `NUMPY_MADVISE_HUGEPAGE` is set.
+  - A BrokenPipeError is a reader that stopped early (`| head`), not a
+    failure: `_fail` ends the run quietly with exit 0 (`_reader_stopped`).
+    `out_console` hands one on to it, where Rich's own console would exit 1.
+    `console` drops a message whose reader has gone and lets the command
+    finish, so a command that writes a store, which writes only messages,
+    still exits 0 only if the store was written.
+  - `main` prints Python's warnings as one `Warning:` line through
+    `console` (`_show_warning`), not with Python's file and line.
 - **`commands/`**: one module per command. Each orchestrates its command:
   - planning and refusals;
   - progress output;
@@ -211,8 +219,11 @@ These are easy to break without any test noticing straight away:
   `ZARR_V3_CODECS`: numcodecs' `pickle` codec unpickles each chunk, which
   runs whatever code the store's author put there. That is the layer that
   holds; `open_store` and `copy_path` also refuse such a store up front, so
-  the message can name the array. Widen a list only after reading the
-  codec's `decode()`, and never for one that builds Python objects.
+  the message can name the array. Code that opens a store with zarr itself,
+  as the import's pre-check does, passes any failure to open through
+  `name_refused_codec`, the helper `open_store` passes zarr's codec errors
+  to. Widen a list only after reading the codec's `decode()`, and never
+  for one that builds Python objects.
 - **Check the output before opening anything**, with
   `util/path.output_target` (commands with `--inplace`) or `check_output`.
   They refuse an output that is the input under any alias (`same_path` asks
@@ -242,7 +253,16 @@ These are easy to break without any test noticing straight away:
   (`obs\\[{literal(column)}]`): a value with an unclosed `[` closes into a
   tag there; escape the whole `obs[column]` instead. Help text is markup
   too: a literal `[` there is `\\[` in the source, which the docstring holds
-  as `\[`.
+  as `\[`. `literal` also shows control characters (C0, DEL, C1) as
+  escapes such as `\x1b` and `\n`, since in a name a store's author chose
+  they would steer the terminal. Text written without Rich (`ls --plain`)
+  goes through `util/markup.visible`, which does only that.
+- **Open an untrusted image through `formats/image.open_image`**, naming
+  the formats the docs list: `IMPORT_FORMATS` for `import image`, PNG for
+  Space Ranger's tissue images (`conversion/spatial.open_tissue_image`).
+  Left to itself, Pillow picks a decoder from the file's first bytes among
+  all of its plugins, whatever the file is called, and some of them hand
+  the file to another program.
 - **Zarr outputs keep the source's version.**
   - Pass `zarr_format=` to `open_store`. Without it zarr-python writes v3, and a
     v2 input gets silently upgraded.

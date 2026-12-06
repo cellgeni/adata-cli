@@ -141,6 +141,46 @@ def test_a_missing_image_is_a_warning_not_a_refusal(tmp_path):
     assert list(_read(tmp_path / "out.h5ad").uns["spatial"]["V1_Test_Section"]["images"]) == ["lowres"]
 
 
+@pytest.mark.parametrize("disguise", ["EPS", "GIF", "JPEG"])
+def test_a_tissue_image_that_is_not_a_png_is_refused_not_decoded(tmp_path, monkeypatch, disguise):
+    """F182: the tissue images were opened with every one of Pillow's
+    plugins, chosen by the file's first bytes, so a tissue_hires_image.png
+    holding PostScript reached the EPS plugin, which hands it to Ghostscript.
+    Space Ranger writes PNGs, as the docs say, and squidpy reads PNGs."""
+    from PIL import EpsImagePlugin, Image
+
+    ran = []
+    monkeypatch.setattr(EpsImagePlugin, "Ghostscript", lambda *a, **k: ran.append(a))
+    truth = write_visium_outs(tmp_path / "run")
+    hires = truth.outs / "spatial" / "tissue_hires_image.png"
+    if disguise == "EPS":
+        hires.write_bytes(b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\nshowpage\n%%EOF\n")
+    else:
+        Image.fromarray(np.zeros((20, 16, 3), dtype="uint8")).save(hires, format=disguise)
+    with Image.open(hires) as image:
+        assert image.format == disguise  # what Pillow, unrestricted, makes of it
+
+    from adata.commands import convert as convert_command
+
+    staged = []
+    real = convert_command.staged_outputs
+
+    def staging(outputs):
+        staged.append(list(outputs))
+        return real(outputs)
+
+    monkeypatch.setattr(convert_command, "staged_outputs", staging)
+    message = _refused(truth.outs, "-o", tmp_path / "out.h5ad")
+    assert "spatial/tissue_hires_image.png is not a PNG image" in message
+    assert "--no-images" in message
+    assert ran == []
+    assert staged == []  # refused while planning, before any output was staged
+    assert not (tmp_path / "out.h5ad").exists()
+
+    _ok(truth.outs, "-o", tmp_path / "out.h5ad", "--no-images")
+    assert list(_read(tmp_path / "out.h5ad").obs_names) == truth.barcodes
+
+
 def test_split_feature_types_puts_the_positions_in_every_output(tmp_path):
     truth = write_visium_outs(tmp_path / "run")
     _ok(truth.outs, "-o", tmp_path / "out.h5ad", "--split-feature-types")

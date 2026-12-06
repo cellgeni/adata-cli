@@ -61,8 +61,8 @@ def _silence_stdout() -> None:
         devnull = os.open(os.devnull, os.O_WRONLY)
         os.dup2(devnull, sys.stdout.fileno())
         os.close(devnull)
-    except (OSError, ValueError, io.UnsupportedOperation):
-        pass  # not a real file (a test's capture): nothing will flush it
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        pass  # no stdout, or not a real file (a test's capture): nothing will flush it
 
 
 @contextmanager
@@ -75,6 +75,7 @@ def stdout_reader_may_stop() -> Iterator[None]:
     """
     try:
         yield
-        sys.stdout.flush()
+        if sys.stdout is not None:  # None when started with stdout closed (`>&-`)
+            sys.stdout.flush()
     except BrokenPipeError:
         _silence_stdout()

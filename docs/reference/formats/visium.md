@@ -81,7 +81,10 @@ with a row for none of the matrix's barcodes (from another run), a clusters
 table with no `Cluster` column or a projection that is not all numbers is
 refused before anything is written. To convert without a broken
 `analysis/`, move it out of `outs/`. The images are read whole: a hires PNG
-is 2,000 pixels on its longest side.
+is 2,000 pixels on its longest side. They are read only as PNG, as Space
+Ranger writes them: an image file that holds any other format is refused
+before anything is written, and `--no-images` converts the folder without
+the images.
 
 Refused, with the reason:
 

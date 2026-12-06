@@ -17,6 +17,13 @@ adata export dataframe data.h5ad obs 2>/dev/null | head
 adata ls data.h5ad -1 | grep spatial
 ```
 
+When what reads a command's results stops early (`| head`), the command ends
+quietly, with exit code 0. Names from a store print as the store spells
+them, but for control characters (a newline, a tab, an escape), which print
+as escapes such as `\n` and `\x1b`: a name cannot break a line, or reach the
+terminal as a command. A warning is one line on stderr starting `Warning:`,
+Python's own warnings included.
+
 Run `adata <command> --help` for the authoritative flag list. Each format
 `convert` reads or writes has its own page under [Formats](formats/index.md).
 
@@ -72,7 +79,7 @@ adata ls data.h5ad -1 | grep spatial  # bare paths, for piping
 |---|---|
 | `--depth N`, `-d` | Maximum depth to descend |
 | `--long`, `-l` | Show each entry's type, shape, dtype and encoding |
-| `-1`, `--plain` | One bare path per line, with no tree, for piping |
+| `-1`, `--plain` | One bare path per line, with no tree, for piping; a control character in a name is written as an escape (`\n`, `\x1b`), so every line is one path |
 
 ## `subset`
 
@@ -490,7 +497,7 @@ Omit `--output` to write to stdout; `export image` writes PNG there, and
 otherwise takes its format from the output's extension. `export dataframe`,
 `export array` and `export sparse` stream in chunks, to a file or to stdout
 alike. An export whose reader stops early (`| head`) ends quietly, with exit
-code 0.
+code 0, as every command does.
 
 `export dataframe` checks `--columns` before it writes anything, and ends
 each line in `\n` alone. On `export dataframe` and `export sparse`,
@@ -578,15 +585,21 @@ Dimensions are validated against the existing obs/var where the path implies
 an axis, and under `raw/` against raw's own variables (a column of
 `raw/var` included). A path needs the dimensions it is aligned on: a scalar
 is refused in `obsm`, `varm` or `raw/varm`, and anything less than a matrix
-in `obsp` or `varp`, with the shape it needs. For `array` and `sparse` that
-is done from the file's header, before the store is copied, so a matrix of
-the wrong shape is refused at once rather than after a copy of a large
-store.
+in `obsp` or `varp`, with the shape it needs. Every subcommand checks its
+target against the layout, and the input's shape, before the store is
+copied, so a target the layout forbids or an input of the wrong shape is
+refused at once rather than after a copy of a large store. The shape is
+read from the header of a `.npy`, an MTX file or an image, and from a CSV's
+rows, counted in the first of its two passes, which comes before the copy.
+A JSON file is read and checked whole before the copy too. A CSV that
+changes between its two passes is refused.
 
 An element of a kind the AnnData layout does not allow where it would go is
 refused before anything is written, since anndata could not then read the
 store: anything outside the layout's top level, such as `variance_explained`
-(put it in `uns`); an array, a matrix, an image or JSON in place of
+(put it in `uns`), and MuData's `mod`, `obsmap` and `varmap` in a store
+that is no MuData, whatever the subcommand (`dict` included); an array, a
+matrix, an image or JSON in place of
 `obs`, `var` or `raw/var`; anything in place of the whole of `obsm`, `varm`,
 `obsp`, `varp` or `layers`, or of `uns` but a JSON object; JSON or a
 dataframe as `X`; an array that is not 1-D as a column of a dataframe. Name
@@ -633,7 +646,7 @@ all other text as `string-array`. A row with more or fewer fields than the
 header, a header that repeats a name, a column with no name (as pandas
 writes an unnamed index) or named `_index` besides the index, and a
 `--categorical` name the file does not have are refused before the store is
-touched.
+copied.
 
 For `dict`: an object becomes a mapping, and an array a typed array where its
 values share a type: strings, booleans, whole numbers (int64, or uint64 past
@@ -642,6 +655,10 @@ mixes types, or is ragged, is kept as its JSON text. A key holding `null` is
 left out, with a warning, as anndata 0.8 to 0.11 leave out `None`: they
 cannot read the `null` encoding, and would refuse the whole store. A whole
 number past 64 bits is refused.
+
+For `image`: PNG, JPEG and TIFF files are read, told apart by what they
+hold rather than by their names; a file of any other format is refused.
+The pixels are kept as the file holds them, (H, W) or (H, W, C).
 
 Names, of a CSV's columns or a JSON object's keys, may not be empty, `.` or
 `..`, hold `/`, or be one of Zarr's metadata files (`.zarray`, `.zattrs`,

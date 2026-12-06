@@ -6,6 +6,9 @@ and arbitrary `.h5` stores as well as AnnData ones.
 
 Member names are escaped before Rich renders the tree: scanpy names a QC
 column `pct_counts[mt]`, and Rich would read `[mt]` as a style tag and drop it.
+A control character in a name is shown as an escape, in the tree and in the
+bare paths alike: a newline would make one name two paths, and an escape
+sequence would reach the terminal.
 """
 
 from __future__ import annotations
@@ -19,7 +22,7 @@ from rich.tree import Tree
 
 from adata.core.info import format_type_info, get_entry_type
 from adata.storage import is_dataset, is_group, open_store
-from adata.util.markup import literal
+from adata.util.markup import literal, visible
 from adata.util.path import norm_path
 
 
@@ -63,7 +66,8 @@ def list_store(
     """Print the structure of a store, as a tree or as bare paths.
 
     `plain` emits one path per line with no markup, so the output pipes
-    cleanly into grep or xargs.
+    cleanly into grep or xargs; a control character in a name is written as
+    an escape (`\\n`, `\\x1b`), so that every line is one path.
     """
     with open_store(file, "r", require_anndata=False) as store:
         root = store.root
@@ -82,10 +86,10 @@ def list_store(
 
 def _print_plain(root: Any, prefix: str, depth: Optional[int]) -> None:
     if is_dataset(root):
-        sys.stdout.write(f"{prefix}\n")
+        sys.stdout.write(f"{visible(prefix)}\n")
         return
     for path, _ in walk(root, prefix, depth):
-        sys.stdout.write(f"{path}\n")
+        sys.stdout.write(f"{visible(path)}\n")
 
 
 def _print_tree(

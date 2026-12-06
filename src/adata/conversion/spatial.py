@@ -218,16 +218,30 @@ def numbers(scan: TableScan, names: Sequence[str], block: Dict[str, List[str]], 
 IMAGE_ROWS = 512
 
 
+def open_tissue_image(path: Path) -> Any:
+    """A tissue image opened as the PNG Space Ranger writes, its header read
+    and its pixels not yet decoded; any other format is refused. Left to
+    itself, Pillow picks a decoder from the file's first bytes."""
+    from adata.formats.image import open_image
+
+    try:
+        return open_image(path, formats=("PNG",))
+    except ValueError:
+        raise ValueError(
+            f"{path.parent.name}/{path.name} is not a PNG image, as Space Ranger "
+            "writes them; --no-images converts the folder without the images."
+        ) from None
+
+
 def write_image(parent: Any, name: str, path: Path) -> None:
     """An image's pixels as the file holds them, uint8 for an 8-bit PNG as
     squidpy reads them, H x W or H x W x C, written a strip of rows at a time.
 
     A PNG decodes only whole, but copying it out in strips spares a second
-    copy of it: Visium HD's hires image is some 100 MB of pixels.
+    copy of it: Visium HD's hires image is some 100 MB of pixels. The file
+    is opened as a PNG or refused (`open_tissue_image`).
     """
-    from PIL import Image
-
-    with Image.open(path) as image:
+    with open_tissue_image(path) as image:
         image.load()
         width, height = image.size
         out = None

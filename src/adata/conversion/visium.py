@@ -557,11 +557,18 @@ class VisiumImport(Converter):
 
 
 def _images(spatial: Path, options: Options, warnings: List[str]) -> Dict[str, Path]:
+    # Each image's header is read as a PNG (`formats.image.open_image`) while
+    # planning, so one in any other format is refused before the output is
+    # staged, not part way through writing it.
+    from adata.conversion.spatial import open_tissue_image
+
     images: Dict[str, Path] = {}
     if not options.no_images:
         for name in _IMAGES:
             path = spatial / f"tissue_{name}_image.png"
             if path.is_file():
+                with open_tissue_image(path):
+                    pass
                 images[name] = path
             else:
                 warnings.append(f"No spatial/{path.name}; uns['spatial'] will have no {name} image.")

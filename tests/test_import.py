@@ -1,6 +1,7 @@
 """Tests for the import command."""
 
 import json
+import os
 import re
 import warnings
 from pathlib import Path
@@ -19,6 +20,8 @@ from rich.console import Console
 from adata.cli import app
 from tests.conftest import backend_path, backend_zarr_format
 from tests.reference_stores import legacy_store
+from tests.test_zarr_safety import PICKLE, REFUSED, _anndata_v2, _index_array, _poison
+from tests.test_zarr_safety import marker  # noqa: F401 - fixture
 
 
 runner = CliRunner()
@@ -1422,3 +1425,182 @@ def test_a_modality_of_an_h5mu_is_still_a_target(temp_dir):
     with h5py.File(temp_dir / "out.h5mu", "r") as handle:
         rna = ad.io.read_elem(handle["mod/rna"])
     np.testing.assert_array_equal(rna.obsm["X_new"], np.load(temp_dir / "e.npy"))
+
+
+def _store_bytes(path: Path):
+    """Every byte of a file or store, to show a refusal left it as it was."""
+    if path.is_dir():
+        return {str(p.relative_to(path)): p.read_bytes() for p in sorted(path.rglob("*")) if p.is_file()}
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("entry", ["mod/x", "obsmap/x", "varmap/x"])
+@pytest.mark.parametrize("mode", ["-o", "--inplace"])
+def test_import_dict_refuses_a_mudata_group_in_an_anndata_store_before_the_copy(
+    written, temp_dir, monkeypatch, entry, mode
+):
+    """F202 (#140): `import dict small.h5ad mod/x x.json -o out.h5ad` wrote
+    `mod/x` into an AnnData store and exited 0, and anndata could then not
+    read the output ("unexpected keyword argument 'mod'"). Only the imports
+    that measure a shape asked the store whether it was a MuData, and JSON
+    has none. It is now refused with their message, before the source is
+    copied, and leaves no output and the source as it was."""
+    from adata.commands import import_data
+
+    def copied(*args, **kwargs):
+        raise AssertionError("the source was copied before the refusal")
+
+    monkeypatch.setattr(import_data, "copy_path", copied)
+    monkeypatch.setattr(import_data, "copy_store_contents", copied)
+    (temp_dir / "x.json").write_text(json.dumps({"a": 1}))
+    np.save(temp_dir / "v.npy", np.arange(N_OBS, dtype="float64"))
+    before = _store_bytes(written)
+    out = written.with_name(f"out{written.suffix}")
+    target = ["-o", str(out)] if mode == "-o" else ["--inplace"]
+
+    result = runner.invoke(app, ["import", "dict", str(written), entry, str(temp_dir / "x.json"), *target])
+    as_array = runner.invoke(app, ["import", "array", str(written), entry, str(temp_dir / "v.npy"), *target])
+
+    assert result.exit_code == 1, _out(result)
+    assert f"Error: '{entry}' is outside the AnnData layout" in _out(result)
+    assert f"'{entry.split('/')[0]}' belongs to a MuData store, and this is none." in _out(result)
+    assert as_array.exit_code == 1 and _out(as_array) == _out(result)
+    assert not out.exists()
+    assert _store_bytes(written) == before
+    assert sorted(p.name for p in temp_dir.glob("*adata-*")) == []
+
+
+def test_import_dict_still_writes_into_a_modality_of_an_h5mu(temp_dir):
+    """F202 (#140): the store decides, not the path alone, so refusing
+    MuData's groups in an AnnData store leaves them targets in a MuData:
+    `import dict` into `mod/rna/uns/x` of an .h5mu writes there, and
+    anndata reads the modality with the entry in its uns."""
+    obj = ad.AnnData(
+        X=np.ones((N_OBS, 3), dtype="float32"),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(N_OBS)]),
+        var=pd.DataFrame(index=["g1", "g2", "g3"]),
+    )
+    obj.write_h5ad(temp_dir / "one.h5ad")
+    result = runner.invoke(app, ["convert", str(temp_dir / "one.h5ad"), "-o", str(temp_dir / "one.h5mu")])
+    assert result.exit_code == 0, _out(result)
+    (temp_dir / "x.json").write_text(json.dumps({"n": 2, "values": [1.5, 2.5], "label": "rna"}))
+
+    result = runner.invoke(
+        app,
+        ["import", "dict", str(temp_dir / "one.h5mu"), "mod/rna/uns/x", str(temp_dir / "x.json"),
+         "-o", str(temp_dir / "out.h5mu")],
+    )
+
+    assert result.exit_code == 0, _out(result)
+    with h5py.File(temp_dir / "out.h5mu", "r") as handle:
+        rna = ad.io.read_elem(handle["mod/rna"])
+    assert rna.uns["x"]["n"] == 2
+    np.testing.assert_array_equal(rna.uns["x"]["values"], [1.5, 2.5])
+    assert rna.uns["x"]["label"] == "rna"
+    assert rna.shape == (N_OBS, 3)
+    assert list(rna.obs_names) == [f"c{i}" for i in range(N_OBS)]
+
+
+def test_the_json_imports_own_write_refuses_a_mudata_group(new_store, temp_dir):
+    """F202 (#140): the JSON import's write asks the store too, as the other
+    imports' writes do through `validate_dimensions`: `import_json`, called
+    without the command's check before the copy, wrote `mod/x` into an
+    AnnData store."""
+    from adata.formats.json_data import import_json
+
+    (temp_dir / "x.json").write_text(json.dumps({"a": 1}))
+    path, opener = new_store()
+    with opener("a") as root:
+        with pytest.raises(ValueError, match="'mod/x' is outside the AnnData layout.*belongs to a MuData store"):
+            import_json(root, "mod/x", temp_dir / "x.json", QUIET)
+        assert "mod" not in root
+
+
+def _hiding_store(tmp_path: Path, payload: Path, where: str) -> Path:
+    """A Zarr v2 store whose metadata hides a codec off the lists, as the
+    codec guard's tests build it: obs's index names pickle in its own
+    .zarray, behind an index of harmless codecs that the root's .zgroup
+    embeds ("array-only"), or the index names it and the .zarray does not
+    ("index-only")."""
+    store = _anndata_v2(tmp_path / "hiding.zarr")
+    (store / ".zmetadata").unlink()
+    target = _index_array(store)
+    benign = json.loads((target / ".zarray").read_text())
+    poisoned = {**benign, "compressor": PICKLE, "filters": [{"id": "vlen-utf8"}]}
+    if where == "array-only":
+        _poison(store, payload, files="zarray")
+    embedded = poisoned if where == "index-only" else benign
+    root = json.loads((store / ".zgroup").read_text())
+    root["consolidated_metadata"] = {
+        "kind": "inline", "must_understand": False,
+        "metadata": {target.relative_to(store).as_posix(): {**embedded, "attributes": {}}},
+    }
+    (store / ".zgroup").write_text(json.dumps(root))
+    return store
+
+
+def _an_input(kind: str, directory: Path) -> tuple:
+    """A target and an input file of each kind that fit the store
+    `_anndata_v2` writes: 4 cells and 3 genes."""
+    if kind == "array":
+        np.save(directory / "v.npy", np.ones((4, 2)))
+        return "obsm/X_new", directory / "v.npy"
+    if kind == "sparse":
+        (directory / "m.mtx").write_text("%%MatrixMarket matrix coordinate real general\n4 3 1\n1 1 1.0\n")
+        return "layers/new", directory / "m.mtx"
+    if kind == "dataframe":
+        (directory / "t.csv").write_text("cell,n\nc0,1\nc1,2\nc2,3\nc3,4\n")
+        return "obs", directory / "t.csv"
+    if kind == "image":
+        from PIL import Image
+
+        Image.fromarray(np.zeros((4, 4), dtype="uint8")).save(directory / "i.png")
+        return "uns/img", directory / "i.png"
+    (directory / "x.json").write_text('{"a": 1}')
+    return "uns/extra", directory / "x.json"
+
+
+@pytest.mark.parametrize("where", ["array-only", "index-only"])
+@pytest.mark.parametrize("kind", ["array", "sparse", "dataframe", "image", "dict"])
+def test_every_import_names_the_array_whose_codec_a_zarr_stores_metadata_hides(
+    tmp_path, marker, where, kind
+):
+    """The pre-check opens a Zarr source with zarr itself, and refused a
+    store whose metadata hid a codec off the lists in zarr's own words ("No
+    group found in store '...'"), or without naming the array. Through
+    `open_store`'s helper it now names the array, and the file that lists
+    it where an index does, and writes nothing; the payload, where the
+    store holds one, never runs."""
+    store = _hiding_store(tmp_path, marker, where)
+    entry, source = _an_input(kind, tmp_path)
+    out = tmp_path / "out.zarr"
+
+    result = runner.invoke(app, ["import", kind, str(store), entry, str(source), "-o", str(out)])
+
+    assert result.exit_code == 1, _out(result)
+    assert re.search(r"obs/_index\S*(, as \.zgroup lists it,)? " + REFUSED, _out(result)), _out(result)
+    assert not out.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX")
+@pytest.mark.parametrize("kind", ["array", "sparse", "dataframe", "image", "dict"])
+def test_every_import_refuses_a_named_pipe_as_its_source_without_opening_it(tmp_path, monkeypatch, kind):
+    """`import dict pipe.h5ad uns/x x.json -o out.h5ad` waited for ever once
+    its pre-check opened the source with h5py, as the other imports' already
+    did: opening a named pipe waits for a writer. The source is now refused
+    before anything opens it, as `convert` refuses one."""
+    source = tmp_path / "pipe.h5ad"
+    os.mkfifo(source)
+    entry, data = _an_input(kind, tmp_path)
+    out = tmp_path / "out.h5ad"
+
+    def opened(*args, **kwargs):
+        raise AssertionError("the pipe was opened")
+
+    monkeypatch.setattr(h5py, "File", opened)
+
+    result = runner.invoke(app, ["import", kind, str(source), entry, str(data), "-o", str(out)])
+
+    assert result.exit_code == 1, _out(result)
+    assert "is not a regular file (a pipe, a socket or a device)" in _out(result)
+    assert not out.exists()

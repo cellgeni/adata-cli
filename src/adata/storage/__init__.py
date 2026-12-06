@@ -286,11 +286,8 @@ def open_store(
             # zarr refuses a codec off the lists while it parses metadata
             # (restrict_zarr_codecs), before the walk can name the array:
             # the store's metadata files say which one it is.
-            if path.is_dir():
-                check_zarr_store(path)
-            raise _codec_error(
-                f"'{path}'", "one of its arrays", getattr(error, "codec", "?")
-            ) from error
+            name_refused_codec(path, error)
+            raise  # not reached: a codec error is always refused above
         if writable:
             ensure_anndata_root_attrs(root)
         elif require_anndata:
@@ -937,6 +934,34 @@ def check_zarr_store(path: Path) -> None:
                 else:
                     where = here if here != "." else "the root array"
                 raise _codec_error(f"'{path}'", where, codec)
+
+
+def name_refused_codec(path: Path, error: BaseException) -> None:
+    """Refuse a Zarr store that zarr failed to open, naming the array when
+    its metadata names a codec off the lists.
+
+    zarr refuses such a codec while it parses metadata
+    (`restrict_zarr_codecs`, the layer that holds), before a walk of what
+    it lists (`check_zarr_contents`) can name the array. So `error` is
+    zarr's, and for a folder, the store's metadata files say which array
+    it is: `check_zarr_store` reads them, and no chunk. Failing that, a
+    codec error is refused with the store's path. Any other error returns,
+    for the caller to raise as it is. What the walk itself refuses (a
+    metadata file that is not JSON, or cannot be read) is raised instead,
+    as a copy's walk of the store would raise it.
+
+    `open_store` passes it zarr's codec errors. The import's pre-check opens
+    the source with zarr itself, and passes it any failure to open, since
+    metadata altered to hide a codec can also keep zarr from finding the
+    group at all.
+    """
+    path = Path(path)
+    if path.is_dir():
+        check_zarr_store(path)
+    if isinstance(error, ZarrCodecError):
+        raise _codec_error(
+            f"'{path}'", "one of its arrays", getattr(error, "codec", "?")
+        ) from error
 
 
 def _refused_codec(codec: str) -> type:

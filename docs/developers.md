@@ -65,13 +65,17 @@ element faithfully).
   which is what lets output pipe cleanly. Off a terminal, in a log file or a
   pipe, neither writes colour, cursor or spinner codes, and a message on
   stderr stays on one line. `raise _fail(e)` turns an exception into that
-  line, `Error: ...`, and exit code 1. `main(argv)` runs the arguments it is
-  given and raises `SystemExit` for the caller; run as the command, a failed
-  run ends the process at once. For the run it turns off numpy's requests
-  for huge pages, which stall on a node with fragmented memory, unless
-  `NUMPY_MADVISE_HUGEPAGE` is set. `--chunk` and `--no-space-check` are
-  defined once, as `_chunk_option` and `_space_check_option`; a new command
-  reuses them.
+  line, `Error: ...`, and exit code 1, but a BrokenPipeError, a reader that
+  stopped early (`| head`), into a quiet exit 0; `out_console` hands one on to
+  it, where Rich's console would exit 1, and `console` drops a message whose
+  reader has gone and lets the command finish, so its exit code still says
+  whether a store was written. `main(argv)` runs the arguments it is given and
+  raises `SystemExit` for the caller; run as the command, a failed run ends
+  the process at once. For the run it turns off numpy's requests for huge
+  pages, which stall on a node with fragmented memory, unless
+  `NUMPY_MADVISE_HUGEPAGE` is set, and prints Python's warnings as one
+  `Warning:` line. `--chunk` and `--no-space-check` are defined once, as
+  `_chunk_option` and `_space_check_option`; a new command reuses them.
 - **`commands/`** orchestrates one command: what to read, what to refuse, what
   to write where, and which Zarr version.
 - **`core/`** holds the algorithms that stream. `subset.py`'s writer serves
@@ -140,7 +144,10 @@ before changing anything that writes:
   or `ZARR_V3_CODECS` in the process (`restrict_zarr_codecs`): numcodecs'
   `pickle` codec runs whatever code a store's author put in a chunk.
   `open_store` and `copy_path` refuse such a store up front too, naming the
-  array. Widen a list only after reading the codec's `decode()`.
+  array. Code that opens a store with zarr itself, as the import's
+  pre-check does, names it by passing any failure to open through
+  `name_refused_codec`, the helper `open_store` passes zarr's codec errors
+  to. Widen a list only after reading the codec's `decode()`.
 - **Check the output before opening anything**, with
   `util/path.output_target` (for commands with `--inplace`) or
   `check_output`. One check for every writer: the output may not be the
@@ -167,7 +174,16 @@ before changing anything that writes:
   `rich.markup.escape` does, but a trailing backslash prints once whatever
   follows. Never write brackets around a value in a template: a value with
   an unclosed `[` closes into a tag there. Help text is markup too, so a
-  literal `[` in a docstring is written `\\[`.
+  literal `[` in a docstring is written `\\[`. `literal` also shows control
+  characters (C0, DEL, C1) as escapes such as `\x1b`, since in a name a
+  store's author chose they would steer the terminal; text written without
+  Rich (`ls --plain`) goes through `util/markup.visible`, which does only
+  that.
+- **Open an untrusted image through `formats/image.open_image`**, naming the
+  formats the docs list: PNG, JPEG and TIFF for `import image`, PNG for
+  Space Ranger's tissue images. Left to itself, Pillow picks a decoder from
+  the file's first bytes among all of its plugins, and some of them hand the
+  file to another program.
 - **Zarr outputs keep the source's version.** Pass `zarr_format=` to
   `open_store`; without it zarr-python writes v3, upgrading a v2 input.
   `concat` uses the version its Zarr inputs share.

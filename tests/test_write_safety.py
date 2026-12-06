@@ -1022,12 +1022,12 @@ def test_a_failed_inplace_import_keeps_the_source(tmp_path, backend, monkeypatch
     payload = tmp_path / "p.json"
     payload.write_text('{"a": 1, "b": 2}')
 
-    def half_then_fail(root, obj, input_file, console):
+    def half_then_fail(root, planned, console):
         del root["uns"]
         root.create_group("uns")
         raise RuntimeError("expected bytes, str found")
 
-    monkeypatch.setattr(import_data, "import_json", half_then_fail)
+    monkeypatch.setattr(import_data, "write_json", half_then_fail)
     result = runner.invoke(app, _args(["import", "dict", src, "uns", payload, "--inplace"]))
     assert result.exit_code == 1
     assert _snapshot(src) == before
@@ -1793,6 +1793,246 @@ def test_an_input_of_the_wrong_shape_is_refused_before_the_store_is_copied(
     assert "interrupted" not in _out(result)
     assert _snapshot(src) == before
     assert _debris(tmp_path) == []
+
+
+def _no_copies(monkeypatch) -> None:
+    """Make any copy of the source fail loudly: a refusal must come first."""
+    from adata.commands import import_data
+
+    monkeypatch.setattr(import_data, "copy_path", _fail)
+    monkeypatch.setattr(import_data, "copy_store_contents", _fail)
+
+
+def _image(path: Path, shape) -> Path:
+    from PIL import Image
+
+    Image.fromarray(np.zeros(shape, dtype="uint8")).save(path)
+    return path
+
+
+def _text(path: Path, text: str) -> Path:
+    path.write_text(text)
+    return path
+
+
+@pytest.mark.parametrize(
+    "kind,target,data,message",
+    [
+        ("dict", "obs", lambda t: _text(t / "v.json", '{"k": 1}'), "'obs' must hold a dataframe"),
+        ("dict", "obsm", lambda t: _text(t / "v.json", '{"k": 1}'), "'obsm' holds one element per key"),
+        ("dataframe", "X", lambda t: _text(t / "t.csv", "id,x\nc0,1\n"), "'X' must hold a matrix"),
+        ("dataframe", "layers", lambda t: _text(t / "t.csv", "id,x\nc0,1\n"), "'layers' holds one element per key"),
+        ("image", "obsm", lambda t: _image(t / "i.png", (4, 4)), "'obsm' holds one element per key"),
+        ("image", "var", lambda t: _image(t / "i.png", (4, 4)), "'var' must hold a dataframe"),
+    ],
+)
+def test_every_import_refuses_a_forbidden_target_before_the_store_is_copied(
+    tmp_path, backend, monkeypatch, kind, target, data, message
+):
+    """F181: `import dict big.h5ad obs v.json --inplace` copied the whole
+    store, then refused a target that needs nothing but its path to refuse:
+    only `import array` and `import sparse` were checked before the copy."""
+    src = _source(tmp_path, backend)
+    before = _snapshot(src)
+    _no_copies(monkeypatch)
+
+    result = runner.invoke(app, _args(["import", kind, src, target, data(tmp_path), "--inplace"]))
+    assert result.exit_code == 1
+    assert message in _out(result)
+    assert "interrupted" not in _out(result)
+    assert _snapshot(src) == before
+    assert list(_read(src).obs["grp"]) == ["a", "b", "a", "b"]
+    assert _debris(tmp_path) == []
+
+
+@pytest.mark.parametrize("index_column", [None, "cell"])
+def test_import_dataframe_counts_the_tables_rows_before_the_store_is_copied(
+    tmp_path, backend, monkeypatch, index_column
+):
+    """F181: a CSV of 2 rows for the 4 cells of obs was counted only after a
+    copy of the whole store, and refused then."""
+    src = _source(tmp_path, backend)
+    before = _snapshot(src)
+    table = _text(tmp_path / "cells.csv", "x,cell\n1,c0\n2,c1\n")
+    assert len(pd.read_csv(table)) == 2 and _read(src).n_obs == 4
+    _no_copies(monkeypatch)
+
+    argv = ["import", "dataframe", src, "obs", table, "--inplace"]
+    result = runner.invoke(app, _args(argv + (["-i", index_column] if index_column else [])))
+    assert result.exit_code == 1
+    assert "Row count mismatch: input has 2 rows, but obs has 4 cells." in _out(result)
+    assert _snapshot(src) == before
+    assert _debris(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "text,target,message",
+    [
+        ("[1, 2]", "uns", "'uns' must stay a mapping, but v.json holds a JSON array"),
+        ("null", "uns/params", "v.json holds only null: there is nothing to write."),
+        ('{"a/b": 1}', "uns/params", "has the name 'a/b', which cannot name an element"),
+        ('{"a": ', "uns/params", "Expecting value"),
+    ],
+)
+def test_import_dict_refuses_what_the_json_holds_before_the_store_is_copied(
+    tmp_path, backend, monkeypatch, text, target, message
+):
+    """F181: a JSON file that could not be written where it was going (an
+    array for `uns`, nothing but null, a key no element can be named, a
+    file cut short) was refused only once the whole store had been copied."""
+    import json
+
+    src = _source(tmp_path, backend)
+    before = _snapshot(src)
+    payload = _text(tmp_path / "v.json", text)
+    try:
+        json.loads(text)
+    except ValueError as error:
+        assert "Expecting value" in str(error)  # what json itself says of it
+    _no_copies(monkeypatch)
+
+    result = runner.invoke(app, _args(["import", "dict", src, target, payload, "--inplace"]))
+    assert result.exit_code == 1
+    assert message in _out(result)
+    assert "interrupted" not in _out(result)
+    assert _snapshot(src) == before
+
+
+@pytest.mark.parametrize(
+    "header,flags,message",
+    [
+        ("cell,_index", [], "has a column named '_index' besides its index column 'cell'"),
+        ("cell,x", ["--categorical", "nope"], "--categorical names 'nope'"),
+        (",x", ["-i", "x"], "has a column with no name"),
+    ],
+)
+def test_import_dataframe_refuses_a_bad_header_before_the_store_is_copied(
+    tmp_path, monkeypatch, header, flags, message
+):
+    """F181: what a CSV's header alone shows to be wrong was refused only
+    once the whole store had been copied."""
+    src = _rich_store(tmp_path / "in.h5ad")
+    before = _snapshot(src)
+    table = _text(tmp_path / "cells.csv", header + "\n" + "".join(f"c{i},{i}\n" for i in range(4)))
+    _no_copies(monkeypatch)
+
+    result = runner.invoke(app, _args(["import", "dataframe", src, "obs", table, "--inplace"] + flags))
+    assert result.exit_code == 1
+    assert message in _out(result)
+    assert _snapshot(src) == before
+
+
+def test_a_csv_that_changes_during_the_copy_is_refused(tmp_path, monkeypatch):
+    """F181, from the review: with the CSV's first pass made before the store
+    is copied, its second came a whole copy later, and a value the first had
+    not seen (a new category) was written as a gap, with exit 0."""
+    from adata.commands import import_data
+
+    src = _rich_store(tmp_path / "in.h5ad")
+    cells = _text(tmp_path / "cells.csv", "cell,grp\nc0,a\nc1,b\nc2,a\nc3,b\n")
+    real = import_data.copy_path
+
+    def copy_while_the_csv_changes(*args, **kwargs):
+        edited = _text(tmp_path / "edited.csv", "cell,grp\nc0,a\nc1,NEW\nc2,a\nc3,b\n")
+        os.replace(edited, cells)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(import_data, "copy_path", copy_while_the_csv_changes)
+    out = tmp_path / "out.h5ad"
+    result = runner.invoke(app, _args(["import", "dataframe", src, "obs", cells, "-o", out]))
+    assert "NEW" in set(pd.read_csv(cells)["grp"])  # what the file now holds
+    assert result.exit_code == 1
+    assert "cells.csv changed while it was read; import it again." in _out(result)
+    assert not out.exists()
+
+
+@pytest.mark.perf
+def test_import_dataframe_still_reads_the_csv_in_two_passes(tmp_path, monkeypatch):
+    """F181: counting the rows before the copy is the import's own first
+    pass, which the write then reuses, so the CSV is read twice in all, as
+    it was before the check moved ahead of the copy, not three times."""
+    from adata.formats import table
+
+    src = _rich_store(tmp_path / "in.h5ad")
+    cells = _text(tmp_path / "cells.csv", "cell,score\nc0,1\nc1,2\nc2,3\nc3,4\n")
+    opened = []
+    real = table.open_binary
+
+    def counting(path):
+        opened.append(Path(path).name)
+        return real(path)
+
+    monkeypatch.setattr(table, "open_binary", counting)
+    out = tmp_path / "out.h5ad"
+    result = runner.invoke(app, _args(["import", "dataframe", src, "obs", cells, "-o", out]))
+    assert result.exit_code == 0, _out(result)
+    assert opened == ["cells.csv", "cells.csv"]
+    assert list(_read(out).obs["score"]) == list(pd.read_csv(cells)["score"])
+
+
+def test_import_dataframe_reads_the_index_column_as_the_import_does_before_the_copy(
+    tmp_path, monkeypatch
+):
+    """F181: the pre-check scans the CSV with the --index-column the import
+    uses, so a column the file lacks is refused before the copy, with the
+    import's own message."""
+    src = _rich_store(tmp_path / "in.h5ad")
+    table = _text(tmp_path / "cells.csv", "cell,x\nc0,1\nc1,2\nc2,3\nc3,4\n")
+    assert "barcode" not in pd.read_csv(table).columns
+    _no_copies(monkeypatch)
+
+    result = runner.invoke(app, _args(["import", "dataframe", src, "obs", table,
+                                       "--inplace", "-i", "barcode"]))
+    assert result.exit_code == 1
+    assert "cells.csv has no 'barcode' column; it has: cell, x." in _out(result)
+
+
+def test_import_image_checks_the_images_height_before_the_store_is_copied(
+    tmp_path, backend, monkeypatch
+):
+    """F181: an image into `obsm` was decoded, and its 8 rows set against the
+    4 cells, only after a copy of the whole store."""
+    from PIL import Image
+
+    src = _source(tmp_path, backend)
+    before = _snapshot(src)
+    picture = _image(tmp_path / "tissue.png", (8, 8, 3))
+    with Image.open(picture) as image:
+        assert image.height == 8 and _read(src).n_obs == 4
+    _no_copies(monkeypatch)
+
+    result = runner.invoke(app, _args(["import", "image", src, "obsm/tissue", picture, "--inplace"]))
+    assert result.exit_code == 1
+    assert "First dimension mismatch: input has 8 rows, but obs has 4 cells." in _out(result)
+    assert _snapshot(src) == before
+
+
+def test_an_import_says_it_copied_the_source_only_once_it_has_succeeded(
+    tmp_path, backend, monkeypatch
+):
+    """F181: `Copied in.h5ad → out.h5ad` was printed as soon as the copy was
+    made, above the error of an import that then failed, for an output that
+    never appeared."""
+    from adata.commands import import_data
+
+    src = _source(tmp_path, backend)
+    out = backend_path(tmp_path, backend, "out")
+    payload = _text(tmp_path / "p.json", '{"a": 1}')
+    real = import_data.write_json
+    monkeypatch.setattr(import_data, "write_json", _fail)
+
+    failed = runner.invoke(app, _args(["import", "dict", src, "uns/params", payload, "-o", out]))
+    assert failed.exit_code == 1
+    assert "interrupted while writing" in _out(failed)
+    assert "Copied" not in _out(failed)
+    assert not out.exists()
+
+    monkeypatch.setattr(import_data, "write_json", real)
+    done = runner.invoke(app, _args(["import", "dict", src, "uns/params", payload, "-o", out]))
+    assert done.exit_code == 0, _out(done)
+    assert "Copied" in _out(done)
+    assert _out(done).index("Imported") < _out(done).index("Copied")
+    assert _read(out).uns["params"] == {"a": 1}
 
 
 def test_import_array_copies_in_blocks_of_chunk_elements(tmp_path, backend, monkeypatch):

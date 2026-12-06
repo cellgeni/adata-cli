@@ -1,7 +1,12 @@
 """CLI for AnnData stores (.h5ad / .zarr) with export and import subcommands."""
 
+import errno
+import io
+import os
+import sys
+import warnings
 from pathlib import Path
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, TextIO
 
 from rich.console import Console
 import typer
@@ -52,13 +57,47 @@ class _MessageConsole(Console):
             soft_wrap = not self.is_terminal and all(isinstance(o, str) for o in objects)
         super().print(*objects, soft_wrap=soft_wrap, **kwargs)
 
+    def on_broken_pipe(self) -> None:
+        """A message whose reader has gone (`2>&1 | head`) is dropped, and
+        the command goes on, so that its exit code says whether it did its
+        work.
+
+        Rich ends the run itself, with exit 1, at the first message that
+        cannot be written: part way through a write, or after the output
+        was already in place, so a script could not tell which. It also
+        makes the console quiet for the rest of the process, which a caller
+        embedding `main` would inherit. Here stderr is pointed at /dev/null
+        instead, so the later messages, and the flush at exit, go nowhere
+        rather than failing again.
+        """
+        del self._buffer[:]
+        _silence(sys.stderr)
+
+
+class _ResultConsole(Console):
+    """Rich's console for results on stdout, which leaves a closed pipe to
+    the command.
+
+    Rich ends the process itself when a write meets a pipe whose reader has
+    gone, with exit 1 (`Console.on_broken_pipe`), so `adata ls | head -1`
+    failed a `pipefail` script. Here the error goes on to the command, to
+    end as a closed pipe on results does (`_reader_stopped`).
+    """
+
+    def on_broken_pipe(self) -> None:
+        # What could not go out is dropped, as Rich drops it, but the console
+        # is not made quiet, as Rich makes it: it lasts as long as the module,
+        # and a caller embedding `main` may run again with a stdout that works.
+        del self._buffer[:]
+        raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
+
 
 # Status, progress and errors go to stderr, results to stdout, so that stdout
 # pipes cleanly. Rich asks each stream whether it is a terminal: a log file or
 # a pipe gets no colour, no cursor movement and no spinner, so the one line a
 # failure leaves on stderr starts `Error:`.
 console = _MessageConsole(stderr=True)
-out_console = Console()
+out_console = _ResultConsole()
 
 
 def _fail(error: BaseException) -> typer.Exit:
@@ -67,17 +106,55 @@ def _fail(error: BaseException) -> typer.Exit:
     A KeyError's str() is the repr of its message, quotes and all, so its
     message is taken as given. Messages quote names and paths from the store
     and the command line, which Rich would read as markup: they are escaped.
+    A closed pipe is no error of the command's (`_reader_stopped`).
     """
+    if isinstance(error, BrokenPipeError):
+        return _reader_stopped()
     message = error.args[0] if isinstance(error, KeyError) and error.args else error
     console.print(f"[bold red]Error:[/] {literal(str(message))}")
     return typer.Exit(code=1)
+
+
+def _reader_stopped() -> typer.Exit:
+    """The exit for a write of results whose reader went away: quiet, and 0.
+
+    `adata ls -1 | head -1` closes the pipe once it has its line, and the
+    next write raises BrokenPipeError, which every command reported as
+    `Error: Broken pipe` with exit 1 (only `export` ended quietly, #91).
+    The reader had what it asked for. stdout is pointed at /dev/null, so
+    the flush at exit cannot fail again.
+
+    A message that cannot be written never comes here: `console` drops it
+    and lets the command finish (`_MessageConsole.on_broken_pipe`), so a
+    command that writes a store, which writes only messages, still exits
+    0 only if the store was written.
+    """
+    _silence(sys.stdout)
+    return typer.Exit(code=0)
+
+
+def _silence(stream: TextIO) -> None:
+    """Point `stream`'s file descriptor at /dev/null, so that what it still
+    holds is written there, at the next flush, rather than failing again."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, stream.fileno())
+        finally:
+            os.close(devnull)
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        pass  # no stream, or not a real file (a test's capture): nothing will flush it
 
 
 def _version_callback(value: bool) -> None:
     if value:
         from adata import __version__
 
-        out_console.print(__version__, highlight=False)
+        try:
+            out_console.print(__version__, highlight=False)
+        except BrokenPipeError:
+            # Outside any command's `_fail`: typer's own handler exits 1.
+            raise _reader_stopped()
         raise typer.Exit()
 
 
@@ -1578,17 +1655,15 @@ def import_dataframe(
             file,
             output,
             inplace,
-            lambda target: _import_csv(
-                target,
-                entry,
-                input_file,
-                index_column,
-                console,
-                categorical=cat_list,
-                auto_categorical=auto_categorical,
+            lambda target, table: _import_csv(
+                target, table, console, auto_categorical=auto_categorical
             ),
             console,
             input_file=input_file,
+            obj=entry,
+            kind="dataframe",
+            index_column=index_column,
+            categorical=cat_list,
             space_check=not no_space_check,
         )
     except Exception as e:
@@ -1645,7 +1720,7 @@ def import_array(
             file,
             output,
             inplace,
-            lambda target: _import_npy(
+            lambda target, _: _import_npy(
                 target, entry, input_file, console, chunk_elements=chunk_elements
             ),
             console,
@@ -1705,7 +1780,7 @@ def import_sparse(
             file,
             output,
             inplace,
-            lambda target: _import_mtx(target, obj, input_file, console),
+            lambda target, _: _import_mtx(target, obj, input_file, console),
             console,
             input_file=input_file,
             obj=obj,
@@ -1761,9 +1836,11 @@ def import_dict(
             file,
             output,
             inplace,
-            lambda target: _import_json(target, obj, input_file, console),
+            lambda target, planned: _import_json(target, planned, console),
             console,
             input_file=input_file,
+            obj=obj,
+            kind="dict",
             space_check=not no_space_check,
         )
     except Exception as e:
@@ -1812,9 +1889,11 @@ def import_image_cmd(
             file,
             output,
             inplace,
-            lambda target: _import_image(target, entry, input_file, console),
+            lambda target, _: _import_image(target, entry, input_file, console),
             console,
             input_file=input_file,
+            obj=entry,
+            kind="image",
             space_check=not no_space_check,
         )
     except Exception as e:
@@ -1826,17 +1905,60 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     Run as the `adata` command, a failed run ends the process at once
     (`_leave`). Given `argv`, it raises SystemExit as Click does, for the
-    caller, a test or a notebook, to catch.
+    caller, a test or a notebook, to catch. Python warnings raised during
+    the run print as the CLI's own do (`_show_warning`), and stdout is
+    flushed before the run ends, where a reader that has stopped can still
+    end it quietly (`_flush_stdout`).
     """
     huge_pages = _small_pages()
     try:
-        app(args=list(argv) if argv is not None else None, standalone_mode=True)
+        with warnings.catch_warnings():
+            warnings.showwarning = _show_warning
+            app(args=list(argv) if argv is not None else None, standalone_mode=True)
     except SystemExit as done:
+        _flush_stdout()
         if argv is None and isinstance(done.code, int) and done.code != 0:
             _leave(done.code)
         raise
     finally:
         _restore_pages(huge_pages)
+
+
+def _show_warning(
+    message: Any,
+    category: Any,
+    filename: str,
+    lineno: int,
+    file: Optional[TextIO] = None,
+    line: Optional[str] = None,
+) -> None:
+    """Print a Python warning as one `Warning:` line on stderr, as the
+    CLI's own warnings are.
+
+    Python's own format named the module and line that warned, then
+    printed that line of source: the tool's code, not anything the user
+    gave it. Through `console`, the line also keeps clear of a progress
+    display, and a name in the message is escaped as any other is.
+    """
+    console.print(f"[yellow]Warning:[/] {literal(str(message))}")
+
+
+def _flush_stdout() -> None:
+    """Flush stdout now, rather than at the interpreter's exit.
+
+    Output that waits in the buffer (`ls -1` writes a short listing in one
+    flush at the end) meets a reader that has stopped only when it is
+    flushed. At exit Python reports that as an ignored BrokenPipeError and
+    exits 120; here it ends as any closed pipe does (`_reader_stopped`).
+    """
+    if sys.stdout is None:
+        return  # started with stdout closed (`>&-`), so Python made none
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        _silence(sys.stdout)
+    except (OSError, ValueError):
+        pass  # a stdout already closed: there is nothing left to flush
 
 
 def _small_pages() -> Optional[bool]:
@@ -1853,8 +1975,6 @@ def _small_pages() -> Optional[bool]:
     pages. A `NUMPY_MADVISE_HUGEPAGE` the user set is kept: numpy read it
     when it was imported.
     """
-    import os
-
     if "NUMPY_MADVISE_HUGEPAGE" in os.environ:
         return None
     try:
@@ -1881,9 +2001,6 @@ def _leave(code: int) -> None:
     Error line into a segfault's 139. By now every store has been closed
     and every staged output removed, so there is nothing left to tear down.
     """
-    import os
-    import sys
-
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
