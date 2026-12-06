@@ -57,6 +57,22 @@ class _MessageConsole(Console):
             soft_wrap = not self.is_terminal and all(isinstance(o, str) for o in objects)
         super().print(*objects, soft_wrap=soft_wrap, **kwargs)
 
+    def on_broken_pipe(self) -> None:
+        """A message whose reader has gone (`2>&1 | head`) is dropped, and
+        the command goes on, so that its exit code says whether it did its
+        work.
+
+        Rich ends the run itself, with exit 1, at the first message that
+        cannot be written: part way through a write, or after the output
+        was already in place, so a script could not tell which. It also
+        makes the console quiet for the rest of the process, which a caller
+        embedding `main` would inherit. Here stderr is pointed at /dev/null
+        instead, so the later messages, and the flush at exit, go nowhere
+        rather than failing again.
+        """
+        del self._buffer[:]
+        _silence(sys.stderr)
+
 
 class _ResultConsole(Console):
     """Rich's console for results on stdout, which leaves a closed pipe to
@@ -65,7 +81,7 @@ class _ResultConsole(Console):
     Rich ends the process itself when a write meets a pipe whose reader has
     gone, with exit 1 (`Console.on_broken_pipe`), so `adata ls | head -1`
     failed a `pipefail` script. Here the error goes on to the command, to
-    end as any closed pipe does (`_reader_stopped`).
+    end as a closed pipe on results does (`_reader_stopped`).
     """
 
     def on_broken_pipe(self) -> None:
@@ -108,10 +124,10 @@ def _reader_stopped() -> typer.Exit:
     The reader had what it asked for. stdout is pointed at /dev/null, so
     the flush at exit cannot fail again.
 
-    A message that cannot be written never comes here: `console` is Rich's
-    own, which ends the run with exit 1 when stderr's reader has gone
-    (`Console.on_broken_pipe`), so a command writing a store, which writes
-    only messages, is not reported a success once it has stopped part way.
+    A message that cannot be written never comes here: `console` drops it
+    and lets the command finish (`_MessageConsole.on_broken_pipe`), so a
+    command that writes a store, which writes only messages, still exits
+    0 only if the store was written.
     """
     _silence(sys.stdout)
     return typer.Exit(code=0)

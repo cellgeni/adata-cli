@@ -96,9 +96,10 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     `NUMPY_MADVISE_HUGEPAGE` is set.
   - A BrokenPipeError is a reader that stopped early (`| head`), not a
     failure: `_fail` ends the run quietly with exit 0 (`_reader_stopped`).
-    `out_console` hands one on to it, where Rich's own console would exit 1;
-    `console` keeps Rich's exit 1, since a command that writes a store
-    writes only messages, and stops part way when they cannot be written.
+    `out_console` hands one on to it, where Rich's own console would exit 1.
+    `console` drops a message whose reader has gone and lets the command
+    finish, so a command that writes a store, which writes only messages,
+    still exits 0 only if the store was written.
   - `main` prints Python's warnings as one `Warning:` line through
     `console` (`_show_warning`), not with Python's file and line.
 - **`commands/`**: one module per command. Each orchestrates its command:

@@ -198,9 +198,10 @@ adata ls data.h5ad -1 | head -1
 ```
 
 A command that writes a store prints only messages, on stderr. If their
-reader stops (`2>&1 | head`), the command stops too, with exit code 1, and
-writes nothing. A name from a store that holds a control character prints
-it as an escape (`\n`, `\x1b`), so `ls -1` gives exactly one path a line.
+reader stops (`2>&1 | head`), the rest are dropped and the command finishes:
+its exit code says whether it wrote its output. A name from a store that
+holds a control character prints it as an escape (`\n`, `\x1b`), so `ls -1`
+gives exactly one path a line.
 
 ## Zarr v2 and v3
 

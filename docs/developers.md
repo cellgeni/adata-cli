@@ -67,14 +67,15 @@ element faithfully).
   stderr stays on one line. `raise _fail(e)` turns an exception into that
   line, `Error: ...`, and exit code 1, but a BrokenPipeError, a reader that
   stopped early (`| head`), into a quiet exit 0; `out_console` hands one on to
-  it, where Rich's console would exit 1, and `console` keeps Rich's exit 1,
-  since a command that writes a store writes only messages. `main(argv)` runs
-  the arguments it is given and raises `SystemExit` for the caller; run as the
-  command, a failed run ends the process at once. For the run it turns off
-  numpy's requests for huge pages, which stall on a node with fragmented
-  memory, unless `NUMPY_MADVISE_HUGEPAGE` is set, and prints Python's warnings
-  as one `Warning:` line. `--chunk` and `--no-space-check` are defined once,
-  as `_chunk_option` and `_space_check_option`; a new command reuses them.
+  it, where Rich's console would exit 1, and `console` drops a message whose
+  reader has gone and lets the command finish, so its exit code still says
+  whether a store was written. `main(argv)` runs the arguments it is given and
+  raises `SystemExit` for the caller; run as the command, a failed run ends
+  the process at once. For the run it turns off numpy's requests for huge
+  pages, which stall on a node with fragmented memory, unless
+  `NUMPY_MADVISE_HUGEPAGE` is set, and prints Python's warnings as one
+  `Warning:` line. `--chunk` and `--no-space-check` are defined once, as
+  `_chunk_option` and `_space_check_option`; a new command reuses them.
 - **`commands/`** orchestrates one command: what to read, what to refuse, what
   to write where, and which Zarr version.
 - **`core/`** holds the algorithms that stream. `subset.py`'s writer serves

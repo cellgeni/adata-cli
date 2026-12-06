@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import csv
+import os
 import sys
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 from rich.console import Console
 
@@ -144,11 +145,35 @@ class ScannedTable:
 
     `obj` is the normalised target, `scan` the table's columns and types
     from the first pass, and `forced` the columns `--categorical` names.
+    `stamp` is the file as it was when the scan began (`_stamp`).
     """
 
     obj: str
     scan: TableScan
     forced: List[str]
+    stamp: Tuple[int, int, int]
+
+
+def _stamp(path: Path) -> Tuple[int, int, int]:
+    """A file's size, modification time and inode: what changes when it is
+    rewritten or replaced."""
+    info = os.stat(path)
+    return (info.st_size, info.st_mtime_ns, info.st_ino)
+
+
+def _check_unchanged(table: ScannedTable) -> None:
+    """Refuse a CSV that changed after its scan began.
+
+    The write's pass takes each column's type, and a text column's
+    categories, from the scan, and with the scan made before the store is
+    copied the two passes can be a long copy apart. A value the scan never
+    saw would be written as a gap, and a row count that changed is caught
+    only once the frame is written.
+    """
+    if _stamp(table.scan.path) != table.stamp:
+        raise ValueError(
+            f"{table.scan.path.name} changed while it was read; import it again."
+        )
 
 
 def scan_dataframe(
@@ -165,6 +190,7 @@ def scan_dataframe(
     """
     obj = check_target(obj, "dataframe")
     input_file = Path(input_file)
+    stamp = _stamp(input_file)
     scan = scan_table(input_file, index=index_column)
     by_name = {column.name: column for column in scan.columns}
     if "" in by_name:
@@ -187,7 +213,7 @@ def scan_dataframe(
             f"--categorical names {', '.join(map(repr, unknown))}, which "
             f"{input_file.name} does not have as a column (other than its index)."
         )
-    return ScannedTable(obj=obj, scan=scan, forced=forced)
+    return ScannedTable(obj=obj, scan=scan, forced=forced, stamp=stamp)
 
 
 def write_dataframe(
@@ -198,8 +224,10 @@ def write_dataframe(
     auto_categorical: bool = True,
 ) -> None:
     """The second step of `import_dataframe`: `table`'s length checked
-    against the store, and the CSV written at its path (its second pass)."""
+    against the store, and the CSV written at its path (its second pass),
+    provided the file is still the one that was scanned."""
     obj, scan, forced = table.obj, table.scan, table.forced
+    _check_unchanged(table)
     validate_dimensions(root, obj, (scan.n_rows,), console)
 
     for column in scan.columns:
@@ -228,6 +256,7 @@ def write_dataframe(
     if parts[-1] in parent:
         del parent[parts[-1]]
     write_table(parent, parts[-1], scan)
+    _check_unchanged(table)
 
     n_categorical = sum(scan.dtype_of(c) == "category" for c in scan.columns)
     detail = f" ({n_categorical} categorical)" if n_categorical else ""

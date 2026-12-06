@@ -1686,6 +1686,30 @@ def test_import_dataframe_refuses_a_bad_header_before_the_store_is_copied(
     assert _snapshot(src) == before
 
 
+def test_a_csv_that_changes_during_the_copy_is_refused(tmp_path, monkeypatch):
+    """F181, from the review: with the CSV's first pass made before the store
+    is copied, its second came a whole copy later, and a value the first had
+    not seen (a new category) was written as a gap, with exit 0."""
+    from adata.commands import import_data
+
+    src = _rich_store(tmp_path / "in.h5ad")
+    cells = _text(tmp_path / "cells.csv", "cell,grp\nc0,a\nc1,b\nc2,a\nc3,b\n")
+    real = import_data.copy_path
+
+    def copy_while_the_csv_changes(*args, **kwargs):
+        edited = _text(tmp_path / "edited.csv", "cell,grp\nc0,a\nc1,NEW\nc2,a\nc3,b\n")
+        os.replace(edited, cells)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(import_data, "copy_path", copy_while_the_csv_changes)
+    out = tmp_path / "out.h5ad"
+    result = runner.invoke(app, _args(["import", "dataframe", src, "obs", cells, "-o", out]))
+    assert "NEW" in set(pd.read_csv(cells)["grp"])  # what the file now holds
+    assert result.exit_code == 1
+    assert "cells.csv changed while it was read; import it again." in _out(result)
+    assert not out.exists()
+
+
 @pytest.mark.perf
 def test_import_dataframe_still_reads_the_csv_in_two_passes(tmp_path, monkeypatch):
     """F181: counting the rows before the copy is the import's own first

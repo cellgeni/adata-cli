@@ -592,15 +592,11 @@ def test_a_run_with_stdout_closed_still_succeeds(tmp_path):
     assert ad.read_h5ad(out).shape == (3, 2)
 
 
-def test_a_writer_whose_messages_have_no_reader_does_not_report_success(sample_h5ad_file, tmp_path):
-    """F184, the exception: a closed pipe ends a run with exit 0 only when
-    the results' reader stopped. A command that writes a store writes only
-    messages, and with stderr's reader gone (`2>&1 | head`) it stops at its
-    first one, so exit 0 would report a store that was never written."""
-    out = tmp_path / "out.h5ad"
+def _messages_unread(argv) -> int:
+    """Run the CLI with stderr a pipe closed before its first message
+    (`2>&1 | head` gone), and stdout read; the exit code."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", "from adata.cli import main; main()",
-         "subset", str(sample_h5ad_file), "-o", str(out), "--obs-query", "n_counts > 0"],
+        [sys.executable, "-c", "from adata.cli import main; main()", *map(str, argv)],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -608,13 +604,24 @@ def test_a_writer_whose_messages_have_no_reader_does_not_report_success(sample_h
     )
     proc.stderr.close()  # long before its first message
     assert proc.stdout.read() == b""
-    assert proc.wait(timeout=120) == 1
-    assert not out.exists()
+    return proc.wait(timeout=120)
 
 
-# ---------------------------------------------------------------------------
-# F185: Python warnings
+def test_a_writer_whose_messages_have_no_reader_finishes_and_says_so(tmp_path):
+    """F184, from the review: Rich ended a run at the first message it could
+    not write, with exit 1, whether that came before the store was written
+    or after it was renamed into place, so a `pipefail` script could not
+    tell. Messages are dropped instead, and the exit code says whether the
+    command did its work."""
+    source = tmp_path / "in.h5ad"
+    obs = pd.DataFrame({"grp": pd.Categorical(list("abab"))}, index=[f"c{i}" for i in range(4)])
+    ad.AnnData(np.ones((4, 3), dtype="float32"), obs=obs).write_h5ad(source)
+    kept, refused = tmp_path / "kept.h5ad", tmp_path / "refused.h5ad"
 
+    assert _messages_unread(["subset", source, "-o", kept, "-q", "grp == a"]) == 0
+    assert list(ad.read_h5ad(kept).obs_names) == list(obs.index[obs["grp"] == "a"])
+    assert _messages_unread(["subset", source, "-o", refused, "-q", "missing == 1"]) == 1
+    assert not refused.exists()
 
 def test_a_python_warning_prints_as_one_warning_line(tmp_path):
     """F185: Python's own format printed a warning from the storage layer as
