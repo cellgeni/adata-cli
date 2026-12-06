@@ -46,12 +46,15 @@ before testing anything. uv takes its interpreter from `.python-version`
 suite on 3.12; the workflow now sets `UV_PYTHON` for each leg.
 
 The workflows are tested too. Publishing, the image and the benchmark run
-only on a tag, so a pull request never runs them. `test_release_pipeline.py`
-reads them, works out which jobs publish in each kind of run, and runs their
-scripts against stand-ins. The `workflow lint` job runs on every pull
-request, though not inside a release, where an advisory published that day
-would stop it. The `container image` job runs on every pull request and
-inside every release before PyPI has it.
+only for a release, so a pull request never runs them.
+`test_release_pipeline.py` reads them, works out which jobs publish in each
+kind of run, and runs their scripts against real git repositories and
+stand-ins for `gh`. The release notes are checked with markdown-it, rendered
+as GitHub shows a release and as the site shows the changelog. The
+`workflow lint` job runs on every pull request, though not inside a
+release, where an advisory published that day would stop it. The
+`container image` job runs on every pull request and inside every release
+before PyPI has it.
 
 ## How the suite is organised
 
@@ -103,7 +106,7 @@ inside every release before PyPI has it.
 | `test_external_readers.py` | Every converter checked by the reader people use, each in its own uv environment pinned in `reference_stores.ORACLES` (`integration`): 10x HDF5 and MTX and CellBender by scanpy, and our 10x export by PyTables; Parse runs by Parse's own scanpy recipe; looms by anndata with loompy (the pySCENIC tutorial's recipe for SCope looms); anndata's `read_csv`, `read_text` and `read_hdf`; a pandas 1.5 pycisTopic pickle read back there; mudata (a file it writes read as it reads it; ours read by it); Visium by squidpy, Visium HD by scanpy with pandas and pyarrow, its segmented cells by 10x's geopandas recipe, Xenium by 10x's scanpy recipe; scanpy's `rank_genes_groups` through h5ad to Zarr v2 and v3, Zarr to h5ad and a recompressed h5ad |
 | `test_performance.py` | Complexity guards -- what an operation costs, not how long it takes (see below); its fixtures are in `perf_fixtures.py` |
 | `test_benchmark_harness.py` | That the benchmark's measurement is trustworthy, and that each run compares with the release before it |
-| `test_release_pipeline.py` | The workflows and the Dockerfile: which jobs publish in each kind of run, which hold a write token and what they run, pinned actions and base image, no untrusted value pasted into a script, each Python leg on its own Python |
+| `test_release_pipeline.py` | The workflows and the Dockerfile: which jobs publish in each kind of run, and in which environment; a release tag on `main`, one release at a time, a timeout on every job; release notes that read as the changelog does, and Latest only for the newest release; the benchmark started after a release and its results on a branch; which jobs hold a write token and what they run, pinned actions and base image, no untrusted value pasted into a script, each Python leg on its own Python; Dependabot's config and `SECURITY.md` |
 | `test_docs_are_accurate.py` | The docs against the code: every `adata ...` line in the README, the site and the `--help` examples uses real commands and options; each command has a section in the reference; links resolve; every page has its front matter; every test file is in this table |
 | `test_subset_oracle.py` | `subset` and `split` against anndata's `adata[obs, var]`, element by element: X, every layer layout, obsm and varm of any rank and as dataframes, obsp, varp, raw; on HDF5, Zarr v2 and Zarr v3 |
 | `test_block_layout.py` | Outputs keep their source's chunks and shards and are written a whole unit at a time, and still equal anndata's own subsetting, on HDF5, Zarr v2, Zarr v3 and anndata 0.13's sharded layout under zarr 3.1, at blocks small enough to cross every boundary |
@@ -470,7 +473,8 @@ dense block is `--chunk` x n_var. The benchmark exists to keep that curve visibl
 rather than to assert a claim the code does not yet meet.
 
 Results are published to [Benchmarks](benchmarks.md) and `docs/benchmarks/<tag>.json`
-on every tag, and appended to the GitHub release notes if a release exists.
+after every release, through a pull request from the branch the benchmark
+pushes, and appended to the GitHub release notes.
 Artifacts expire; the docs page is the durable series. The "vs previous"
 column compares with the release just before, at the same tier; a run that
 is not a release compares with the newest one.
