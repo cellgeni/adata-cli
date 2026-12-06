@@ -1631,12 +1631,13 @@ def _stored_size(obj: Any) -> int:
     """
     if is_group(obj):
         return sum(_stored_size(obj[key]) for key in obj.keys())
-    if not is_dataset(obj):
+    if not is_dataset(obj):  # pragma: no cover - neither, as a link can be
         return 0
     try:
         if hasattr(obj, "id"):
             return int(obj.id.get_storage_size())
-        return int(obj.nbytes_stored())
+        # A Zarr store in a folder is walked instead (`_sizer`).
+        return int(obj.nbytes_stored())  # pragma: no cover - one that is not
     except Exception:  # pragma: no cover - a backend that cannot say
         return int(getattr(obj, "nbytes", 0))
 
