@@ -196,7 +196,12 @@ of that with one choice. Elements are not re-encoded, so a store written by
 anndata 0.7 keeps its legacy layout.
 
 The input and the options are checked before anything is written; what only
-the data can show, such as an index out of range, stops the copy. Either way
+the data can show, such as an index out of range, stops the copy. A
+pycisTopic pickle is refused if it holds anything a pycisTopic object's
+pickle never does, or names a length its bytes do not hold (see
+[pycisTopic pickles](formats/cistopic.md#pickles-are-trusted-input)), or if
+a sample in its `path_to_fragments` holds `/` or is empty, which a store
+cannot hold as a key. Either way
 the output is written beside its destination (`out.adata-tmp.zarr`) and
 moved into place only once complete, so a failed conversion leaves nothing
 behind. An existing output is

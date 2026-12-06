@@ -15,9 +15,18 @@ written as anndata's writer would write it:
   text with a repeated value becomes a categorical too, as anndata's
   `strings_to_categoricals` makes it;
 * an `object` column by what it holds (`pd.api.types.infer_dtype`): numbers
-  as numbers, text as text, anything mixed as text with a warning;
+  as numbers (integers as int64, or uint64 past it, as pandas reads them),
+  text as text, anything mixed as text with a warning, but only text,
+  numbers and flat lists of them: anything nested deeper is left out, with
+  a warning, as its text could double with each level it nests;
 * datetimes as ISO text, with a warning. Anything else is left out, with a
   warning.
+
+A column is written under its label, but for one that HDF5 and Zarr cannot
+hold as a name: holding `/`, which they read as a path (`/var` would land at
+the store's root), or `""`, `.` or `..`, which name the group itself or its
+parent. Such a label is renamed (`/` to `_`, `""` to `_`) with a warning,
+as `convert` renames a loom's fields.
 """
 
 from __future__ import annotations
@@ -36,7 +45,7 @@ from adata.elements.write import (
     write_masked,
     write_string_array,
 )
-from adata.util.names import natural_sorted
+from adata.util.names import claim, natural_sorted, storable
 
 
 def write_frame(
@@ -55,13 +64,19 @@ def write_frame(
     names the frame in warnings (`obs`, `uns/pycistopic/metrics`).
     """
     warnings = warnings if warnings is not None else []
-    labels = [str(v) for v in (df.index if index is None else index)]
+    if df.attrs:
+        # pandas deep-copies a frame's attrs into each column taken from it,
+        # which would cost attrs once per column; nothing here reads them.
+        df = df.copy(deep=False)
+        df.attrs = {}
+    labels = (
+        [label_text(v, f"A row of {what or name}") for v in df.index] if index is None else [str(v) for v in index]
+    )
     group = write_dataframe_header(parent, name, labels, [])
     written = []
-    for position, column in enumerate(df.columns):
-        key = str(column)
-        if key in spec.RESERVED_DATAFRAME_KEYS or key in written:
-            warnings.append(f"Not written: {what or name} column {key!r}, a name a dataframe reserves or repeats.")
+    columns = [label_text(c, f"A column of {what or name}") for c in df.columns]
+    for position, key in enumerate(_column_keys(columns, warnings, what or name)):
+        if key is None:
             continue
         # By position: a repeated label selects every column it names.
         if write_column(group, key, df.iloc[:, position], categorize=categorize,
@@ -69,6 +84,58 @@ def write_frame(
             written.append(key)
     set_column_order(group, written)
     return group
+
+
+#: Values written as text by their own short text.
+_SCALARS = (str, bytes, bytearray, int, float, complex, bool, type(None), slice, range)
+
+
+def _is_scalar(value: Any) -> bool:
+    return type(value) in _SCALARS or isinstance(value, np.generic) or type(value).__name__ == "NAType"
+
+
+def flat(value: Any) -> bool:
+    """Whether `value` is written as text no longer than what holds it: a
+    number or text, or a tuple or list of them. A value nested deeper (or
+    an array, a frame, a dict) can hold one part many times over, a tuple
+    of the same tuple at each level costing a pickle a few bytes a level,
+    and its text would double with each level."""
+    return _is_scalar(value) or (type(value) in (tuple, list) and all(_is_scalar(v) for v in value))
+
+
+def label_text(value: Any, what: str) -> str:
+    """A row's or a column's label as text: refused unless `flat`."""
+    if not flat(value):
+        raise ValueError(f"{what} is labelled by a {type(value).__name__} holding more than text and numbers.")
+    return str(value)
+
+
+def _column_keys(labels: List[str], warnings: List[str], what: str) -> List[Optional[str]]:
+    """Each column's name in the store, None for one left out: a label a
+    dataframe reserves, or one repeated, is left out with a warning. A label
+    HDF5 and Zarr cannot hold as a name is renamed with a warning, to a name
+    no other column has: the labels they can hold keep theirs first."""
+    keys: List[Optional[str]] = []
+    seen = set()
+    for label in labels:
+        if label in spec.RESERVED_DATAFRAME_KEYS or label in seen:
+            warnings.append(f"Not written: {what} column {label!r}, a name a dataframe reserves or repeats.")
+            keys.append(None)
+        else:
+            keys.append(label)
+        seen.add(label)
+    taken = {key for key in keys if key is not None and storable(key) == key} | set(spec.RESERVED_DATAFRAME_KEYS)
+    renamed = []
+    for position, key in enumerate(keys):
+        if key is not None and storable(key) != key:
+            keys[position] = claim(storable(key), taken)
+            renamed.append(f"{key!r} as {keys[position]!r}")
+    if renamed:
+        warnings.append(
+            f"Renamed in {what}: {', '.join(renamed)} -- HDF5 and Zarr read '/' in a name "
+            "as a path, and '', '.' and '..' as the group itself or its parent."
+        )
+    return keys
 
 
 def write_column(
@@ -79,7 +146,9 @@ def write_column(
 
     dtype = column.dtype
     if isinstance(dtype, pd.CategoricalDtype):
-        _categorical(parent, name, np.asarray(column.cat.codes), dtype.categories, dtype.ordered)
+        if not _categorical(parent, name, np.asarray(column.cat.codes), dtype.categories, dtype.ordered):
+            warnings.append(f"Not written: {what}, whose categories are more than text and numbers.")
+            return False
         return True
     if isinstance(dtype, pd.BooleanDtype) or (
         isinstance(dtype, pd.api.extensions.ExtensionDtype) and dtype.kind in "iu"
@@ -105,17 +174,30 @@ def write_column(
         return True
     if dtype.kind in "OSU" or isinstance(dtype, pd.StringDtype):
         inferred = pd.api.types.infer_dtype(column, skipna=True)
+        told = False
         if inferred in ("integer", "floating", "mixed-integer-float", "decimal"):
-            values = pd.to_numeric(column, errors="coerce")
-            if inferred == "integer" and not values.isna().any():
-                write_dense(parent, name, values.to_numpy(dtype=np.int64))
+            try:
+                values = pd.to_numeric(column, errors="coerce")
+            except (OverflowError, ValueError):  # an integer past what any float holds
+                warnings.append(f"{what} holds integers past what a float holds; written as text.")
+                told = True
             else:
-                write_dense(parent, name, values.to_numpy(dtype=np.float64))
-            return True
+                if inferred == "integer" and values.dtype.kind in "iu":
+                    # int64, or uint64 for integers past it: as pandas reads them.
+                    write_dense(parent, name, values.to_numpy())
+                    return True
+                floats = values.to_numpy(dtype=np.float64)
+                if inferred in ("integer", "mixed-integer-float") and _rounded(column, floats):
+                    warnings.append(f"{what} holds integers no float holds exactly; written as floats, rounded.")
+                write_dense(parent, name, floats)
+                return True
         if inferred == "boolean" and not column.isna().any():
             write_dense(parent, name, column.to_numpy(dtype=bool))
             return True
-        if categorize and inferred not in ("string", "empty", "unicode", "bytes"):
+        if not all(flat(v) for v in column):
+            warnings.append(f"Not written: {what}, which holds more than text, numbers and flat lists of them.")
+            return False
+        if categorize and not told and inferred not in ("string", "empty", "unicode", "bytes"):
             # In obs and var a column of mixed values is worth a word; in a
             # table of parameters ("lda", 15, True) it is what is expected.
             warnings.append(f"{what} holds {inferred} values; written as text.")
@@ -130,9 +212,22 @@ def write_column(
     return False
 
 
+def _rounded(column: Any, floats: np.ndarray) -> bool:
+    """Whether an integer in `column` is not the float written for it: one
+    past 2**53 beside missing values, or past the 64 bits pandas reads
+    integers into."""
+    for value, written in zip(column, floats):
+        if isinstance(value, (int, np.integer)) and not isinstance(value, (bool, np.bool_)):
+            if not np.isfinite(written) or int(written) != int(value):
+                return True
+    return False
+
+
 def _missing(value: Any) -> bool:
     import pandas as pd
 
+    if not _is_scalar(value):  # pandas would make an array of a list
+        return False
     try:
         return bool(pd.isna(value))
     except (TypeError, ValueError):
@@ -152,7 +247,9 @@ def _text(parent: Any, name: str, values: List[Optional[str]], *, categorize: bo
     write_string_array(parent, name, np.asarray(values, dtype=object))
 
 
-def _categorical(parent: Any, name: str, codes: np.ndarray, categories: Any, ordered: bool) -> None:
+def _categorical(parent: Any, name: str, codes: np.ndarray, categories: Any, ordered: bool) -> bool:
+    """A Categorical as a `categorical`; False, writing nothing, when a
+    category is not `flat`."""
     values = np.asarray(categories)
     if values.dtype.kind in "biuf":
         group = parent.create_group(name)
@@ -160,5 +257,8 @@ def _categorical(parent: Any, name: str, codes: np.ndarray, categories: Any, ord
         group.attrs["ordered"] = bool(ordered)
         write_dense(group, "categories", values)
         write_dense(group, "codes", codes.astype(_codes_dtype(len(values))))
-        return
+        return True
+    if not all(flat(v) for v in values):
+        return False
     write_categorical(parent, name, codes, [str(v) for v in values], ordered=bool(ordered))
+    return True
