@@ -1,6 +1,7 @@
 """Tests for the import command."""
 
 import json
+import os
 import re
 import warnings
 from pathlib import Path
@@ -1566,9 +1567,10 @@ def test_every_import_names_the_array_whose_codec_a_zarr_stores_metadata_hides(
 ):
     """The pre-check opens a Zarr source with zarr itself, and refused a
     store whose metadata hid a codec off the lists in zarr's own words ("No
-    group found in store '...'"), or without naming the array. It now
-    refuses as `open_store` does, naming the array and the file that lists
-    it, and writes nothing; the payload never runs."""
+    group found in store '...'"), or without naming the array. Through
+    `open_store`'s helper it now names the array, and the file that lists
+    it where an index does, and writes nothing; the payload, where the
+    store holds one, never runs."""
     store = _hiding_store(tmp_path, marker, where)
     entry, source = _an_input(kind, tmp_path)
     out = tmp_path / "out.zarr"
@@ -1577,4 +1579,28 @@ def test_every_import_names_the_array_whose_codec_a_zarr_stores_metadata_hides(
 
     assert result.exit_code == 1, _out(result)
     assert re.search(r"obs/_index\S*(, as \.zgroup lists it,)? " + REFUSED, _out(result)), _out(result)
+    assert not out.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are POSIX")
+@pytest.mark.parametrize("kind", ["array", "sparse", "dataframe", "image", "dict"])
+def test_every_import_refuses_a_named_pipe_as_its_source_without_opening_it(tmp_path, monkeypatch, kind):
+    """`import dict pipe.h5ad uns/x x.json -o out.h5ad` waited for ever once
+    its pre-check opened the source with h5py, as the other imports' already
+    did: opening a named pipe waits for a writer. The source is now refused
+    before anything opens it, as `convert` refuses one."""
+    source = tmp_path / "pipe.h5ad"
+    os.mkfifo(source)
+    entry, data = _an_input(kind, tmp_path)
+    out = tmp_path / "out.h5ad"
+
+    def opened(*args, **kwargs):
+        raise AssertionError("the pipe was opened")
+
+    monkeypatch.setattr(h5py, "File", opened)
+
+    result = runner.invoke(app, ["import", kind, str(source), entry, str(data), "-o", str(out)])
+
+    assert result.exit_code == 1, _out(result)
+    assert "is not a regular file (a pipe, a socket or a device)" in _out(result)
     assert not out.exists()

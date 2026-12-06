@@ -463,7 +463,9 @@ def validate_dimensions(
     path = norm_path(obj_path).strip("/")
     data_shape = tuple(data_shape)
 
-    check_layout(root, path)
+    # The path as given, which check_layout normalises as above: normalising
+    # it twice would refuse "/" outright and judge "/ mod/x" as "mod/x".
+    check_layout(root, obj_path)
 
     column = _validate_column(root, path, data_shape)
     known = _validate_raw(root, path, data_shape) or _validate_aligned(root, path, data_shape)

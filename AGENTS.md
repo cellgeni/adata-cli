@@ -220,10 +220,10 @@ These are easy to break without any test noticing straight away:
   runs whatever code the store's author put there. That is the layer that
   holds; `open_store` and `copy_path` also refuse such a store up front, so
   the message can name the array. Code that opens a store with zarr itself,
-  as the import's pre-check does, passes a failure to open through
-  `name_refused_codec`, as `open_store` does. Widen a list only after
-  reading the codec's `decode()`, and never for one that builds Python
-  objects.
+  as the import's pre-check does, passes any failure to open through
+  `name_refused_codec`, the helper `open_store` passes zarr's codec errors
+  to. Widen a list only after reading the codec's `decode()`, and never
+  for one that builds Python objects.
 - **Check the output before opening anything**, with
   `util/path.output_target` (commands with `--inplace`) or `check_output`.
   They refuse an output that is the input under any alias (`same_path` asks

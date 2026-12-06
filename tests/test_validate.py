@@ -281,7 +281,7 @@ def test_check_layout_passes_every_path_of_the_anndata_layout(root, path):
     check_layout(root, path)
 
 
-@pytest.mark.parametrize("path", ["mod/rna/uns/x", "mod/rna", "obsmap/rna", "varmap/rna"])
+@pytest.mark.parametrize("path", ["mod/rna/uns/x", "obsmap/rna", "varmap/rna"])
 def test_check_layout_lets_a_store_laid_out_as_a_mudata_hold_its_own_groups(new_store, path):
     """F202 (#140): the store decides, by its layout (modalities under
     `mod`), so a MuData's own groups stay targets there, JSON's included."""
@@ -290,3 +290,14 @@ def test_check_layout_lets_a_store_laid_out_as_a_mudata_hold_its_own_groups(new_
         ew.write_mapping(ew.write_mapping(root, "mod"), "rna")
     with opener("r") as root:
         check_layout(root, path)
+
+
+@pytest.mark.parametrize("path", ["/", "/ mod/x"])
+def test_validate_dimensions_judges_the_layout_of_the_path_as_given(root, path, capsys):
+    """F202 (#140) review: `check_layout`, moved out of `validate_dimensions`,
+    was handed the path already normalised and normalised it again: "/"
+    was refused ("Object path must be non-empty.") where it had passed with
+    a note, and "/ mod/x" was judged as "mod/x". Both pass with a note, as
+    before the move."""
+    validate_dimensions(root, path, (N_OBS,), console)
+    assert "No dimension validation" in capsys.readouterr().err

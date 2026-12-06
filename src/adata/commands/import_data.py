@@ -25,6 +25,7 @@ from adata.formats.mtx import read_header
 from adata.formats.sparse import import_mtx
 from adata.formats.validate import check_layout, check_target, validate_dimensions
 from adata.storage import (
+    check_hdf5_inputs,
     check_zarr_contents,
     copy_path,
     copy_store_contents,
@@ -83,11 +84,16 @@ def _source_root(file: Path) -> Iterator[Any]:
     members as they are on disk, not as a consolidated index (possibly
     stale) lists them, and no warning about the root's attributes.
 
-    A store zarr fails to open is refused as `open_store` refuses it
-    (`name_refused_codec`), naming the array whose metadata names a codec
-    off the lists. A store whose metadata hid one used to be refused here
-    with zarr's own words ("No group found"), or without the array's
-    name, where the copy, made next, would have named it."""
+    The source is not opened through `open_store`, so its checks are made
+    here. Any failure to open a Zarr store goes to `name_refused_codec`,
+    the helper `open_store` passes zarr's codec errors to, since metadata
+    altered to hide a codec off the lists can also keep zarr from finding
+    the group: such a store was refused in zarr's own words ("No group
+    found") or without the array's name, where the copy, made next, would
+    have named it. An HDF5 source goes through `check_hdf5_inputs` first:
+    a named pipe, which opening waits on for ever, hung every import, and
+    a file reading data from elsewhere was refused only once the copy
+    opened it."""
     if detect_backend(file) == "zarr":
         import zarr
 
@@ -99,6 +105,7 @@ def _source_root(file: Path) -> Iterator[Any]:
             raise
         yield root
         return
+    check_hdf5_inputs(file)
     with h5py.File(file, "r") as handle:
         yield handle
 
@@ -127,8 +134,10 @@ def _precheck(
     read and planned whole (`plan_json`), and the plan returned for the
     write; it sets no axis's length. Every kind's target is then judged
     against the source's layout (`check_layout`), JSON's too, and a shape
-    against its dimensions. The checks are the import's own, in its order,
-    so the message is the same.
+    against its dimensions. The checks are the import's own, so a refusal
+    carries the import's message. The layout is judged once the input's
+    header is read, so it can come before a refusal the import makes of
+    the input's contents, such as a .npy that holds Python objects.
     """
     checked: Union[ScannedTable, PlannedJson, None] = None
     shape: Optional[Tuple[int, ...]] = None

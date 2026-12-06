@@ -946,7 +946,9 @@ def name_refused_codec(path: Path, error: BaseException) -> None:
     zarr's, and for a folder, the store's metadata files say which array
     it is: `check_zarr_store` reads them, and no chunk. Failing that, a
     codec error is refused with the store's path. Any other error returns,
-    for the caller to raise as it is.
+    for the caller to raise as it is. What the walk itself refuses (a
+    metadata file that is not JSON, or cannot be read) is raised instead,
+    as a copy's walk of the store would raise it.
 
     `open_store` passes it zarr's codec errors. The import's pre-check opens
     the source with zarr itself, and passes it any failure to open, since
