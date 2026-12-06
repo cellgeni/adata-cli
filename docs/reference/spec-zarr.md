@@ -447,10 +447,12 @@ way, in every command that reads elements.
 zarr would read it. A link that is a file zarr reads is copied as the file
 it points at. Those are the files of the nodes zarr reaches, going down the
 store's groups from its root, in the store's own Zarr version (v3 when the
-root's `zarr.json` describes a node, which zarr looks for first; else v2):
+root's `zarr.json` describes a node, which zarr looks for first; else v2),
+each with metadata zarr could read as a node of that version:
 
 - a node's metadata: its `zarr.json` in v3; in v2 an array's `.zarray`, a
-  group's `.zgroup` and `.zmetadata`, and either's `.zattrs`;
+  group's `.zgroup`, either's `.zattrs`, and the root's `.zmetadata`, the
+  consolidated index zarr reads where it opens the store;
 - a chunk of an array, under the key the array's chunk key encoding gives
   a chunk of its grid: v2's `0.0`, or `0/0` with `dimension_separator: /`,
   and `0` for a 0-d array; v3's `c/0/0`, `c.0.0` with the `.` separator, `c`

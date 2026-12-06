@@ -2379,10 +2379,11 @@ _ZARR_NODE_FILES = ZARR_METADATA_FILES | {".zattrs"}
 _KEY_INDEX = re.compile(r"0|[1-9][0-9]*")
 
 #: The metadata files zarr reads in a node's folder, by Zarr version and
-#: kind of node.
+#: kind of node; and, in v2, the consolidated index at the root, where
+#: zarr opens a store.
 _NODE_FILES = {
     (2, "array"): frozenset({".zarray", ".zattrs"}),
-    (2, "group"): frozenset({".zgroup", ".zattrs", ".zmetadata"}),
+    (2, "group"): frozenset({".zgroup", ".zattrs"}),
     (3, "array"): frozenset({"zarr.json"}),
     (3, "group"): frozenset({"zarr.json"}),
 }
@@ -2413,12 +2414,18 @@ def _store_version(root: Path) -> int:
 
 def _node_kind(folder: Path, version: int) -> Optional[str]:
     """What `folder`'s own metadata makes it in a store of `version`:
-    "array", "group", or None. Asked of the filesystem, as zarr asks it."""
+    "array", "group", or None. Asked of the filesystem, as zarr asks it,
+    and only metadata zarr could read counts: a JSON object of the
+    store's version, saying what node it is."""
+
+    def document(name: str) -> dict:
+        found = _metadata_document(folder / name)
+        return found if isinstance(found, dict) and found.get("zarr_format") == version else {}
+
     if version == 3:
-        document = _metadata_document(folder / "zarr.json")
-        kind = document.get("node_type") if isinstance(document, dict) else None
+        kind = document("zarr.json").get("node_type")
         return kind if kind in ("array", "group") else None
-    array, group = (folder / ".zarray").is_file(), (folder / ".zgroup").is_file()
+    array, group = bool(document(".zarray")), bool(document(".zgroup"))
     if array == group:
         return None  # neither, or both, which zarr refuses
     return "array" if array else "group"
@@ -2519,10 +2526,11 @@ def _copy_zarr_files(src: Path, dst: Path) -> None:
     DVC keep every file of a store as one, so a link that is a file zarr
     reads is copied as the file it points at, as anndata would read it.
     Those are the files of the nodes zarr reaches, going down the store's
-    groups from its root, in the store's own Zarr version: each node's
-    metadata (`zarr.json`; a v2 node's `.zarray` or `.zgroup` and `.zattrs`,
-    and a v2 group's `.zmetadata`), and an array's chunks, each by the key
-    the array's chunk key encoding gives a chunk of its grid. Any other
+    groups from its root, in the store's own Zarr version, each with
+    metadata zarr could read: each node's metadata (`zarr.json`; a v2
+    node's `.zarray` or `.zgroup` and `.zattrs`, and the root's `.zmetadata`
+    in v2), and an array's chunks, each by the key the array's chunk key
+    encoding gives a chunk of its grid. Any other
     link is copied as the link it is, whatever it is named and whatever
     metadata sits beside it: it is part of no element, and what it points
     at, anywhere on the disk, never becomes a file of the copy. A link
@@ -2583,6 +2591,8 @@ def _copy_zarr_files(src: Path, dst: Path) -> None:
             name = name.lower()  # as a case-insensitive filesystem finds it
         kind = node(folder)
         if kind is not None and name in _NODE_FILES[version, kind]:
+            return True
+        if name == ".zmetadata" and folder == src and (version, kind) == (2, "group"):
             return True
         array = array_of(folder)
         if array is None:

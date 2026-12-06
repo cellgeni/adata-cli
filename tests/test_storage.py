@@ -1315,6 +1315,8 @@ _PLANTED_ARRAY = {
         (2, {"X/fake/.zarray": _PLANTED_ARRAY}, "X/fake/3"),
         (3, {"uns/fake/.zarray": _PLANTED_ARRAY}, "uns/fake/3"),
         (2, {"X/fake/.zgroup": {"zarr_format": 2}}, "X/fake/.zmetadata"),
+        (2, {"uns/fake/.zgroup": {"zarr_format": 2}}, "uns/fake/.zmetadata"),
+        (2, {}, "uns/fake/.zgroup"),
         (2, {}, "zarr.json"),
         (3, {}, "uns/.zgroup"),
         (3, {}, "uns/.zarray"),
@@ -1322,6 +1324,7 @@ _PLANTED_ARRAY = {
     ids=[
         "group-inside-an-array", "v2-group-inside-a-v3-array", "v2-group-in-a-v3-store",
         "array-inside-an-array", "v2-array-in-a-v3-store", "index-of-a-group-inside-an-array",
+        "index-of-a-group-below-the-root", "metadata-zarr-cannot-read",
         "v3-metadata-in-a-v2-store", "v2-group-metadata-in-a-v3-store", "v2-array-metadata-in-a-v3-store",
     ],
 )
@@ -1330,10 +1333,12 @@ def test_metadata_planted_where_zarr_reaches_no_node_reads_no_link_through(temp_
     it, so a store could plant a `.zgroup` or a `.zarray` where zarr never
     goes -- inside an array, or of the other Zarr version -- and have a link
     beside it, as its attributes, index or chunk, copied as the private
-    file it points at; a link named as the other version's metadata was
-    read through too. A node is a folder zarr reaches going down the
-    store's groups from its root, in the store's version, and only its
-    files are read through."""
+    file it points at; a link named as the other version's metadata, as a
+    `.zgroup` zarr could not read, or as a group's index below the root,
+    where zarr reads none, was read through too. A node is a folder zarr
+    reaches going down the store's groups from its root, in the store's
+    version, with metadata zarr could read, and only its files are read
+    through."""
     import json
 
     ad = pytest.importorskip("anndata")
