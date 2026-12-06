@@ -610,6 +610,22 @@ def test_a_run_with_stdout_closed_still_succeeds(tmp_path, command):
     else:
         assert json.loads(out.read_text()) == {"k": ad.read_h5ad(source).uns["k"]}
 
+
+def _messages_unread(argv) -> int:
+    """Run the CLI with stderr a pipe closed before its first message
+    (`2>&1 | head` gone), and stdout read; the exit code."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "from adata.cli import main; main()", *map(str, argv)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_clean_env(),
+    )
+    proc.stderr.close()  # long before its first message
+    assert proc.stdout.read() == b""
+    return proc.wait(timeout=120)
+
+
 def test_a_writer_whose_messages_have_no_reader_finishes_and_says_so(tmp_path):
     """F184, from the review: Rich ended a run at the first message it could
     not write, with exit 1, whether that came before the store was written
