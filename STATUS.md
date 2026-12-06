@@ -131,6 +131,10 @@ below are October's.
   - `ls -1` escapes control characters but not backslashes, so a name
     holding a newline and one holding `\` then `n` print alike, and the
     docs don't say so (#155).
+  - An export to stdout started with stdout closed (`>&-`) still fails
+    with `Error: 'NoneType' object has no attribute 'buffer'`, as in
+    0.17.10; a refusal saying stdout is closed would be clearer (found in
+    #160's review).
   - For B12 (#146), from #152 and #154: the `workflow lint` job runs
     `zizmor .github/workflows`, which skips `.github/dependabot.yml`
     (`zizmor .github` would lint it); `publish.yml` could queue release

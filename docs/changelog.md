@@ -13,9 +13,9 @@ Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 The first wave of fixes from the December 2026 audit
 ([#149](https://github.com/cellgeni/adata-cli/issues/149)), on safety.
 Input is checked more closely: HDF5 references that escaped 0.17.5's
-checks, Zarr links that belong to no element, which `import` copied in as
-the files they point at, pickles that could crash `convert` or ask for
-gigabytes, and images in formats the docs never named. When one of several
+checks; Zarr links that belong to no element, which `import` copied in as
+the files they point at; pickles that could crash `convert` or ask for
+gigabytes; and images in formats the docs never named. When one of several
 outputs fails to move into place, every one is put back; a dead run's lock
 is taken over by one run at a time; the next run names the scratch a killed
 run left, Xenium's unpack folder aside; and the free-space check covers
@@ -25,8 +25,9 @@ its input before it copies the store, and an array imported into `obs` or
 ends quietly, and only a reviewed release tag on `main` publishes. Three
 changes may need attention: `split` refuses a `--min-size` that skips every
 group, where it exited 0 having written no store; `import` refuses a name
-at a store's top level that is not part of AnnData's layout, and suggests
-`uns/`; and `import image` reads only PNG, JPEG and TIFF, as the docs said.
+at an AnnData store's top level that is not part of its layout, and
+suggests `uns/`; and `import image` reads only PNG, JPEG and TIFF, as the
+docs said.
 
 ### Fixed
 
@@ -217,9 +218,10 @@ at a store's top level that is not part of AnnData's layout, and suggests
   ([#91](https://github.com/cellgeni/adata-cli/issues/91)). Every command
   now ends quietly, with exit code 0. When stderr's reader goes
   (`2>&1 | head`), the messages it misses are dropped and the command
-  finishes, where the first of them ended the run with exit 1, whether or
-  not the output was in place. A run started with stdout closed (`>&-`)
-  works, where `export … -o` failed and threw away the file it had written.
+  finishes, its exit code saying whether it wrote its output; the first of
+  them used to end the run with exit 1, whether or not the output was in
+  place. A run started with stdout closed (`>&-`) works, where
+  `export … -o` failed and threw away the file it had written.
 - **Python warnings print as `Warning:` lines**
   ([#137](https://github.com/cellgeni/adata-cli/issues/137)). A warning
   from the storage layer or a library printed in Python's own format, with
