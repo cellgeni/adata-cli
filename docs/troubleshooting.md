@@ -178,8 +178,19 @@ The ordering operators compare numbers. For text, use `==`, `!=` or `in`. See
 ### `First dimension mismatch: input has 2000 rows, but obs has 2688 cells.`
 
 `import` checks an array's length against the axis its path implies:
-`obsm/...` against obs, `varm/...` against var, `X` and layers against both.
-The input belongs to another store, or is transposed.
+`obsm/...`, `obsp/...` and obs's columns against obs; `varm/...`, `varp/...`
+and var's columns against var; `X`, layers and `raw/X` against obs (and
+their columns against var, or raw's variables); `raw/varm/...` against raw's
+own variables. The input belongs to another store, or is transposed.
+
+### `Row count mismatch: input has 2 rows, but raw has 4 variables.`
+
+A table imported as a whole frame has a row for each of the frame's: obs's
+cells, var's features, or for `raw/var` raw's own variables, which are
+usually more than var's. So has an array imported as a column of `raw/var`,
+or of a frame elsewhere, such as one in `uns` (`... but 'uns/table' has 4
+rows.`). A column of obs or var is measured as their other entries are
+(above).
 
 ### `'obs' must hold a dataframe; writing an array there would leave a store anndata cannot read.`
 
@@ -187,6 +198,12 @@ The input belongs to another store, or is transposed.
 and `var` are dataframes, and `obsm`, `layers` or `uns` hold one element per
 key. Name the entry instead, such as `obsm/X_pca` or `uns/params`, or use
 `import dataframe` for a table. See [Commands](reference/commands.md#import).
+
+### `'variance_explained' is outside the AnnData layout, whose top level holds only X, obs, var, obsm, varm, obsp, varp, layers, uns and raw`
+
+anndata hands every element at a store's top level to `AnnData()`, so it
+cannot read a store holding one it does not know. Put the element in `uns`,
+such as `uns/variance_explained`, which holds anything.
 
 ### `Cannot subset obsm/ragged: it is a group encoded as awkward-array, which subset cannot narrow.`
 
