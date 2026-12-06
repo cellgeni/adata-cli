@@ -19,6 +19,8 @@ from rich.console import Console
 from adata.cli import app
 from tests.conftest import backend_path, backend_zarr_format
 from tests.reference_stores import legacy_store
+from tests.test_zarr_safety import PICKLE, REFUSED, _anndata_v2, _index_array, _poison
+from tests.test_zarr_safety import marker  # noqa: F401 - fixture
 
 
 runner = CliRunner()
@@ -1511,3 +1513,68 @@ def test_the_json_imports_own_write_refuses_a_mudata_group(new_store, temp_dir):
         with pytest.raises(ValueError, match="'mod/x' is outside the AnnData layout.*belongs to a MuData store"):
             import_json(root, "mod/x", temp_dir / "x.json", QUIET)
         assert "mod" not in root
+
+
+def _hiding_store(tmp_path: Path, payload: Path, where: str) -> Path:
+    """A Zarr v2 store whose metadata hides a codec off the lists, as the
+    codec guard's tests build it: obs's index names pickle in its own
+    .zarray, behind an index of harmless codecs that the root's .zgroup
+    embeds ("array-only"), or the index names it and the .zarray does not
+    ("index-only")."""
+    store = _anndata_v2(tmp_path / "hiding.zarr")
+    (store / ".zmetadata").unlink()
+    target = _index_array(store)
+    benign = json.loads((target / ".zarray").read_text())
+    poisoned = {**benign, "compressor": PICKLE, "filters": [{"id": "vlen-utf8"}]}
+    if where == "array-only":
+        _poison(store, payload, files="zarray")
+    embedded = poisoned if where == "index-only" else benign
+    root = json.loads((store / ".zgroup").read_text())
+    root["consolidated_metadata"] = {
+        "kind": "inline", "must_understand": False,
+        "metadata": {target.relative_to(store).as_posix(): {**embedded, "attributes": {}}},
+    }
+    (store / ".zgroup").write_text(json.dumps(root))
+    return store
+
+
+def _an_input(kind: str, directory: Path) -> tuple:
+    """A target and an input file of each kind that fit the store
+    `_anndata_v2` writes: 4 cells and 3 genes."""
+    if kind == "array":
+        np.save(directory / "v.npy", np.ones((4, 2)))
+        return "obsm/X_new", directory / "v.npy"
+    if kind == "sparse":
+        (directory / "m.mtx").write_text("%%MatrixMarket matrix coordinate real general\n4 3 1\n1 1 1.0\n")
+        return "layers/new", directory / "m.mtx"
+    if kind == "dataframe":
+        (directory / "t.csv").write_text("cell,n\nc0,1\nc1,2\nc2,3\nc3,4\n")
+        return "obs", directory / "t.csv"
+    if kind == "image":
+        from PIL import Image
+
+        Image.fromarray(np.zeros((4, 4), dtype="uint8")).save(directory / "i.png")
+        return "uns/img", directory / "i.png"
+    (directory / "x.json").write_text('{"a": 1}')
+    return "uns/extra", directory / "x.json"
+
+
+@pytest.mark.parametrize("where", ["array-only", "index-only"])
+@pytest.mark.parametrize("kind", ["array", "sparse", "dataframe", "image", "dict"])
+def test_every_import_names_the_array_whose_codec_a_zarr_stores_metadata_hides(
+    tmp_path, marker, where, kind
+):
+    """The pre-check opens a Zarr source with zarr itself, and refused a
+    store whose metadata hid a codec off the lists in zarr's own words ("No
+    group found in store '...'"), or without naming the array. It now
+    refuses as `open_store` does, naming the array and the file that lists
+    it, and writes nothing; the payload never runs."""
+    store = _hiding_store(tmp_path, marker, where)
+    entry, source = _an_input(kind, tmp_path)
+    out = tmp_path / "out.zarr"
+
+    result = runner.invoke(app, ["import", kind, str(store), entry, str(source), "-o", str(out)])
+
+    assert result.exit_code == 1, _out(result)
+    assert re.search(r"obs/_index\S*(, as \.zgroup lists it,)? " + REFUSED, _out(result)), _out(result)
+    assert not out.exists()

@@ -29,6 +29,7 @@ from adata.storage import (
     copy_path,
     copy_store_contents,
     detect_backend,
+    name_refused_codec,
     open_store,
 )
 from adata.util.markup import literal
@@ -80,12 +81,22 @@ def _npy_shape(path: Path) -> Optional[Tuple[int, ...]]:
 def _source_root(file: Path) -> Iterator[Any]:
     """The source as the import will see it in its copy: a Zarr store's
     members as they are on disk, not as a consolidated index (possibly
-    stale) lists them, and no warning about the root's attributes."""
+    stale) lists them, and no warning about the root's attributes.
+
+    A store zarr fails to open is refused as `open_store` refuses it
+    (`name_refused_codec`), naming the array whose metadata names a codec
+    off the lists. A store whose metadata hid one used to be refused here
+    with zarr's own words ("No group found"), or without the array's
+    name, where the copy, made next, would have named it."""
     if detect_backend(file) == "zarr":
         import zarr
 
-        root = zarr.open_group(str(file), mode="r", use_consolidated=False)
-        check_zarr_contents(root, file)
+        try:
+            root = zarr.open_group(str(file), mode="r", use_consolidated=False)
+            check_zarr_contents(root, file)
+        except Exception as error:
+            name_refused_codec(file, error)
+            raise
         yield root
         return
     with h5py.File(file, "r") as handle:

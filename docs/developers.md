@@ -144,7 +144,9 @@ before changing anything that writes:
   or `ZARR_V3_CODECS` in the process (`restrict_zarr_codecs`): numcodecs'
   `pickle` codec runs whatever code a store's author put in a chunk.
   `open_store` and `copy_path` refuse such a store up front too, naming the
-  array. Widen a list only after reading the codec's `decode()`.
+  array. Code that opens a store with zarr itself, as the import's
+  pre-check does, names it through `name_refused_codec`, as `open_store`
+  does. Widen a list only after reading the codec's `decode()`.
 - **Check the output before opening anything**, with
   `util/path.output_target` (for commands with `--inplace`) or
   `check_output`. One check for every writer: the output may not be the
