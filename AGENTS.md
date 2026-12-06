@@ -192,7 +192,8 @@ These are easy to break without any test noticing straight away:
     fails is reported in a warning and never replaces the original error.
   - Scratch beside an output comes from `staging.scratch_file`, which names
     it after the output (`out.h5ad.adata-scratch-*.h5`) so that a killed
-    run's is found with the other leftovers. Never `mkstemp` beside one.
+    run's is found with the other leftovers. Never give scratch beside an
+    output a name of its own (`mkstemp`, a `TemporaryDirectory`).
   - It follows an output that is a symlink, so the link survives.
   - SIGTERM and SIGHUP raise `Terminated` (a `SystemExit`) inside it, so a
     scheduler's kill gets the same cleanup as a failure.

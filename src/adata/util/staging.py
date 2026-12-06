@@ -27,8 +27,9 @@ at is replaced, and the link kept.
 
 from __future__ import annotations
 
-import glob
+import hashlib
 import os
+import re
 import shutil
 import signal
 import socket
@@ -38,7 +39,7 @@ import time
 import warnings
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from adata.util.path import is_zarr_path
 
@@ -66,23 +67,44 @@ def lock_for(path: Path) -> Path:
 #: What a scratch file's name holds between its output's name and the rest.
 SCRATCH_TAG = ".adata-scratch-"
 
+#: A scratch file's whole name: the output's, the tag, `mkstemp`'s random
+#: part (lower-case letters, digits and `_`) and `.h5`.
+_SCRATCH_NAME = re.compile(r"(.*)" + re.escape(SCRATCH_TAG) + r"[a-z0-9_]+\.h5", re.DOTALL)
 
-def _scratch_base(path: Path) -> str:
-    """The name the scratch of the output `path` is written for starts with.
+#: The longest file name most filesystems take, in bytes.
+_NAME_MAX = 255
+
+
+def _fitted(name: str, room: int) -> str:
+    """`name`, unless it and `room` more bytes would pass `_NAME_MAX`: then
+    its start and a hash of the whole, the same for the same name."""
+    if len(os.fsencode(name)) + room <= _NAME_MAX:
+        return name
+    digest = hashlib.sha256(os.fsencode(name)).hexdigest()[:16]
+    head = name
+    while head and len(os.fsencode(head)) + 1 + len(digest) + room > _NAME_MAX:
+        head = head[:-1]
+    return f"{head}~{digest}"
+
+
+def _scratch_stem(path: Path) -> str:
+    """What the names of the scratch for the store `path` start with.
 
     `path` is the store being written (`out.adata-tmp.h5ad`), or another
     scratch file of the same output (`out.h5ad.adata-scratch-1a2b.h5`), for
     scratch made beside scratch, as a densify's transpose does. Both give
-    `out.h5ad`. Any other file gives its own name.
+    `out.h5ad`, cut short with a hash where a scratch name would be too
+    long for the filesystem. Any other file gives its own name.
     """
     name = path.name
-    head, tag, _ = name.rpartition(SCRATCH_TAG)
-    if tag:
-        return head
+    match = _SCRATCH_NAME.fullmatch(name)
+    if match:
+        return match.group(1)
     head, tag, tail = name.rpartition(".adata-tmp")
     if tag:
-        return head + tail
-    return name
+        name = head + tail
+    # The tag, mkstemp's eight random characters and some to spare, `.h5`.
+    return _fitted(name, len(SCRATCH_TAG) + 16 + len(".h5"))
 
 
 def scratch_file(beside: Path) -> Path:
@@ -100,7 +122,7 @@ def scratch_file(beside: Path) -> Path:
     beside = Path(beside)
     where = beside.parent
     fd, path = tempfile.mkstemp(
-        prefix=f"{_scratch_base(beside)}{SCRATCH_TAG}",
+        prefix=f"{_scratch_stem(beside)}{SCRATCH_TAG}",
         suffix=".h5",
         dir=str(where) if where.is_dir() else None,
     )
@@ -108,13 +130,27 @@ def scratch_file(beside: Path) -> Path:
     return Path(path)
 
 
-def _scratch_left(temp: Path) -> List[Path]:
-    """The scratch files an earlier run writing `temp`'s output left."""
-    pattern = f"{glob.escape(_scratch_base(temp))}{SCRATCH_TAG}*"
-    try:
-        return sorted(temp.parent.glob(pattern))
-    except OSError:  # pragma: no cover - a folder that cannot be listed
-        return []
+def _scratch_left(temps: Sequence[Path]) -> List[Path]:
+    """The scratch files of the outputs these temporaries are written for.
+
+    Each folder is listed once: a listing for each output made the start of
+    a split into thousands of groups quadratic in them.
+    """
+    stems: Dict[Path, Set[str]] = {}
+    for temp in temps:
+        stems.setdefault(temp.parent, set()).add(_scratch_stem(temp))
+    found: List[Path] = []
+    for folder, wanted in stems.items():
+        try:
+            with os.scandir(folder) as entries:
+                names = [entry.name for entry in entries]
+        except OSError:  # pragma: no cover - a folder that cannot be listed
+            continue
+        for name in names:
+            match = _SCRATCH_NAME.fullmatch(name)
+            if match and match.group(1) in wanted:
+                found.append(folder / name)
+    return sorted(found)
 
 
 def _remove(path: Path) -> None:
@@ -266,7 +302,7 @@ def _dead(holder: Optional[Tuple[str, int, str]]) -> bool:
 
 def _guard_for(lock: Path) -> Path:
     """The file a run holds while it takes `lock` over."""
-    return lock.with_name(f"{lock.name}.takeover")
+    return lock.with_name(f"{_fitted(lock.name, len('.takeover'))}.takeover")
 
 
 def _take_over(lock: Path, holder: Tuple[str, int, str]) -> bool:
@@ -281,7 +317,8 @@ def _take_over(lock: Path, holder: Tuple[str, int, str]) -> bool:
     the empty path meanwhile, deleted it, so two runs wrote one output
     (F192). False when another run is taking it over or has done so; a
     takeover guard left by a run killed in those few steps is named in the
-    refusal, never removed here, since removing it would reopen the race.
+    refusal (`_contended`), never removed here, since removing it would
+    reopen the race.
     """
     guard = _guard_for(lock)
     try:
@@ -317,18 +354,50 @@ def _refusal(lock: Path, holder: Optional[Tuple[str, int, str]]) -> FileExistsEr
         if holder
         else "another adata run"
     )
-    message = (
+    return FileExistsError(
         f"'{lock}' exists: {who} is writing '{output}', or was killed before "
         "it could clean up. If that run is no longer alive, delete the lock "
         "and try again."
     )
+
+
+def _contended(lock: Path, holder: Tuple[str, int, str]) -> FileExistsError:
+    """The refusal when the dead run `holder`'s lock could not be taken over:
+    another run is taking it over, or already has.
+
+    It never says to delete the lock, which by the time it is read is that
+    other run's. Naming the dead run and saying its lock could go once it
+    was gone, as the refusal did, sent a user who checked that process to
+    delete the live run's lock instead (F192 review).
+    """
+    output = lock.name[: -len(".adata-lock")]
+    left = (
+        f"'{lock}' was left by a run that is no longer alive (process "
+        f"{holder[1]} on {holder[0]})"
+    )
     guard = _guard_for(lock)
-    if _exists(guard) and _dead(_holder(guard)):
-        message += (
-            f" '{guard}' was left by a run killed while taking the lock over: "
-            "delete it too."
-        )
-    return FileExistsError(message)
+    if _exists(guard):
+        taker = _holder(guard)
+        if _dead(taker):
+            return FileExistsError(
+                f"{left}, and '{guard}' by a run killed while taking it over. "
+                f"If no adata run is writing '{output}', delete both and try "
+                "again."
+            )
+        if taker is None:
+            # Empty: being taken over this instant, or by a run killed
+            # before it could say who it was. Only time tells them apart.
+            return FileExistsError(
+                f"{left}, and another adata run is taking it over. If "
+                f"'{guard}' is still there in a minute, it was left by a run "
+                f"killed while taking the lock over: if no adata run is "
+                f"writing '{output}', delete it and the lock, and try again."
+            )
+    return FileExistsError(
+        f"{left}, and another adata run is taking it over or has done so: "
+        f"that run is writing '{output}'. Wait for it to finish, or write "
+        "elsewhere."
+    )
 
 
 def _claim(locks: Sequence[Path]) -> List[Path]:
@@ -343,8 +412,10 @@ def _claim(locks: Sequence[Path]) -> List[Path]:
                     break
                 except FileExistsError:
                     holder = _holder(lock)
-                    if not (attempt == 0 and _dead(holder) and _take_over(lock, holder)):
+                    if attempt or not _dead(holder):
                         raise _refusal(lock, holder) from None
+                    if not _take_over(lock, holder):
+                        raise _contended(lock, holder) from None
             held.append(lock)
             try:
                 os.write(fd, stamp)
@@ -504,9 +575,7 @@ def staged_outputs(outputs: Sequence[Path]) -> Iterator[List[Path]]:
                 locks = _claim([lock_for(p) for p in outputs])
             # Under the locks, so any scratch named after an output is an
             # earlier run's, not a live one's.
-            _leftovers(
-                temps + backups + [p for temp in temps for p in _scratch_left(temp)]
-            )
+            _leftovers(temps + backups + _scratch_left(temps))
 
             try:
                 yield temps
@@ -515,7 +584,10 @@ def staged_outputs(outputs: Sequence[Path]) -> Iterator[List[Path]]:
                 _settle(outputs, temps)
             except BaseException:
                 with signals.hold():
-                    _clean_up(temps)
+                    # Scratch named after an output is this run's now: the
+                    # check above found none. A writer deletes its own, but
+                    # not one a signal stopped it from starting to use.
+                    _clean_up(temps + _scratch_left(temps))
                 raise
 
             with signals.hold():
@@ -590,6 +662,12 @@ def _put_back(
     one that had failed the swap (F190). Where each output stands is read
     from the disk, so a step that fails leaves the others to be tried, and
     is reported. The temporaries are deleted last.
+
+    Where a rename copies rather than moves (a FUSE mount of an object
+    store), a move that failed can leave its store in both places. An old
+    output is then left in both, since either copy may be the only whole
+    one, and part of a new output that replaced nothing is deleted with its
+    temporary.
     """
     for output, temp, backup, had_output in reversed(
         list(zip(outputs, temps, backups, replacing))
@@ -597,6 +675,21 @@ def _put_back(
         set_aside = had_output and _exists(backup)
         if had_output and not set_aside:
             continue  # never reached: the old output is where it was
+        if _exists(output) and _exists(temp):
+            # The new one never left its name, so what is here is the old
+            # one, in the backup too, or part of the new one: a move that
+            # did not complete.
+            if set_aside:
+                warnings.warn(
+                    f"'{output}' was being moved aside to '{backup}' when the "
+                    "failure below came, and is left in both places: check "
+                    "which holds it whole before the next run.",
+                    stacklevel=5,
+                )
+            elif not had_output:
+                # Nothing was here before the run: this part is its own.
+                _clean_up([output], in_flight=False)
+            continue
         if _exists(output):  # the new one made it in
             try:
                 output.rename(temp)
@@ -618,23 +711,25 @@ def _put_back(
                     f"below: {error}. It is at '{backup}'; rename it back.",
                     stacklevel=5,
                 )
-    _clean_up(temps)
+    # Nothing writes at swap time, so nothing can come back to wait out.
+    _clean_up(temps, in_flight=False)
 
 
-def _clean_up(temps: Sequence[Path]) -> None:
+def _clean_up(paths: Sequence[Path], *, in_flight: bool = True) -> None:
     """Delete a failed run's temporaries, each whatever became of the others.
 
     Runs while the failure is raised, and must not replace it: an error
     deleting one temporary (a read-only folder in a Zarr store, NFS's `.nfs`
     files) used to take the failure's place and leave the rest. What cannot
     be deleted is reported; the next run refuses until it is gone.
+    `in_flight` waits out writes zarr still has under way (`_discard`).
     """
-    for temp in temps:
+    for path in paths:
         try:
-            _discard(temp)
+            (_discard if in_flight else _remove)(path)
         except OSError as error:
             warnings.warn(
-                f"Could not delete '{temp}', left by the failure below: "
+                f"Could not delete '{path}', left by the failure below: "
                 f"{error}. Delete it before the next run.",
                 stacklevel=5,
             )

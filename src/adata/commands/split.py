@@ -120,14 +120,15 @@ def split_store(
         console.print("[yellow]Dry run: nothing written.[/]")
         return planned
 
-    output_dir.mkdir(parents=True, exist_ok=True)
     selections = [
         (groups[label], None) if axis == "obs" else (None, groups[label])
         for label, _, _ in planned
     ]
+    # Before the folder is made, so a refusal leaves nothing behind.
     check_free_space(
         planned[0][1], lambda: _needed(file, selections), check=space_check
     )
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     # One call for every group, so each matrix is read once rather than once
     # per group.

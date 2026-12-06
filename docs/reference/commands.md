@@ -632,7 +632,9 @@ any point, including the last flush to disk when the store is closed, leaves
 the existing output (or, with `--inplace`, the source) as it was. When
 several outputs are moved into place and one fails, those already moved are
 put back by renaming; a step that cannot be undone, or a temporary that
-cannot be deleted, is named in a warning before the error. Before an
+cannot be deleted, is named in a warning before the error, and so is an
+output a move left in two places, on a filesystem whose rename copies (an
+object store's FUSE mount). Before an
 existing output is replaced, its successor is synced to disk, so a power cut
 just after cannot lose both, and it takes over the old one's permissions and
 group: a private `0640` store stays private. An output that is a symlink,
@@ -651,10 +653,12 @@ writing.
 
 **Scratch goes beside the output, named after it.** A CSC matrix put
 together by `concat`, a transpose or a densify in `recast`, and an `import`
-or `convert` whose entries arrive out of order sort their entries through a
-scratch file in the output's folder, `out.h5ad.adata-scratch-*.h5`, deleted
-when the command ends. One left by a run killed outright is named with the
-rest of its leftovers by the next run.
+or `convert` whose entries arrive out of order sort their entries through
+scratch. For an HDF5 output, and for `concat` whatever the output, that is
+a file in the output's folder, `out.h5ad.adata-scratch-*.h5`; for a Zarr
+output it is a group inside the store being written. It is deleted when the
+command ends, and a scratch file left by a run killed outright is named
+with the rest of its leftovers by the next run.
 
 **A scheduler's SIGTERM** (a time limit, `scancel`, `bkill`), or SIGHUP from
 a closed terminal, gets the same cleanup as a failure: the partial output is

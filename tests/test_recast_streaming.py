@@ -571,11 +571,12 @@ def test_dense_to_csc_checks_for_its_scratch_before_writing_it(tmp_path, monkeyp
 def test_the_check_before_the_csc_scratch_covers_what_is_written(
     tmp_path, monkeypatch, in_memory
 ):
-    """F188: what dense to CSC asks room for before its scratch is at least
-    what it then writes: the CSR scratch and the transpose's buckets, as
-    measured on disk just before each is deleted, and the output's X.
-    `room` is asked again, with the nnz the scratch found, before the
-    transpose."""
+    """F188: what dense to CSC asks room for before its scratch covers what
+    it then writes: the CSR scratch, as measured on disk just before it is
+    deleted; each entry's place in the transpose's buckets; and the output's
+    X. `room` is asked again, with the nnz the scratch found, before the
+    transpose. (The buckets' own partly filled chunks, which make their file
+    larger than its entries at a small --chunk, are F229's, in #145.)"""
     import os
 
     import adata.commands.recast as command

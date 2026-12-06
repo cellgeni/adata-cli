@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -1488,13 +1489,12 @@ def _kept(src: Any, axis: str, indices: Optional[np.ndarray]) -> float:
     return min(1.0, len(indices) / total) if total else 1.0
 
 
-#: The axes each top-level element is aligned to, for sizing a subset: it
-#: keeps about the product of the shares of these that the selection keeps.
-#: obsp and varp by their rows alone, not their square: a selection that is
-#: one cluster keeps most of each kept cell's neighbours.
+#: The axes each top-level element other than a matrix is aligned to, for
+#: sizing a subset: it keeps about the product of the shares of these that
+#: the selection keeps. obsp and varp by their rows alone, not their
+#: square: a selection that is one cluster keeps most of each kept cell's
+#: neighbours.
 _SIZED_BY = {
-    "X": ("obs", "var"),
-    "layers": ("obs", "var"),
     "obs": ("obs",),
     "obsm": ("obs",),
     "obsp": ("obs",),
@@ -1512,44 +1512,97 @@ def estimated_size(file: Path, src: Any, selections: Sequence[Selection]) -> flo
     """Bytes on disk the subsets of `file` take, about: one output for each
     `(obs_idx, var_idx)` in `selections`.
 
-    In each output, each top-level element is scaled by the share it keeps
-    of the axes it is aligned to (`_SIZED_BY`), and raw's matrix and var by
-    the shares of obs and of raw's own var; an element aligned to neither,
-    such as uns, is copied whole into every output. What the elements leave
-    of the store's size, its own structure, is counted once. The whole
-    store scaled by both shares assumed everything shrank with var:
-    keeping 1 of 100 genes of a store whose obsm was most of it asked for
-    1% of an output nearly its size (F189). A split scaled it by the rows
-    its groups keep, though every group's store holds the whole of uns and
-    of the other axis.
+    In each output, each element is scaled by the share it keeps of the axes
+    it is aligned to: X and the layers by obs and var, but a sparse one's
+    offsets by its major axis alone; raw's matrix by obs and raw's own var;
+    the rest as `_SIZED_BY` says. An element aligned to neither, such as
+    uns, is copied whole into every output. What the elements leave of the
+    store's size, its own structure, is counted once. The whole store
+    scaled by both shares assumed everything shrank with var: keeping 1 of
+    100 genes of a store whose obsm was most of it asked for 1% of an
+    output nearly its size (F189). A split scaled it by the rows its groups
+    keep, though every group's store holds the whole of uns and of the
+    other axis.
     """
-    total = float(disk_size(file))
     shares = [
         {"obs": _kept(src, "obs", obs_idx), "var": _kept(src, "var", var_idx)}
         for obs_idx, var_idx in selections
     ]
     if len(shares) == 1 and shares[0]["obs"] == shares[0]["var"] == 1.0:
-        return total
+        return float(disk_size(file))
     raw = src["raw"] if "raw" in src and is_group(src["raw"]) else None
-    raw_var = _raw_var_shares(raw, selections) if raw is not None else []
+    for share, kept in zip(shares, _raw_var_shares(raw, selections)):
+        share["raw_var"] = kept
+    total, size_of = _sizer(file)
     measured = 0
     needed = 0.0
     for key in src.keys():
-        if raw is not None and key == "raw":
-            for part in raw.keys():
-                size = _stored_size(raw[part])
-                measured += size
-                for share, kept_var in zip(shares, raw_var):
-                    kept = (share["obs"] * kept_var if part == "X"
-                            else kept_var if part in ("var", "varm") else 1.0)
-                    needed += size * kept
-            continue
-        size = _stored_size(src[key])
-        measured += size
-        axes = _SIZED_BY.get(key, ())
-        for share in shares:
-            needed += size * float(np.prod([share[axis] for axis in axes]))
+        for size, axes in _pieces(key, src[key], size_of):
+            measured += size
+            for share in shares:
+                needed += size * float(np.prod([share[axis] for axis in axes]))
     return needed + max(0.0, total - measured)
+
+
+def _pieces(key: str, obj: Any, size_of: Any) -> Iterator[Tuple[int, Tuple[str, ...]]]:
+    """The bytes of a top-level element, with the axes they scale by."""
+    if key == "X":
+        yield from _matrix_pieces(obj, ("obs", "var"), size_of)
+    elif key == "layers" and is_group(obj):
+        for name in obj.keys():
+            yield from _matrix_pieces(obj[name], ("obs", "var"), size_of)
+    elif key == "raw" and is_group(obj):
+        for part in obj.keys():
+            if part == "X":
+                yield from _matrix_pieces(obj[part], ("obs", "raw_var"), size_of)
+            else:
+                yield size_of(obj[part]), ("raw_var",) if part in ("var", "varm") else ()
+    else:
+        yield size_of(obj), _SIZED_BY.get(key, ())
+
+
+def _matrix_pieces(
+    obj: Any, axes: Tuple[str, str], size_of: Any
+) -> Iterator[Tuple[int, Tuple[str, ...]]]:
+    """A matrix's bytes, with the axes they scale by: a sparse matrix's
+    `indptr`, an offset for each row of CSR or column of CSC, keeps its
+    length through a subset of the other axis."""
+    kind = spec.encoding_type(obj) if is_group(obj) else None
+    if kind in (spec.CSR_MATRIX, spec.CSC_MATRIX) and "indptr" in obj:
+        offsets = size_of(obj["indptr"])
+        yield size_of(obj) - offsets, axes
+        yield offsets, (axes[0] if kind == spec.CSR_MATRIX else axes[1],)
+    else:
+        yield size_of(obj), axes
+
+
+def _sizer(file: Path) -> Tuple[float, Any]:
+    """The store's size on disk, and a function giving an element's.
+
+    A Zarr store is walked once for both, as `disk_size` walks it; asking
+    zarr each array's stored bytes walked it again. HDF5 says what each
+    dataset holds without a walk.
+    """
+    path = Path(file)
+    if not path.is_dir():
+        return float(disk_size(path)), _stored_size
+    total = 0
+    folders: Dict[str, int] = {}
+    for folder, _, files in os.walk(path):
+        here = 0
+        for name in files:
+            try:
+                here += os.lstat(os.path.join(folder, name)).st_size
+            except OSError:  # pragma: no cover - removed while walking
+                pass
+        total += here
+        relative = os.path.relpath(folder, path)
+        if relative != os.curdir:
+            parts = relative.split(os.sep)
+            for depth in range(1, len(parts) + 1):
+                key = "/".join(parts[:depth])
+                folders[key] = folders.get(key, 0) + here
+    return float(total), lambda obj: folders.get(str(obj.path).strip("/"), 0)
 
 
 def _raw_var_shares(raw: Any, selections: Sequence[Selection]) -> List[float]:
@@ -1559,7 +1612,7 @@ def _raw_var_shares(raw: Any, selections: Sequence[Selection]) -> List[float]:
     selected; reading its names to say exactly is the write's to do.
     """
     total = 0
-    if "var" in raw:
+    if raw is not None and "var" in raw:
         try:
             total = element_len(resolve_index(raw["var"], "var")[0])
         except Exception:  # pragma: no cover - a raw/var without an index

@@ -304,14 +304,21 @@ pipeline's retry while the first attempt still runs, a duplicated array
 task), wait for it or write elsewhere. A lock left by a run killed on the
 same host is taken over without asking; this message means the run is alive,
 or ran on another host, where it cannot be checked. If it is no longer
-running, delete the lock and run again: any `adata-tmp` or `adata-old` it
-left is then reported, as above.
+running, delete the lock and run again: any `adata-tmp`, `adata-old` or
+`adata-scratch` file it left is then reported, as above.
 
-One run at a time takes a dead run's lock over, holding
-`out.h5ad.adata-lock.takeover` for the few steps that takes. A run killed in
-those steps leaves that file too, and later runs are refused until it is
-gone: the message then names it as well. Delete both once no adata run is
-writing the output.
+### `'out.h5ad.adata-lock' was left by a run that is no longer alive (process 4242 on node7), and another adata run is taking it over or has done so: ...`
+
+Several runs started on an output whose last run was killed, as a
+pipeline's retries do. One run at a time takes the dead run's lock over,
+holding `out.h5ad.adata-lock.takeover` for the few steps that takes, and
+the others give way: the lock is that run's now, and it is writing the
+output. Do not delete the lock; wait for that run, or write elsewhere.
+
+A run killed in those few steps can leave `out.h5ad.adata-lock.takeover`
+behind. The next run that has to take that lock over is then refused, and
+the message names that file as well. Once no adata run is writing the
+output, delete both and run again.
 
 ### `Could not finish writing 'out.adata-tmp.h5ad': ...`
 

@@ -644,7 +644,7 @@ def test_every_store_writer_checks_free_space_first(tmp_path, monkeypatch):
         assert "--no-space-check" in _out(result)
         assert _snapshot(src) == before
         assert not out.exists()
-        assert not list((tmp_path / "parts").glob("*.*")) if (tmp_path / "parts").exists() else True
+        assert not (tmp_path / "parts").exists(), "split made its folder first"
     assert _debris(tmp_path) == []
 
 
@@ -776,6 +776,99 @@ def test_a_split_estimate_counts_what_every_group_copies_whole(tmp_path, monkeyp
     assert 0.8 * written <= seen[0] <= 1.25 * written, (seen[0], written)
     for store in stores:
         assert ad.read_h5ad(store).uns["image"].shape == (400, 400, 3)
+
+
+def test_a_var_subset_estimate_keeps_a_csr_matrixs_offsets_whole(tmp_path, monkeypatch):
+    """F189 review: a CSR matrix's indptr holds an offset for every row
+    however few columns are kept, and the estimate scaled it by the share
+    of var too: keeping a few genes of a store of millions of cells missed
+    8 bytes a cell for each matrix."""
+    from adata.core import subset as subset_mod
+    from adata.util.staging import disk_size
+
+    sp = pytest.importorskip("scipy.sparse")
+    n = 50_000
+
+    def matrix(seed):
+        csr = sp.random(n, 100, density=0.001, format="csr", dtype="float32",
+                        random_state=seed)
+        csr.indptr = csr.indptr.astype("int64")
+        return csr
+
+    src = tmp_path / "in.h5ad"
+    whole = ad.AnnData(
+        X=matrix(0),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(n)]),
+        var=pd.DataFrame(index=[f"g{i}" for i in range(100)]),
+        layers={f"l{k}": matrix(k + 1) for k in range(4)},
+    )
+    whole.write_h5ad(src)
+    names = tmp_path / "genes.txt"
+    names.write_text("g0\n")
+    seen = []
+    monkeypatch.setattr(subset_mod, "check_free_space",
+                        lambda out, needed, check=True: seen.append(needed()))
+    out = tmp_path / "out.h5ad"
+    result = runner.invoke(app, _args(["subset", src, "-o", out, "--var", names]))
+    assert result.exit_code == 0, _out(result)
+
+    import h5py
+
+    with h5py.File(out, "r") as handle:
+        offsets = sum(handle[f"{m}/indptr"].id.get_storage_size()
+                      for m in ["X"] + [f"layers/l{k}" for k in range(4)])
+    assert offsets >= 5 * (n + 1) * 8, "the offsets stay whole"
+    # The offsets are about half the output: scaled by var, the estimate
+    # came to half of it.
+    assert abs(seen[0] - disk_size(out)) <= 0.2 * disk_size(out), (seen[0], disk_size(out))
+    got = ad.read_h5ad(out)
+    assert np.array_equal(got.X.toarray(), whole[:, ["g0"]].X.toarray())
+    assert np.array_equal(got.layers["l3"].toarray(), whole[:, ["g0"]].layers["l3"].toarray())
+
+
+def test_a_zarr_sources_estimate_walks_it_once(tmp_path, monkeypatch):
+    """F189 review: for a Zarr source and an HDF5 output, each element was
+    sized by asking zarr for its stored bytes, a second listing of every
+    folder in the store on top of the walk that sized the whole. One walk
+    now gives both."""
+    from adata.core import subset as subset_mod
+    from adata.storage import open_store
+    from adata.util.staging import disk_size
+
+    n = 4000
+    src = tmp_path / "in.zarr"
+    with ad.settings.override(zarr_write_format=3):
+        ad.AnnData(
+            X=np.zeros((n, 100), dtype="float32"),
+            obs=pd.DataFrame(index=[f"c{i}" for i in range(n)]),
+            var=pd.DataFrame(index=[f"g{i}" for i in range(100)]),
+            obsm={"X_big": np.random.default_rng(0).random((n, 300))},
+        ).write_zarr(src)
+    folders = sum(1 for _ in os.walk(src))
+    real_scandir = os.scandir
+    listed = []
+
+    def scandir(path="."):
+        if not isinstance(path, int):
+            where = Path(os.fsdecode(path))
+            if where == src or src in where.parents:
+                listed.append(where)
+        return real_scandir(path)
+
+    with open_store(src, "r") as store:
+        monkeypatch.setattr(os, "scandir", scandir)
+        estimate = subset_mod.estimated_size(src, store.root, [(None, np.array([0]))])
+        monkeypatch.setattr(os, "scandir", real_scandir)
+    assert len(listed) == folders, (len(listed), folders)
+
+    # And it is about what the subset writes: Zarr compresses obsm, which
+    # the HDF5 output does not.
+    names = tmp_path / "genes.txt"
+    names.write_text("g0\n")
+    out = tmp_path / "out.h5ad"
+    result = runner.invoke(app, _args(["subset", src, "-o", out, "--var", names]))
+    assert result.exit_code == 0, _out(result)
+    assert 0.8 * disk_size(out) <= estimate <= 1.2 * disk_size(out), (estimate, disk_size(out))
 
 
 def test_the_recast_estimate_counts_only_the_matrix_that_grows(tmp_path, monkeypatch):

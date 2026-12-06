@@ -1848,8 +1848,10 @@ def _check_space(inputs: _Inputs, output: Path, check: bool) -> None:
         return
     scratch = _scratch_size(inputs)
     if scratch:
-        # Named as `scratch_file` names it, the random part left as `*`.
-        check_free_space(output.with_name(f"{output.name}{SCRATCH_TAG}*.h5"), scratch)
+        # Where `scratch_file` puts it: beside the store an output that is a
+        # symlink points at, which may be on another disk than the link.
+        target = Path(os.path.realpath(output))
+        check_free_space(target.with_name(f"{target.name}{SCRATCH_TAG}*.h5"), scratch)
 
 
 def _inputs_zarr_format(formats: Sequence[Optional[int]]) -> Optional[int]:

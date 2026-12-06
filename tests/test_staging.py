@@ -214,6 +214,60 @@ def test_a_rollback_step_that_fails_is_reported_and_the_rest_still_run(
     assert _names(tmp_path) == ["a.adata-old.h5ad", "b.h5ad"]
 
 
+def test_an_output_the_failed_swap_never_reached_is_left_alone(tmp_path, monkeypatch):
+    """The rollback (F190) reads where each output stands from the disk: an
+    existing output after the one whose swap failed was never set aside, so
+    it is left as it is, while the one before is put back."""
+    outs = [tmp_path / f"{name}.h5ad" for name in "abc"]
+    for out in outs:
+        out.write_text(f"old {out.stem}")
+    real_rename = Path.rename
+
+    def rename(self, target):
+        if self.name == "b.adata-tmp.h5ad":
+            raise OSError("disk full")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    with pytest.raises(OSError, match="disk full"):
+        with staged_outputs(outs) as temps:
+            for temp in temps:
+                temp.write_text(f"new {temp.name}")
+
+    assert [p.read_text() for p in outs] == ["old a", "old b", "old c"]
+    assert _names(tmp_path) == ["a.h5ad", "b.h5ad", "c.h5ad"]
+
+
+def test_a_new_output_that_cannot_be_moved_back_aside_stays_whole(tmp_path, monkeypatch):
+    """When the rollback (F190) cannot rename a new output back aside, it is
+    not deleted in its place, which could fail half way: both copies stay
+    whole, and the warning says where the old one is."""
+    outs = [tmp_path / "a.h5ad", tmp_path / "b.h5ad"]
+    for out in outs:
+        out.write_text(f"old {out.stem}")
+    real_rename = Path.rename
+
+    def rename(self, target):
+        if self.name == "b.adata-tmp.h5ad":
+            raise OSError("disk full")
+        if self.name == "a.h5ad" and Path(target).name == "a.adata-tmp.h5ad":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    with pytest.warns(UserWarning, match=r"new .*a\.h5ad' back aside .* old one is at "
+                                         r".*a\.adata-old\.h5ad"):
+        with pytest.raises(OSError, match="disk full"):
+            with staged_outputs(outs) as temps:
+                for temp in temps:
+                    temp.write_text(f"new {temp.name}")
+
+    assert outs[0].read_text() == "new a.adata-tmp.h5ad"
+    assert (tmp_path / "a.adata-old.h5ad").read_text() == "old a"
+    assert outs[1].read_text() == "old b"
+    assert _names(tmp_path) == ["a.adata-old.h5ad", "a.h5ad", "b.h5ad"]
+
+
 def test_a_new_output_that_was_swapped_in_is_taken_out_again(tmp_path, monkeypatch):
     """The rollback by renaming (F190) also takes out an output that did not
     exist before the run, when a later output's swap fails: renamed back to
@@ -366,30 +420,85 @@ def test_a_lock_taken_over_is_held_by_one_run_only(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process ids")
-def test_a_takeover_in_progress_elsewhere_is_left_to_finish(tmp_path):
-    """F192: while another run holds the takeover guard, a dead run's lock
-    is not touched: that run is about to replace it."""
+def test_a_lock_gone_by_the_time_the_guard_is_held_is_claimed_afresh(tmp_path):
+    """A dead run's lock deleted (by hand, or by a takeover that has since
+    released it) between this run reading it and holding the guard needs
+    no takeover: the run claims the empty path as any other."""
     lock = staging.lock_for(tmp_path / "out.h5ad")
     lock.write_text(_dead_stamp())
-    guard = staging._guard_for(lock)
-    guard.write_text(staging._stamp().replace(str(os.getpid()), str(os.getppid())))
+    holder = staging._holder(lock)
+    lock.unlink()
 
-    with pytest.raises(FileExistsError) as raised:
-        staging._claim([lock])
-    assert lock.exists() and guard.exists()
-    assert str(guard) not in str(raised.value), "a live guard is not reported as left"
+    assert staging._take_over(lock, holder) is True
+    assert _names(tmp_path) == [], "the guard is gone"
+    held = staging._claim([lock])
+    assert staging._holder(lock)[1] == os.getpid()
+    staging._release(held)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process ids")
-def test_a_takeover_guard_left_by_a_killed_run_is_named(tmp_path):
-    """F192: a run killed in the few steps of a takeover leaves its guard,
-    which would block every later takeover of that lock. It is never
-    removed automatically, since that would reopen the race; the refusal
-    names it beside the lock."""
+def test_a_takeover_in_progress_elsewhere_is_left_to_finish(tmp_path):
+    """F192: while another run holds the takeover guard, a dead run's lock
+    is not touched: that run is about to replace it, so the refusal does
+    not say to delete the lock either."""
     lock = staging.lock_for(tmp_path / "out.h5ad")
     lock.write_text(_dead_stamp())
     guard = staging._guard_for(lock)
-    guard.write_text(_dead_stamp())
+    guard.write_text(f"{socket.gethostname()} {os.getppid()} {staging._pid_namespace()}\n")
+
+    with pytest.raises(FileExistsError) as raised:
+        staging._claim([lock])
+    message = str(raised.value)
+    assert lock.exists() and guard.exists()
+    assert "another adata run is taking it over" in message
+    assert "delete" not in message, message
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process ids")
+def test_the_run_that_loses_a_takeover_is_not_told_to_delete_the_lock(tmp_path, monkeypatch):
+    """F192 review: the run that lost a takeover race was refused with the
+    dead run's process, which it had read, and told to delete the lock if
+    that run was gone. By then the lock was the winner's: a user who
+    checked the process and deleted the lock let another run write the
+    output beside the winner. The refusal now says the lock is being, or
+    has been, taken over, and never to delete it."""
+    lock = staging.lock_for(tmp_path / "out.h5ad")
+    stale = _dead_stamp()
+    lock.write_text(stale)
+    real_holder = staging._holder
+    winner = []
+
+    def read_then_lose(path):
+        value = real_holder(path)
+        if not winner:  # this run has read the dead run's lock; another wins
+            winner.append(None)  # first, as the winner reads the lock too
+            winner[0] = staging._claim([lock])
+        return value
+
+    monkeypatch.setattr(staging, "_holder", read_then_lose)
+    with pytest.raises(FileExistsError) as raised:
+        staging._claim([lock])
+    monkeypatch.setattr(staging, "_holder", real_holder)
+
+    message = str(raised.value)
+    assert winner and staging._holder(lock)[1] == os.getpid(), "the winner holds it"
+    assert "taking it over or has done so" in message
+    assert "delete" not in message, message
+    staging._release(winner[0])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX process ids")
+@pytest.mark.parametrize("left", ["stamp", "empty"])
+def test_a_takeover_guard_left_by_a_killed_run_is_named(tmp_path, left):
+    """F192: a run killed in the few steps of a takeover leaves its guard,
+    which would block every later takeover of that lock. It is never
+    removed automatically, since that would reopen the race; the refusal
+    names it beside the lock, an empty one too (killed before it could say
+    whose it was)."""
+    lock = staging.lock_for(tmp_path / "out.h5ad")
+    lock.write_text(_dead_stamp())
+    guard = staging._guard_for(lock)
+    guard.write_text(_dead_stamp() if left == "stamp" else "")
 
     with pytest.raises(FileExistsError) as raised:
         staging._claim([lock])
@@ -402,3 +511,116 @@ def test_a_takeover_guard_left_by_a_killed_run_is_named(tmp_path):
     assert staging._holder(lock)[1] == os.getpid()
     staging._release(held)
     assert _names(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# From the review of B4 (#138)
+
+
+def _copying_rename(monkeypatch, fails_on: str, half: bool = True):
+    """A rename that copies and then deletes, as an object-store FUSE mount
+    does, failing part way through the move of `fails_on`."""
+    real_rename = Path.rename
+
+    def rename(self, target):
+        if self.name == fails_on:
+            content = self.read_text()
+            Path(target).write_text(content[: len(content) // 2] if half else content)
+            raise OSError("Input/output error")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+
+
+def test_a_move_aside_that_did_not_complete_leaves_both_copies(tmp_path, monkeypatch):
+    """F190 review: where a rename copies, a failed move aside can leave
+    the old output in both places. The rollback took the copy still in
+    place for the new output, renamed it to the temporary name and deleted
+    it with the temporaries; or renamed the partial backup over the whole
+    output. Both copies are left now, and the warning names them."""
+    out = tmp_path / "a.h5ad"
+    out.write_text("the old output, whole")
+    _copying_rename(monkeypatch, fails_on="a.h5ad")
+
+    with pytest.warns(UserWarning, match=r"a\.h5ad' was being moved aside .* both places"):
+        with pytest.raises(OSError, match="Input/output error"):
+            with staged_outputs([out]) as (temp,):
+                temp.write_text("new")
+
+    assert out.read_text() == "the old output, whole"
+    assert (tmp_path / "a.adata-old.h5ad").exists()
+    assert not (tmp_path / "a.adata-tmp.h5ad").exists()
+
+
+def test_part_of_a_new_output_from_a_move_that_did_not_complete_is_deleted(
+    tmp_path, monkeypatch
+):
+    """Where a rename copies (F190 review), a new output that replaced
+    nothing can be left part moved in when its rename fails. The rollback
+    does not take that part for the new output made whole, nor leave it
+    where the output belongs: it is the run's own, and goes with the
+    temporaries."""
+    out = tmp_path / "a.h5ad"
+    _copying_rename(monkeypatch, fails_on="a.adata-tmp.h5ad")
+
+    with pytest.raises(OSError, match="Input/output error"):
+        with staged_outputs([out]) as (temp,):
+            temp.write_text("the new output, whole")
+
+    assert _names(tmp_path) == []
+
+
+def test_a_long_output_name_gets_scratch_and_a_guard_that_fit(tmp_path):
+    """F191 review: scratch is named after its output, 26 bytes longer, and
+    a takeover guard 20, so an output name a little under the filesystem's
+    255-byte limit failed part way through a run, or raised instead of
+    refusing. Such names are cut short with a hash of the whole, the same
+    each time, so the leftover check still finds them."""
+    # 240 bytes: the lock, 251, fits; scratch, 266, and the guard, 260,
+    # would not.
+    out = tmp_path / ("n" * 235 + ".h5ad")
+    temp = staging._temp_for(out)
+    scratch = scratch_file(temp)
+    assert len(os.fsencode(scratch.name)) <= 255
+    assert scratch_file(scratch).parent == tmp_path  # beside scratch, too
+    assert staging._scratch_left([temp]) == sorted(tmp_path.glob("n*"))
+
+    lock = staging.lock_for(out)
+    guard = staging._guard_for(lock)
+    assert len(os.fsencode(guard.name)) <= 255
+    assert guard == staging._guard_for(lock), "the same guard for every run"
+
+    with pytest.raises(FileExistsError, match="2 files from an interrupted run"):
+        with staged_outputs([out]):
+            pytest.fail("the body must not run")
+
+
+def test_a_failed_write_deletes_scratch_its_writer_did_not(tmp_path):
+    """F191 review: a writer deletes its scratch in a `finally`, but a
+    signal landing between the file's creation and that `try` left it. A
+    failed write now deletes any scratch named after its outputs, which is
+    its own: the start of the run found none."""
+    out = tmp_path / "out.h5ad"
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with staged_outputs([out]) as (temp,):
+            scratch_file(temp)
+            raise RuntimeError("interrupted")
+    assert _names(tmp_path) == []
+
+
+def test_the_scratch_check_lists_each_folder_once(tmp_path, monkeypatch):
+    """F191 review: the leftover check globbed the folder once for each
+    output, so a split into 5,000 groups spent 19 s listing its folder
+    before it began, more on a network filesystem."""
+    real_scandir = os.scandir
+    listed = []
+
+    def scandir(path="."):
+        listed.append(Path(path))
+        return real_scandir(path)
+
+    temps = [staging._temp_for(tmp_path / f"g{i}.h5ad") for i in range(50)]
+    left = scratch_file(temps[7])
+    monkeypatch.setattr(os, "scandir", scandir)
+    assert staging._scratch_left(temps) == [left]
+    assert listed == [tmp_path]
