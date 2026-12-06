@@ -46,12 +46,15 @@ before testing anything. uv takes its interpreter from `.python-version`
 suite on 3.12; the workflow now sets `UV_PYTHON` for each leg.
 
 The workflows are tested too. Publishing, the image and the benchmark run
-only on a tag, so a pull request never runs them. `test_release_pipeline.py`
-reads them, works out which jobs publish in each kind of run, and runs their
-scripts against stand-ins. The `workflow lint` job runs on every pull
-request, though not inside a release, where an advisory published that day
-would stop it. The `container image` job runs on every pull request and
-inside every release before PyPI has it.
+only for a release, so a pull request never runs them.
+`test_release_pipeline.py` reads them, works out which jobs publish in each
+kind of run, and runs their scripts against real git repositories and
+stand-ins for `gh`. The release notes are checked with markdown-it, rendered
+as GitHub shows a release and as the site shows the changelog. The
+`workflow lint` job runs on every pull request, though not inside a
+release, where an advisory published that day would stop it. The
+`container image` job runs on every pull request and inside every release
+before PyPI has it.
 
 ## How the suite is organised
 
@@ -65,7 +68,7 @@ inside every release before PyPI has it.
 | `test_write_safety.py` | Every way a command used to destroy or corrupt a store while reporting success, or leave a half-written one: outputs that alias the input, failed selections, `--inplace`, failed closes, a full disk and the estimates that guard it, two runs on one output, SIGTERM, and the scratch a SIGKILL leaves |
 | `test_formats.py` | `.npy`, `.mtx`, image and JSON export/import, including their failure modes |
 | `test_cli_output.py` | What the CLI prints: names, labels and paths with square brackets or a trailing backslash as the store spells them (`util/markup.literal`), a failure as one plain `Error:` line in a log file, help text that keeps its brackets, `main(argv)` raising rather than ending the process |
-| `test_validate.py` | Dimension validation for every axis-bearing path, including `raw/` |
+| `test_validate.py` | Where an import may write and what fits there: dimension validation for every axis-bearing path, including `raw/` and the dimensions each needs, the columns of any dataframe (length, index name, a frame the store has), and the layout's top level |
 | `test_invariants.py` | Relationships that must hold for any data: subsetting everything is the identity, split partitions exactly, concat undoes split |
 | `test_anndata_roundtrip.py` | anndata writes the fixtures, reads back our output |
 | `test_anndata_versions.py` | Compatibility with seven real anndata releases (see below) |
@@ -87,12 +90,12 @@ inside every release before PyPI has it.
 | `test_text.py` | Text matrices in every layout anndata's `read_text` tells apart (corner, short and comment headers, no header, no row names), each delimiter, gzip, `--transpose` CSR and dense, dtypes, refusals by line, small blocks |
 | `test_hdf5.py` | One dataset of a plain HDF5 file: the listing without `--key`, `read_hdf`'s `row_names` / `col_names` and other names, `--transpose` CSR and dense, slabs of chunks, `--from hdf5` on `.h5` |
 | `test_dense.py` | `conversion/dense.py`, which the loom and HDF5 importers read a dense matrix through: datasets chunked every way that changes how it reads them, on each output backend, read back by anndata |
-| `test_cistopic.py` | pycisTopic pickles read through the allowlist: a CistopicObject's matrices, frames, model and projections, an imputed-features pickle, a pickle naming `os.system` refused unrun, the missing-extra hint |
-| `test_pickled.py` | The restricted unpickler against crafted pickles that name only allowlisted globals, each loaded in a child process so a crash cannot take the run down |
+| `test_cistopic.py` | pycisTopic pickles read through the allowlist: a CistopicObject's matrices, frames, model and projections, an imputed-features pickle, a pickle naming `os.system` refused unrun, the missing-extra hint; a pickle pandas 3 saved, its Arrow text read with pyarrow hidden; labels a store cannot hold renamed, such samples refused; integers past int64; names a pickle does not hold refused unlisted |
+| `test_pickled.py` | The restricted unpickler against crafted pickles that name only allowlisted globals, each loaded in a child process so a crash cannot take the run down, then here once refused: objects refused before a `set` or a hash takes them apart, states only in the forms pandas pickles, lengths and shared parts held to the bytes the file holds, every check reached by a pickle crafted for it, Arrow text decoded (malformed layouts refused, as pyarrow's own validation refuses them), the sniff reading only a file's head |
 | `test_visium.py` | Space Ranger output: standard Visium (Space Ranger 1 to 4) laid out as `squidpy.read.visium` lays it out, Visium HD bins at each size, segmented cells, Space Ranger's analysis, images, refusals |
 | `test_xenium.py` | Xenium bundles (XOA 1 to 4): the cell table in or out of the matrix's order, cells the matrix lacks, Xenium's analysis with gaps |
 | `test_geojson.py` | `formats/geojson.py`: Space Ranger 4's cell outlines read a feature at a time, centroids and areas against shapely |
-| `test_pandas_frame.py` | Each pandas dtype written as anndata writes it, on every backend |
+| `test_pandas_frame.py` | Each pandas dtype written as anndata writes it, on every backend; labels a store cannot hold as a name renamed, integers past int64 kept, past any float written as text; only text, numbers and flat lists written as text; attrs copied once |
 | `test_concat_axis_elements.py` | `concat` on obsm dataframes and varm, against `anndata.concat` for each join and merge strategy |
 | `test_legacy_copies.py` | anndata 0.7's dataframes (categoricals as codes with an object reference into `__categories`) copied by `subset` (h5ad and Zarr), `convert` to Zarr v2/v3 and a MuData import: written as current `categorical` groups in a 0.2.0 frame, read back by anndata with their categories |
 | `test_subset_categories.py` | `subset` and `split` narrow categoricals as anndata's subsetting does: unused categories dropped (on an axis kept whole too), order and `ordered` kept, `uns["<col>_colors"]` narrowed with them; compared with anndata's own subset |
@@ -103,7 +106,7 @@ inside every release before PyPI has it.
 | `test_external_readers.py` | Every converter checked by the reader people use, each in its own uv environment pinned in `reference_stores.ORACLES` (`integration`): 10x HDF5 and MTX and CellBender by scanpy, and our 10x export by PyTables; Parse runs by Parse's own scanpy recipe; looms by anndata with loompy (the pySCENIC tutorial's recipe for SCope looms); anndata's `read_csv`, `read_text` and `read_hdf`; a pandas 1.5 pycisTopic pickle read back there; mudata (a file it writes read as it reads it; ours read by it); Visium by squidpy, Visium HD by scanpy with pandas and pyarrow, its segmented cells by 10x's geopandas recipe, Xenium by 10x's scanpy recipe; scanpy's `rank_genes_groups` through h5ad to Zarr v2 and v3, Zarr to h5ad and a recompressed h5ad |
 | `test_performance.py` | Complexity guards -- what an operation costs, not how long it takes (see below); its fixtures are in `perf_fixtures.py` |
 | `test_benchmark_harness.py` | That the benchmark's measurement is trustworthy, and that each run compares with the release before it |
-| `test_release_pipeline.py` | The workflows and the Dockerfile: which jobs publish in each kind of run, which hold a write token and what they run, pinned actions and base image, no untrusted value pasted into a script, each Python leg on its own Python |
+| `test_release_pipeline.py` | The workflows and the Dockerfile: which jobs publish in each kind of run, and in which environment; a release tag on `main`, one release at a time, a timeout on every job; release notes that read as the changelog does, and Latest only for the newest release; the benchmark started after a release and its results on a branch; which jobs hold a write token and what they run, pinned actions and base image, no untrusted value pasted into a script, each Python leg on its own Python; Dependabot's config and `SECURITY.md` |
 | `test_docs_are_accurate.py` | The docs against the code: every `adata ...` line in the README, the site and the `--help` examples uses real commands and options; each command has a section in the reference; links resolve; every page has its front matter; every test file is in this table |
 | `test_subset_oracle.py` | `subset` and `split` against anndata's `adata[obs, var]`, element by element: X, every layer layout, obsm and varm of any rank and as dataframes, obsp, varp, raw; on HDF5, Zarr v2 and Zarr v3 |
 | `test_block_layout.py` | Outputs keep their source's chunks and shards and are written a whole unit at a time, and still equal anndata's own subsetting, on HDF5, Zarr v2, Zarr v3 and anndata 0.13's sharded layout under zarr 3.1, at blocks small enough to cross every boundary |
@@ -470,7 +473,8 @@ dense block is `--chunk` x n_var. The benchmark exists to keep that curve visibl
 rather than to assert a claim the code does not yet meet.
 
 Results are published to [Benchmarks](benchmarks.md) and `docs/benchmarks/<tag>.json`
-on every tag, and appended to the GitHub release notes if a release exists.
+after every release, through a pull request from the branch the benchmark
+pushes, and appended to the GitHub release notes.
 Artifacts expire; the docs page is the durable series. The "vs previous"
 column compares with the release just before, at the same tier; a run that
 is not a release compares with the newest one.

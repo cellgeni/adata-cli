@@ -178,8 +178,19 @@ The ordering operators compare numbers. For text, use `==`, `!=` or `in`. See
 ### `First dimension mismatch: input has 2000 rows, but obs has 2688 cells.`
 
 `import` checks an array's length against the axis its path implies:
-`obsm/...` against obs, `varm/...` against var, `X` and layers against both.
-The input belongs to another store, or is transposed.
+`obsm/...`, `obsp/...` and obs's columns against obs; `varm/...`, `varp/...`
+and var's columns against var; `X`, layers and `raw/X` against obs (and
+their columns against var, or raw's variables); `raw/varm/...` against raw's
+own variables. The input belongs to another store, or is transposed.
+
+### `Row count mismatch: input has 2 rows, but raw has 4 variables.`
+
+A table imported as a whole frame has a row for each of the frame's: obs's
+cells, var's features, or for `raw/var` raw's own variables, which are
+usually more than var's. So has an array imported as a column of `raw/var`,
+or of a frame elsewhere, such as one in `uns` (`... but 'uns/table' has 4
+rows.`). A column of obs or var is measured as their other entries are
+(above).
 
 ### `'obs' must hold a dataframe; writing an array there would leave a store anndata cannot read.`
 
@@ -187,6 +198,12 @@ The input belongs to another store, or is transposed.
 and `var` are dataframes, and `obsm`, `layers` or `uns` hold one element per
 key. Name the entry instead, such as `obsm/X_pca` or `uns/params`, or use
 `import dataframe` for a table. See [Commands](reference/commands.md#import).
+
+### `'variance_explained' is outside the AnnData layout, whose top level holds only X, obs, var, obsm, varm, obsp, varp, layers, uns and raw`
+
+anndata hands every element at a store's top level to `AnnData()`, so it
+cannot read a store holding one it does not know. Put the element in `uns`,
+such as `uns/variance_explained`, which holds anything.
 
 ### `Cannot subset obsm/ragged: it is a group encoded as awkward-array, which subset cannot narrow.`
 
@@ -198,6 +215,25 @@ written. Drop the element from a copy first, or subset it with anndata.
 
 `subset` with no selection would copy the store. Use `convert` to copy, or add
 a selection.
+
+### `obj.pkl: the pickle ..., which a pycisTopic object's never does, so it is not read.`
+
+The pickle names, calls or holds something a pycisTopic object's pickle
+never does: a function outside what such an object holds, an array, matrix
+or table that is not well formed, or a length (of a `range`, an index, an
+empty array) longer than the file itself. Nothing in it was run, and
+nothing was written. A pickle that pycisTopic saved is not refused; if
+yours was, please
+[report it](https://github.com/cellgeni/adata-cli/issues) with the message.
+
+### `obj.pkl: path_to_fragments names the sample 's/1', which an h5ad or Zarr store cannot hold as a key: ...`
+
+Each sample's fragment file is written under the sample's name, and HDF5
+and Zarr read `/` in a name as a path. A column label like that is renamed
+with a warning, but a sample is not: cell_data's `sample_id` and the cell
+names would no longer match the renamed key. Rename the sample in pycisTopic
+(in `path_to_fragments`, and in `sample_id` and the cell names to keep them
+matching), save the object again, and convert that.
 
 ## Visium and Xenium
 

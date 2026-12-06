@@ -57,7 +57,7 @@ from adata.elements.write import (
 from adata.formats import pickled
 from adata.storage import COMPRESSIONS, create_dataset, is_zarr_group, open_store, with_compression
 from adata.util.markup import literal
-from adata.util.names import claim, count_duplicates, make_index_unique, sanitize_label
+from adata.util.names import claim, count_duplicates, make_index_unique, sanitize_label, storable
 
 EXTENSIONS = (".pkl", ".pickle", ".pkl.gz", ".pickle.gz")
 
@@ -220,20 +220,70 @@ def _is_sparse(value: Any) -> bool:
     return sp.issparse(value)
 
 
-def _names(values: Any) -> List[str]:
-    return [str(v) for v in list(values)]
+#: What a name may be: text, or a number written as text.
+_NAMES = (str, bytes, int, float, np.generic, type(None))
+
+
+def _names(values: Any, what: str, name: str) -> List[str]:
+    """Names as text. Each must be text or a number: anything else may
+    share its parts with itself many times over (a tuple of the same tuple
+    at each level) and spell out as text far longer than it is held."""
+    listed = list(values)
+    for value in listed:
+        if not isinstance(value, _NAMES):
+            raise ValueError(f"{name}: its {what} holds a {type(value).__name__}, not a name.")
+    return [str(v) for v in listed]
+
+
+def _count(values: Any, what: str, name: str) -> int:
+    """How many names `values` holds, counted without listing them: they
+    are compared with the matrix before anything is made of them. Only a
+    sequence of names lists as many as it counts: a frame's length is its
+    rows, but listing it gives its columns."""
+    import pandas as pd
+
+    if isinstance(values, (list, tuple, range, pd.Index, pd.Series)) or (
+        isinstance(values, np.ndarray) and values.ndim == 1
+    ):
+        return len(values)
+    raise ValueError(f"{name}: its {what} is a {type(values).__name__}, not a list of names.")
+
+
+def _check_samples(fragments: Any, name: str) -> None:
+    """`path_to_fragments`' samples, as keys a store can hold. A sample
+    holding `/`, or empty, is refused rather than renamed: cell_data's
+    `sample_id` and every cell name's suffix name it as it is, and a
+    renamed key would no longer match them."""
+    if not isinstance(fragments, dict):
+        return
+    seen = set()
+    for sample, path in fragments.items():
+        key = str(sample)
+        if not isinstance(path, (str, bytes)):
+            raise ValueError(f"{name}: path_to_fragments gives the sample {key!r} a {type(path).__name__}, not a path.")
+        if storable(key) != key:
+            raise ValueError(
+                f"{name}: path_to_fragments names the sample {key!r}, which an h5ad or Zarr "
+                "store cannot hold as a key: '/' separates its paths, and it has no empty names."
+            )
+        if key in seen:
+            raise ValueError(f"{name}: path_to_fragments names the sample {key!r} twice.")
+        seen.add(key)
 
 
 def _ordered(frame: Any, names: List[str], axis: str, what: str, warnings: List[str]) -> Any:
     """`frame` with its rows (or, `axis="columns"`, columns) in `names` order."""
-    labels = frame.index if axis == "index" else frame.columns
-    if [str(v) for v in labels] == names:
+    from adata.formats.pandas_frame import label_text
+
+    labels = [label_text(v, f"A row of {what}" if axis == "index" else f"A column of {what}")
+              for v in (frame.index if axis == "index" else frame.columns)]
+    if labels == names:
         return frame
     frame = frame.copy()
     if axis == "index":
-        frame.index = [str(v) for v in frame.index]
+        frame.index = labels
     else:
-        frame.columns = [str(v) for v in frame.columns]
+        frame.columns = labels
     missing = len(set(names) - set(frame.index if axis == "index" else frame.columns))
     if missing:
         warnings.append(f"{what} lacks {missing:,} of the names; they are missing values.")
@@ -244,12 +294,15 @@ def _plan_object(obj: Any, name: str, warnings: List[str]) -> _Import:
     matrix = getattr(obj, "fragment_matrix", None)
     if not _is_sparse(matrix):
         raise ValueError(f"{name}: its CistopicObject holds no sparse fragment_matrix.")
-    cells, regions = _names(obj.cell_names), _names(obj.region_names)
-    if matrix.shape != (len(regions), len(cells)):
+    n_regions = _count(getattr(obj, "region_names", None), "region_names", name)
+    n_cells = _count(getattr(obj, "cell_names", None), "cell_names", name)
+    if matrix.shape != (n_regions, n_cells):
         raise ValueError(
             f"{name}: fragment_matrix is {matrix.shape[0]:,} x {matrix.shape[1]:,}, but "
-            f"the object names {len(regions):,} regions and {len(cells):,} cells."
+            f"the object names {n_regions:,} regions and {n_cells:,} cells."
         )
+    _check_samples(getattr(obj, "path_to_fragments", None), name)
+    cells, regions = _names(obj.cell_names, "cell_names", name), _names(obj.region_names, "region_names", name)
     detail = _Import("CistopicObject", obj, len(cells), len(regions), cells, regions)
     if _is_frame(getattr(obj, "cell_data", None)):
         detail.cell_data = _ordered(obj.cell_data, cells, "index", "cell_data", warnings)
@@ -261,7 +314,7 @@ def _plan_object(obj: Any, name: str, warnings: List[str]) -> _Import:
     if isinstance(model, pickled.PycistopicObject):
         cell_topic = getattr(model, "cell_topic", None)
         if _is_frame(cell_topic):
-            detail.topics = _names(cell_topic.index)
+            detail.topics = _names(cell_topic.index, "model's topics", name)
             frame = _ordered(cell_topic, cells, "columns", "cell_topic", warnings)
             detail.arrays.append(("obsm", claim("X_topic", taken), frame.to_numpy().T))
             harmony = getattr(model, "cell_topic_harmony", None)
@@ -296,13 +349,15 @@ def _plan_object(obj: Any, name: str, warnings: List[str]) -> _Import:
 
 def _plan_imputed(obj: Any, name: str) -> _Import:
     matrix = getattr(obj, "mtx", None)
-    features, cells = _names(obj.feature_names), _names(obj.cell_names)
-    if matrix is None or tuple(matrix.shape) != (len(features), len(cells)):
+    n_features = _count(getattr(obj, "feature_names", None), "feature_names", name)
+    n_cells = _count(getattr(obj, "cell_names", None), "cell_names", name)
+    if matrix is None or tuple(matrix.shape) != (n_features, n_cells):
         shape = "nothing" if matrix is None else f"{matrix.shape[0]:,} x {matrix.shape[1]:,}"
         raise ValueError(
-            f"{name}: its matrix is {shape}, but it names {len(features):,} features "
-            f"and {len(cells):,} cells."
+            f"{name}: its matrix is {shape}, but it names {n_features:,} features "
+            f"and {n_cells:,} cells."
         )
+    features, cells = _names(obj.feature_names, "feature_names", name), _names(obj.cell_names, "cell_names", name)
     if not _is_sparse(matrix):
         if not isinstance(matrix, np.ndarray) or matrix.ndim != 2:
             raise ValueError(f"{name}: its matrix is a {type(matrix).__name__}, not an array.")
