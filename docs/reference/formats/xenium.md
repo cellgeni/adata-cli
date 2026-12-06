@@ -33,9 +33,11 @@ unpacked, planning reads only the archive's list of members, so a refusal
 unpacks nothing; while the output is written, the three tables above are
 copied out of it, by name, into a temporary folder beside the output
 (`.adata-xenium-*`), removed when the write ends, whether it succeeds or
-fails. The free-space check counts them. A table found wanting only once
-unpacked (a clusters table with no `Cluster` column) stops the write, and
-nothing is left. A cell an
+fails. The free-space check counts them, whether the bundle is named by its
+folder or by its `cell_feature_matrix.h5`. A table found wanting only once
+unpacked (a clusters table with no `Cluster` column) stops the write: the
+unpacked tables and the partial output are removed, as after any failed
+write. A cell an
 analysis table lacks is left empty (no cluster, NaN), with a warning
 giving the count.
 

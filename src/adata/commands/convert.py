@@ -101,7 +101,8 @@ def convert_store(
     # ordinary error.
     if plan.outputs and dst_format != "10x-mtx":
         check_free_space(
-            plan.outputs[0], lambda: _source_bytes(file, plan), check=space_check
+            plan.outputs[0], lambda: _source_bytes(file, plan, options.raw),
+            check=space_check,
         )
 
     console.print(f"[cyan]Converting[/] {literal(str(file))}: {literal(plan.summary)}")
@@ -116,21 +117,46 @@ def convert_store(
     return plan.outputs
 
 
-def _source_bytes(file: Path, plan: ConversionPlan) -> int:
+def _source_bytes(file: Path, plan: ConversionPlan, raw: Optional[Path] = None) -> int:
     """About as much as the outputs will hold: what the conversion reads.
 
-    A file or a Zarr store is measured whole. A folder of outputs (Space
-    Ranger's outs/, a Xenium bundle, an MTX or Parse folder) also holds
-    images, BAMs and matrices the conversion never reads, so only the files
-    its plan names are measured: the matrix and the tables beside it, which
-    `write` reads. A converter that unpacks files beside the output while it
-    writes (Xenium's analysis.tar.gz) counts them as `unpacked_bytes` in its
-    plan's detail.
+    A Zarr store is measured whole, a file that is a link counted as the
+    file it points at: datalad, git-annex and DVC keep every file of a
+    store as one. A folder of outputs (Space Ranger's outs/, a Xenium
+    bundle, an MTX or Parse folder) also holds images, BAMs and matrices
+    the conversion never reads, so only the files its plan names are
+    measured: the matrix and the tables beside it, which `write` reads. So
+    are they beside a file source, a Visium or Xenium matrix named on its
+    own. A converter that unpacks files beside the output while it writes
+    (Xenium's analysis.tar.gz) counts them as `unpacked_bytes` in its plan's
+    detail. CellBender's --raw is left out: the output takes only the
+    cells' rows of a matrix of every droplet.
     """
-    if file.is_file() or is_zarr_path(file):
-        return disk_size(file)
-    named = sum(disk_size(path) for path in _named_files(plan.detail))
-    return named + int(getattr(plan.detail, "unpacked_bytes", 0) or 0)
+    if is_zarr_path(file):
+        return _bytes_through_links(file)
+    named = _named_files(plan.detail) + ([file] if file.is_file() else [])
+    left_out = {os.path.realpath(raw)} if raw is not None else set()
+    counted: Set[str] = set()
+    total = 0
+    for path in named:
+        real = os.path.realpath(path)
+        if real not in counted and real not in left_out:
+            counted.add(real)
+            total += disk_size(path)
+    return total + int(getattr(plan.detail, "unpacked_bytes", 0) or 0)
+
+
+def _bytes_through_links(store: Path) -> int:
+    """The bytes a store's files hold, a link counted as what it points at
+    (and a link to a folder not gone into)."""
+    total = 0
+    for folder, _, names in os.walk(store):
+        for name in names:
+            try:
+                total += os.stat(os.path.join(folder, name)).st_size
+            except OSError:  # a link to nothing
+                pass
+    return total
 
 
 def _named_files(detail: Any) -> List[Path]:

@@ -537,13 +537,15 @@ that (see [Writing outputs](#writing-outputs)).
 A Zarr store is copied as its files, and a file that is a link is copied as
 zarr reads it. datalad, git-annex and DVC keep every file of a store as a
 link into an object store outside it, so a link that is one of the files
-zarr reads, a node's metadata or an array's chunk, is copied as the file it
-points at. Any other link is copied as the link it is: what it points at,
-anywhere on the disk, never becomes a file of the copy. A store holding a
-link to a folder, which a copy does not follow since it can lead out of the
-store, is refused, and so is one holding a link to nothing where zarr reads
-a file (a git-annex file whose content was never fetched), which zarr would
-read as a chunk of fill values.
+zarr reads, a node's metadata or a chunk of an array, by the key the
+array's metadata gives a chunk of its grid, is copied as the file it points
+at. Any other link is copied as the link it is, whatever it is named: what
+it points at, anywhere on the disk, never becomes a file of the copy. A
+store holding a link to a folder, which a copy does not follow since it can
+lead out of the store, is refused, and so is one holding a link to nothing
+where zarr reads a file (a git-annex file whose content was never fetched),
+which zarr would read as a chunk of fill values. See [Links in a
+store](spec-zarr.md#links-in-a-store).
 
 ```bash
 adata import dataframe data.h5ad obs cells.csv --inplace -i cell_id
@@ -633,7 +635,7 @@ input, under any name that reaches it: a symlink, `..`, a hard link, or a
 change of case on a case-insensitive filesystem (macOS, Windows). Every
 input counts, a second one such as `convert`'s `--raw` as much as the
 first, and no output, a `--to 10x-mtx` folder included, may lie inside a
-Zarr input. A store
+Zarr input, through a link among its folders as much as by name. A store
 output (`-o` on `subset`, `recast`, `concat`, `import`, and `create`'s path)
 may replace an existing store (or an empty folder), but not a folder that is
 not a Zarr store or a file that is not HDF5: `-o results/`, as if it were
@@ -679,11 +681,15 @@ estimate follows the source's size on disk: the fraction a `subset` or
 gain (a wider dtype, a densified matrix), the inputs together for `concat`,
 the store plus the file for `import`, the input file or store for `convert`.
 A folder input to `convert` (Space Ranger's `outs/`, a Xenium bundle, an MTX
-folder, a Parse run) is measured by the files the conversion reads, its
-matrix and the tables beside it, not the images and BAMs the output never
-carries, and a Xenium `analysis.tar.gz` by its tables as they are unpacked
-beside the output while it is written. It is an estimate, and a quota can
-be smaller than the free space it sees, so `--no-space-check` skips it.
+folder, a Parse run), or a Visium or Xenium matrix named on its own, is
+measured by the files the conversion reads, its matrix and the tables beside
+it, not the images and BAMs the output never carries, and a Xenium
+`analysis.tar.gz` by its tables as they are unpacked beside the output while
+it is written. A Zarr store whose files are links (datalad, git-annex, DVC)
+is measured by the files they point at. CellBender's `--raw` is not counted:
+the output takes only the cells' rows of a matrix of every droplet. It is
+an estimate, and a quota can be smaller than the free space it sees, so
+`--no-space-check` skips it.
 
 **`--chunk` is at least 1** wherever it appears. A zero or negative value is
 a usage error (exit 2), where it used to write an all-zero dense matrix.

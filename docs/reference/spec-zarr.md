@@ -444,14 +444,27 @@ into an object store outside it. This tool reads them through the same
 way, in every command that reads elements.
 
 `import` copies a Zarr store as its files, and there a link is copied as
-zarr would read it: one that is a file zarr reads (a node's `.zarray`,
-`.zgroup`, `.zattrs`, `.zmetadata` or `zarr.json`, or an array's chunk) is
-copied as the file it points at; any other link is copied as the link it
-is, so a file outside the store never becomes part of the copy. A link to a
-folder is refused, since following one can lead out of the store (a link to
-`/` would copy the disk), as is a link to nothing, or to anything but a
-regular file, where zarr reads a file: zarr reads a missing chunk as fill
-values. Nothing walks every chunk when a store is opened.
+zarr would read it. A link that is a file zarr reads is copied as the file
+it points at:
+
+- the metadata naming a node, `.zarray`, `.zgroup` or `zarr.json`, a v2
+  node's `.zattrs`, and a v2 group's `.zmetadata`;
+- a chunk of an array, under the key the array's chunk key encoding gives
+  a chunk of its grid: v2's `0.0`, or `0/0` with `dimension_separator: /`,
+  and `0` for a 0-d array; v3's `c/0/0`, `c.0.0` with the `.` separator, `c`
+  for a 0-d array, or v2's keys under the `v2` encoding.
+
+Any other link is copied as the link it is, whatever it is named, so a file
+outside the store never becomes part of the copy: a key past an array's
+grid, of another rank or another encoding, or `.zattrs` in a folder that is
+no node. A link among an array's chunks, in an array whose metadata names a
+chunk grid or key encoding zarr does not have, is refused rather than
+guessed at. A link to a folder is refused, since following one can lead out
+of the store (a link to `/` would copy the disk), as is a link to nothing,
+or to anything but a regular file, where zarr reads a file: zarr reads a
+missing chunk as fill values. Nothing walks every chunk when a store is
+opened, and the copy looks through links only: the rest is copied from what
+each folder's listing says.
 
 ## Sources
 

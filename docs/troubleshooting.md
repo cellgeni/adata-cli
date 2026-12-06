@@ -345,6 +345,13 @@ chunk as fill values, so a copy would carry zeros where the data should be.
 Fetch it first (`datalad get data.zarr`, `git annex get data.zarr`, `dvc
 pull`).
 
+### `'data.zarr' is refused: X/c/0/0 is a link where the array X keeps its chunks, and its metadata does not say which files those are`
+
+The array's metadata names a chunk grid or a chunk key encoding zarr does
+not have, so which of its files are chunks, to be copied as the files they
+point at, cannot be told. zarr cannot read that array either; fix its
+`zarr.json` (or `.zarray`) where it came from.
+
 ### anndata cannot open a Zarr store `adata` wrote
 
 A Zarr store written from an input that is not Zarr is v3, which anndata

@@ -301,6 +301,23 @@ def test_the_free_space_check_counts_the_tables_an_archive_unpacks(tmp_path, mon
     np.testing.assert_allclose(adata.obsm["X_umap"], truth.umap)
 
 
+def test_a_bundle_named_by_its_matrix_is_measured_as_a_whole(tmp_path):
+    """F168, F169: a Xenium bundle named by its cell_feature_matrix.h5, as
+    `--from xenium` takes it, was measured as that file alone: its cell
+    table, its archive and the tables unpacked from it went uncounted."""
+    from adata.commands.convert import _source_bytes
+    from adata.conversion.base import Options
+    from adata.conversion.xenium import XeniumImport
+
+    truth = write_xenium_bundle(tmp_path / "xenium")
+    _packed(truth)
+    out = tmp_path / "out.h5ad"
+    matrix = truth.bundle / "cell_feature_matrix.h5"
+    whole = _source_bytes(truth.bundle, XeniumImport().plan(truth.bundle, out, "xenium", "h5ad", Options()))
+    named = _source_bytes(matrix, XeniumImport().plan(matrix, out, "xenium", "h5ad", Options()))
+    assert named == whole > matrix.stat().st_size
+
+
 def test_feature_type_keeps_the_cells_and_their_positions(tmp_path):
     truth = write_xenium_bundle(tmp_path / "xenium")
     _ok(truth.bundle, "-o", tmp_path / "out.h5ad", "--feature-type", "Gene Expression")

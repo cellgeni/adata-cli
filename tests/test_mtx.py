@@ -574,6 +574,37 @@ def test_a_folder_output_inside_the_zarr_input_is_refused(cr3, tmp_path, version
 
 
 @pytest.mark.parametrize(
+    "target,args",
+    [
+        ("mtx", ["--to", "10x-mtx", "--force"]),
+        ("out.h5ad", []),
+        ("_index", ["--to", "h5ad", "--overwrite"]),
+    ],
+    ids=["mtx-folder", "h5ad", "over-one-of-its-arrays"],
+)
+def test_an_output_through_a_link_into_the_zarr_input_is_refused(cr3, tmp_path, target, args):
+    """F173: the check compared the folders an output is written into with
+    the store by name only, so through a link into the store -- `link`
+    pointing at in.zarr/var -- `-o link/mtx` wrote into it, and `-o
+    link/_index --overwrite` replaced one of the store's own arrays with a
+    whole store, exit 0. Those folders are judged as the filesystem
+    resolves them."""
+    store = tmp_path / "in.zarr"
+    _ok(cr3, "-o", store, "--zarr-format", "2")
+    before = sorted(p.relative_to(store).as_posix() for p in store.rglob("*"))
+    link = tmp_path / "link"
+    link.symlink_to(store / "var", target_is_directory=True)
+
+    result = _convert(store, "-o", link / target, *args)
+    assert result.exit_code == 1, _out(result)
+    assert "Output path is the input" in _out(result)
+    assert sorted(p.relative_to(store).as_posix() for p in store.rglob("*")) == before
+    adata = _read(store)
+    assert np.array_equal(adata.X.toarray(), _counts())
+    assert list(adata.var_names) == IDS
+
+
+@pytest.mark.parametrize(
     "args,message",
     [
         (["--compression", "lzf"], "gzipped or not"),

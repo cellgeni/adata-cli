@@ -1005,6 +1005,50 @@ def test_a_dataset_of_references_in_chunks_too_large_to_read_is_refused(temp_dir
         open_store(path, "r", require_anndata=False)
 
 
+@pytest.mark.parametrize("layout", ["many-chunks", "many-references", "contiguous"])
+def test_a_dataset_of_more_references_than_the_guard_follows_is_refused(temp_dir, layout, monkeypatch):
+    """F171: what the guard read grew with what a file held: a 16 MB file
+    of a million one-reference chunks took it 14 s and 94 MB, on every
+    open, `ls` included. A dataset of references in more chunks, or
+    holding more references, than it follows is refused from its layout
+    and its index alone, before any is read. The limits, 65,536 chunks and
+    16,777,216 references, are made small here."""
+    import h5py
+
+    import adata.storage as storage
+
+    monkeypatch.setattr(storage, "REFERENCE_CHUNKS" if layout == "many-chunks" else "REFERENCE_LIMIT", 100)
+    path = temp_dir / "refs.h5"
+    with h5py.File(path, "w") as f:
+        target = f.create_dataset("target", data=np.arange(3))
+        chunks = {"many-chunks": (1,), "many-references": (500,), "contiguous": None}[layout]
+        refs = f.create_dataset("refs", shape=(1000,), dtype=h5py.ref_dtype, chunks=chunks)
+        refs[...] = np.full(1000, target.ref, dtype=h5py.ref_dtype)
+    message = (
+        "/refs is a dataset of object references in 1,000 chunks, more than the 100"
+        if layout == "many-chunks"
+        else "/refs holds 1,000 object references, more than the 100"
+    )
+    with pytest.raises(storage.ExternalDataError, match=message):
+        open_store(path, "r", require_anndata=False)
+
+
+def test_a_dataset_of_references_in_more_chunks_than_the_guard_follows_is_refused_at_once(temp_dir):
+    """F171, at the real limit: 70,000 written chunks of one reference each
+    are refused from the index's count, not read."""
+    import h5py
+
+    from adata.storage import ExternalDataError
+
+    path = temp_dir / "refs.h5"
+    with h5py.File(path, "w") as f:
+        target = f.create_dataset("target", data=np.arange(3))
+        refs = f.create_dataset("refs", shape=(70_000,), dtype=h5py.ref_dtype, chunks=(1,))
+        refs[...] = np.full(70_000, target.ref, dtype=h5py.ref_dtype)
+    with pytest.raises(ExternalDataError, match="in 70,000 chunks, more than the 65,536 adata follows"):
+        open_store(path, "r", require_anndata=False)
+
+
 @pytest.mark.perf
 def test_ls_of_a_file_claiming_millions_of_references_adds_no_memory(temp_dir):
     """F171, as the audit measured it: `adata ls` of a file of a few
@@ -1183,6 +1227,114 @@ def test_convert_reads_a_chunk_through_its_link_as_anndata_does(temp_dir):
     assert result.exit_code == 0, _cli_out(result)
     np.testing.assert_array_equal(ad.read_h5ad(out).X, ad.read_zarr(src).X)
     np.testing.assert_array_equal(ad.read_h5ad(out).X, obj.X)
+
+
+@pytest.mark.parametrize(
+    "version,name",
+    [
+        (2, "X/9.9"),
+        (2, "X/0.0.0"),
+        (2, "X/0/0"),
+        (2, "X/.zmetadata"),
+        (2, "uns/junk/.zattrs"),
+        (3, "X/c/9/9"),
+        (3, "X/0.0"),
+        (3, "uns/.zattrs"),
+    ],
+    ids=[
+        "past-the-grid", "another-rank", "another-separator", "an-index-in-an-array",
+        "attributes-of-no-node", "v3-past-the-grid", "v3-another-encoding", "v3-v2-attributes",
+    ],
+)
+def test_a_link_named_like_a_file_zarr_reads_elsewhere_stays_a_link(temp_dir, version, name):
+    """F172: the copy judged a link by its name alone, so one named like a
+    chunk or like a node's metadata where zarr reads no such file -- a key
+    past the chunk grid, of another rank or key encoding, an index in an
+    array, attributes of a folder that is no node -- still came out as a
+    regular file holding a private file's bytes. Only the files zarr reads
+    are read through: those an array's chunk key encoding names inside its
+    grid, and the metadata its nodes keep."""
+    ad = pytest.importorskip("anndata")
+    src = temp_dir / "in.zarr"
+    obj = _zarr_written_by_anndata(src, version)
+    # JSON, as a private file worth taking can be: a metadata file that is
+    # not is refused by the codec check, and zarr stops on it when it looks
+    # into a folder.
+    secret = temp_dir / "credentials.json"
+    secret.write_text('{"token": "SECRET-OUTSIDE-THE-STORE"}')
+    link = src / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(secret)
+
+    out = temp_dir / "out.zarr"
+    result = _import_dict(src, out, temp_dir)
+    assert result.exit_code == 0, _cli_out(result)
+    assert (out / name).is_symlink()
+    copied = [p for p in out.rglob("*") if p.is_file() and not p.is_symlink()]
+    assert not [p for p in copied if b"SECRET" in p.read_bytes()]
+    np.testing.assert_array_equal(ad.read_zarr(out).X, obj.X)
+
+
+@pytest.mark.parametrize(
+    "version,encoding",
+    [
+        (2, {"name": "v2", "separator": "."}),
+        (2, {"name": "v2", "separator": "/"}),
+        (3, {"name": "default", "separator": "/"}),
+        (3, {"name": "default", "separator": "."}),
+        (3, {"name": "v2", "separator": "."}),
+    ],
+    ids=["v2-dot", "v2-slash", "v3-default", "v3-default-dot", "v3-v2"],
+)
+def test_chunks_linked_out_are_read_through_in_every_key_encoding(temp_dir, version, encoding):
+    """F172, what stays: whichever chunk key encoding an array uses, each
+    of its chunks kept as a link -- 0-d arrays' too -- is copied as the
+    file it points at, and zarr reads the copy as it reads the store."""
+    data = np.arange(12, dtype="f4").reshape(4, 3)
+    src = temp_dir / "in.zarr"
+    root = zarr.open_group(str(src), mode="w", zarr_format=version)
+    root.create_array("a", shape=(4, 3), chunks=(2, 2), dtype="f4", chunk_key_encoding=encoding)[:] = data
+    root.create_array("s", shape=(), dtype="f4", chunk_key_encoding=encoding)[...] = 7.0
+    objects = temp_dir / "objects"
+    objects.mkdir()
+    for i, file in enumerate(sorted(p for p in src.rglob("*") if p.is_file())):
+        kept = objects / f"key{i}"
+        file.rename(kept)
+        file.symlink_to(kept)
+
+    out = temp_dir / "out.zarr"
+    copy_path(src, out)
+    assert not [p for p in out.rglob("*") if p.is_symlink()]
+    copy = zarr.open_group(str(out), mode="r")
+    np.testing.assert_array_equal(copy["a"][:], data)
+    assert copy["s"][...] == 7.0
+
+
+def test_a_link_among_an_array_s_chunks_is_refused_when_its_keys_cannot_be_told(temp_dir):
+    """F172: which files of an array are its chunks comes from its
+    metadata. A link among them, in an array whose metadata names a chunk
+    key encoding zarr does not have, is refused rather than guessed at:
+    kept as a link it could leave the copy reading fill values, and read
+    through it could carry a file that is no chunk."""
+    import json
+
+    from adata.storage import ZarrLinkError
+
+    src = temp_dir / "in.zarr"
+    _zarr_written_by_anndata(src, 3)
+    metadata = src / "X" / "zarr.json"
+    document = json.loads(metadata.read_text())
+    document["chunk_key_encoding"] = {"name": "made-up"}
+    metadata.write_text(json.dumps(document))
+    chunk = next(p for p in (src / "X").rglob("*") if p.is_file() and p.name != "zarr.json")
+    kept = temp_dir / "kept"
+    chunk.rename(kept)
+    chunk.symlink_to(kept)
+
+    out = temp_dir / "out.zarr"
+    with pytest.raises(ZarrLinkError, match="X keeps its chunks, and its metadata does not say which files those are"):
+        copy_path(src, out)
+    assert not out.exists()
 
 
 def test_the_hdf5_files_of_a_folder_are_checked_through_linked_folders(temp_dir):

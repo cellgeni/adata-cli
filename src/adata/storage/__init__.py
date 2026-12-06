@@ -357,6 +357,12 @@ def _dataset_id_outside(dsid: Any) -> Optional[str]:
 #: since reading any part of a chunk decompresses all of it.
 REFERENCE_BLOCK = 1 << 20
 
+#: The most object references, and chunks of them, the guard follows in one
+#: dataset: what it reads stays within seconds whatever a file claims.
+#: anndata writes no dataset of references at all.
+REFERENCE_LIMIT = 1 << 24
+REFERENCE_CHUNKS = 1 << 16
+
 #: Why an input reading data from another file is refused.
 _OUTSIDE = "adata reads only data held in the file itself"
 
@@ -412,14 +418,9 @@ def _object_problem(oid: Any, within: Optional[str]) -> tuple:
             return f"{reason}. {_OUTSIDE}", False
         kind = _reference_kind(oid.get_type())
         if kind == "object":
-            plist = oid.get_create_plist()
-            chunk = plist.get_chunk() if plist.get_layout() == h5py.h5d.CHUNKED else ()
-            if chunk and _prod(chunk) > REFERENCE_BLOCK:
-                return (
-                    f"is a dataset of object references in chunks of {_prod(chunk):,}, "
-                    f"more than the {REFERENCE_BLOCK:,} adata reads at once to follow them",
-                    False,
-                )
+            reason = _too_many_references(oid)
+            if reason:
+                return reason, False
             follow = True
         elif kind is not None:
             return (
@@ -440,6 +441,35 @@ def _object_problem(oid: Any, within: Optional[str]) -> tuple:
                 False,
             )
     return None, follow
+
+
+def _too_many_references(dsid: Any) -> Optional[str]:
+    """Why a dataset of object references holds more than the guard follows,
+    or None: judged from its layout and its index alone, before anything of
+    it is read."""
+    plist = dsid.get_create_plist()
+    if plist.get_layout() == h5py.h5d.CHUNKED:
+        chunk = _prod(plist.get_chunk())
+        if chunk > REFERENCE_BLOCK:
+            return (
+                f"is a dataset of object references in chunks of {chunk:,}, more "
+                f"than the {REFERENCE_BLOCK:,} adata reads at once to follow them"
+            )
+        written = dsid.get_num_chunks()
+        if written > REFERENCE_CHUNKS:
+            return (
+                f"is a dataset of object references in {written:,} chunks, more "
+                f"than the {REFERENCE_CHUNKS:,} adata follows"
+            )
+        stored = written * chunk
+    else:
+        stored = _prod(dsid.shape) if dsid.get_storage_size() else 0
+    if stored > REFERENCE_LIMIT:
+        return (
+            f"holds {stored:,} object references, more than the "
+            f"{REFERENCE_LIMIT:,} adata follows"
+        )
+    return None
 
 
 def _tiles(shape: Sequence[int], budget: int) -> Iterator[tuple]:
@@ -656,7 +686,13 @@ HDF5_SUFFIXES = (".h5", ".hdf5", ".h5ad", ".h5mu", ".loom")
 
 def check_hdf5_inputs(path: Path) -> None:
     """`check_hdf5_file` for a source that is not opened through
-    `open_store`: an HDF5 file, or the HDF5 files in a folder of outputs."""
+    `open_store`: an HDF5 file, or the HDF5 files in a folder of outputs.
+
+    Run before anything opens the source to tell its format. A source, or
+    a file of a folder where an HDF5 file is looked for, that is no regular
+    file (a pipe, a socket, a device, or a link to one) is refused: opening
+    it to look inside can wait for ever.
+    """
     import os
 
     path = Path(path)
@@ -672,15 +708,29 @@ def check_hdf5_inputs(path: Path) -> None:
                 subfolders[:] = []
                 continue
             seen.add(real)
-            files.extend(
-                Path(folder, n) for n in sorted(names)
-                if Path(n).suffix in HDF5_SUFFIXES and Path(folder, n).is_file()
-            )
+            for name in sorted(names):
+                file = Path(folder, name)
+                if Path(name).suffix not in HDF5_SUFFIXES:
+                    continue
+                if file.is_file():
+                    files.append(file)
+                elif file.exists():
+                    _refuse_special(file)
+    elif path.exists() and not path.is_dir():
+        _refuse_special(path)
     else:
         return
     for file in files:
         if h5py.is_hdf5(file):
             check_hdf5_file(file)
+
+
+def _refuse_special(path: Path) -> None:
+    raise ValueError(
+        f"'{path}' is not a regular file (a pipe, a socket or a device): adata "
+        "reads stores from files, and opening this one to look inside could "
+        "wait for ever."
+    )
 
 
 class ZarrCodecError(ValueError):
@@ -2313,9 +2363,8 @@ class ZarrLinkError(ValueError):
 #: The files zarr reads from a node's folder besides an array's chunks.
 _ZARR_NODE_FILES = ZARR_METADATA_FILES | {".zattrs"}
 
-#: A chunk's path below its array's folder, in any of zarr's chunk key
-#: encodings: `0.0`, `0/0`, `c/0/0` and `c.0.0`; `0` and `c` for a 0-d array.
-_CHUNK_KEY = re.compile(r"(?:c|[0-9]+)(?:[./][0-9]+)*")
+#: An index in a chunk key, as zarr writes one: no sign, no leading zero.
+_KEY_INDEX = re.compile(r"0|[1-9][0-9]*")
 
 
 def _is_array_folder(folder: Path) -> bool:
@@ -2335,6 +2384,83 @@ def _is_array_folder(folder: Path) -> bool:
     return isinstance(document, dict) and document.get("node_type") == "array"
 
 
+def _is_group_folder(folder: Path) -> bool:
+    """Does zarr open `folder` as a group: a v2 `.zgroup`, or a v3
+    `zarr.json` saying so?"""
+    import json
+
+    if (folder / ".zgroup").is_file():
+        return True
+    metadata = folder / "zarr.json"
+    if not metadata.is_file():
+        return False
+    try:
+        document = json.loads(metadata.read_bytes())
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(document, dict) and document.get("node_type") == "group"
+
+
+def _chunk_keys(folder: Path) -> Any:
+    """Which paths below an array's folder zarr reads as its chunks: a
+    test of a path relative to the folder, true for the key the array's
+    chunk key encoding gives each chunk of its grid, and nothing else.
+
+    A v2 array joins a chunk's indices with its `dimension_separator` (`.`
+    unless it says `/`), `0` for a 0-d array; a v3 array's `default`
+    encoding writes `c` and each index after its separator (`/` unless it
+    says `.`), and its `v2` encoding writes v2's keys. Metadata this cannot
+    read for that raises ValueError, saying what.
+    """
+    import json
+
+    v2 = folder / ".zarray"
+    if v2.is_file():
+        document = json.loads(v2.read_bytes())
+        shape, chunks = document["shape"], document["chunks"]
+        separator, prefix = document.get("dimension_separator") or ".", None
+    else:
+        document = json.loads((folder / "zarr.json").read_bytes())
+        grid = document["chunk_grid"]
+        if grid.get("name") != "regular":
+            raise ValueError(f"a {grid.get('name')!r} chunk grid")
+        shape, chunks = document["shape"], grid["configuration"]["chunk_shape"]
+        encoding = document.get("chunk_key_encoding") or {"name": "default"}
+        configuration = encoding.get("configuration") or {}
+        if encoding.get("name") == "default":
+            separator, prefix = configuration.get("separator", "/"), "c"
+        elif encoding.get("name") == "v2":
+            separator, prefix = configuration.get("separator", "."), None
+        else:
+            raise ValueError(f"the chunk key encoding {encoding.get('name')!r}")
+    if (
+        separator not in (".", "/")
+        or not isinstance(shape, list) or not isinstance(chunks, list)
+        or len(shape) != len(chunks)
+        or not all(type(n) is int and n >= 0 for n in shape)
+        or not all(type(n) is int and n > 0 for n in chunks)
+    ):
+        raise ValueError(f"shape {shape!r} in chunks {chunks!r}")
+    counts = [-(-n // c) for n, c in zip(shape, chunks)]
+
+    def is_chunk(key: str) -> bool:
+        if prefix is not None:
+            if key == prefix:
+                return not counts
+            if not key.startswith(prefix + separator):
+                return False
+            key = key[len(prefix) + 1:]
+        elif not counts:
+            return key == "0"
+        parts = key.split(separator)
+        return len(parts) == len(counts) and all(
+            _KEY_INDEX.fullmatch(part) is not None and int(part) < count
+            for part, count in zip(parts, counts)
+        )
+
+    return is_chunk
+
+
 def _same_entry(left: Path, right: Path) -> bool:
     import os
 
@@ -2345,62 +2471,101 @@ def _same_entry(left: Path, right: Path) -> bool:
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
+def _keep_link(source: str, target: Path) -> None:
+    """Make `target` the link `source` is, in a folder the copy may have
+    made read-only already, as the source's was."""
+    import os
+    import stat
+
+    pointing = os.readlink(source)
+    try:
+        os.symlink(pointing, target)
+    except PermissionError:
+        mode = target.parent.stat().st_mode
+        os.chmod(target.parent, mode | stat.S_IWUSR)
+        try:
+            os.symlink(pointing, target)
+        finally:
+            os.chmod(target.parent, stat.S_IMODE(mode))
+
+
 def _copy_zarr_files(src: Path, dst: Path) -> None:
     """Copy a Zarr store as files into `dst`, a folder made for it, as
     `shutil.copytree` does, except for links.
 
     zarr reads a store's files through links, and datalad, git-annex and
     DVC keep every file of a store as one, so a link that is a file zarr
-    reads -- a node's metadata, an array's chunk -- is copied as the file
-    it points at, as anndata would read it. Any other link is copied as the
-    link it is: it is no part of an element, and what it points at,
-    anywhere on the disk, never becomes a file of the copy. A link to a
-    folder is refused, since following one can lead out of the store (a
-    link to / would copy the disk). Where zarr reads a file, a link to
-    nothing is refused, since the copy would read as a missing chunk's fill
-    values, and so is one to anything but a regular file, which could be a
-    pipe that never ends; a file that is neither regular nor a folder is
-    refused for the same reason. Each is refused before anything in its
-    folder is copied.
+    reads is copied as the file it points at, as anndata would read it:
+    the metadata naming a node (`.zarray`, `.zgroup`, `zarr.json`), a v2
+    node's `.zattrs` and a v2 group's `.zmetadata`, and an array's chunks,
+    each by the key the array's chunk key encoding gives a chunk of its
+    grid. Any other link is copied as the link it is: it is part of no
+    element, and what it points at, anywhere on the disk, never becomes a
+    file of the copy, whatever name it has. A link where an array keeps its
+    chunks, in an array whose metadata does not say which files those are,
+    is refused. So is a link to a folder, since following one can lead out
+    of the store (a link to / would copy the disk), and, where zarr reads a
+    file, a link to nothing, since the copy would read as a missing chunk's
+    fill values, or to anything but a regular file, which could be a pipe
+    that never ends. A file that is neither regular nor a folder is refused
+    for the same reason. Each is refused before anything in its folder is
+    copied. Only links are looked through: the rest is copied as copytree
+    copies it, from what each folder's listing says.
     """
     import os
     import stat
 
     arrays: Dict[Path, Optional[Path]] = {}
-    #: The links copied as links, by the path copytree copies them from.
-    kept: set = set()
+    keys: Dict[Path, Any] = {}
+    #: Links to copy as links, once copytree has made their folders.
+    kept: List[tuple] = []
+
+    def where(path: Path) -> str:
+        return path.relative_to(src).as_posix()
+
+    def refuse(path: Path, what: str) -> ZarrLinkError:
+        return ZarrLinkError(f"'{src}' is refused: {where(path)} {what}.")
 
     def array_of(folder: Path) -> Optional[Path]:
-        """The folder of the array whose chunks `folder` holds, if any."""
+        """The folder of the array whose chunks `folder` would hold."""
         if folder not in arrays:
             if _is_array_folder(folder):
                 arrays[folder] = folder
-            elif folder == src or src not in folder.parents:
+            elif folder == src or src not in folder.parents or _is_group_folder(folder):
                 arrays[folder] = None
             else:
                 arrays[folder] = array_of(folder.parent)
         return arrays[folder]
 
     def zarr_reads(path: Path) -> bool:
-        name = path.name
-        if name in _ZARR_NODE_FILES or (
-            name.lower() in _ZARR_NODE_FILES
-            and _same_entry(path.with_name(name.lower()), path)
+        name, folder = path.name, path.parent
+        if name not in _ZARR_NODE_FILES and name.lower() in _ZARR_NODE_FILES and _same_entry(
+            folder / name.lower(), path
         ):
+            name = name.lower()  # as a case-insensitive filesystem finds it
+        if name in ZARR_METADATA_FILES - {".zmetadata"}:
             return True
-        array = array_of(path.parent)
-        return array is not None and bool(
-            _CHUNK_KEY.fullmatch(path.relative_to(array).as_posix())
-        )
-
-    def refuse(path: Path, what: str) -> ZarrLinkError:
-        return ZarrLinkError(
-            f"'{src}' is refused: {path.relative_to(src).as_posix()} {what}."
-        )
+        if name == ".zattrs":
+            return (folder / ".zarray").is_file() or (folder / ".zgroup").is_file()
+        if name == ".zmetadata":
+            return (folder / ".zgroup").is_file()
+        array = array_of(folder)
+        if array is None:
+            return False
+        if array not in keys:
+            try:
+                keys[array] = _chunk_keys(array)
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+                raise refuse(
+                    path,
+                    f"is a link where the array {where(array) if array != src else '(the root)'} "
+                    f"keeps its chunks, and its metadata does not say which files those are "
+                    f"({type(error).__name__}: {error})",
+                ) from None
+        return keys[array](path.relative_to(array).as_posix())
 
     def check(folder: str, names: List[str]) -> set:
-        # What each entry is comes with the listing; only a link is looked
-        # through, once.
+        skip = set()
         with os.scandir(folder) as entries:
             for entry in entries:
                 path = Path(entry.path)
@@ -2420,7 +2585,8 @@ def _copy_zarr_files(src: Path, dst: Path) -> None:
                         "folder it points at",
                     )
                 if not zarr_reads(path):
-                    kept.add(entry.path)
+                    skip.add(entry.name)
+                    kept.append((entry.path, dst / where(path)))
                 elif mode is None or not stat.S_ISREG(mode):
                     raise refuse(
                         path,
@@ -2428,15 +2594,11 @@ def _copy_zarr_files(src: Path, dst: Path) -> None:
                         + ("does not exist" if mode is None else "is not a regular file")
                         + ", where zarr reads a file of the store",
                     )
-        return set()
+        return skip
 
-    def copy(source: str, target: str) -> str:
-        if source in kept:
-            os.symlink(os.readlink(source), target)
-            return target
-        return shutil.copy2(source, target)
-
-    shutil.copytree(src, dst, ignore=check, copy_function=copy, dirs_exist_ok=True)
+    shutil.copytree(src, dst, ignore=check, dirs_exist_ok=True)
+    for source, target in kept:
+        _keep_link(source, target)
 
 
 def copy_path(src: Path, dst: Path) -> None:

@@ -347,14 +347,20 @@ virtual dataset mapping datasets of other files), and lets a link point
 into another file. anndata writes none of these. This tool reads only data
 held in the file itself: a store holding any of them is refused when it is
 opened, naming the element, and so is an HDF5 source of `convert` (with the
-HDF5 files of a folder source). So is an object reference to an object the
+HDF5 files of a folder source), before anything opens it to tell its format.
+A `convert` source, or a file of a folder source where an HDF5 file is
+read, that is not a regular file (a pipe, a socket, a device) is refused
+too: opening it to look inside could wait for ever. So is an object reference to an object the
 file gives no name, which no walk of its links would meet, or to no object
 at all. A dataset of references is read as the file holds it, a chunk at a
 time, as addresses, each followed once: a file of a few kilobytes can claim
 billions of unwritten references, and those read as their fill value, which
 is followed once too. A dataset whose chunks hold more than 1,048,576
 references is refused, since reading any part of a chunk decompresses all
-of it.
+of it, and so is one holding more than 16,777,216 references, or stored in
+more than 65,536 chunks, judged from its index before any is read: the
+check runs whenever a file is opened, `ls` included, and anndata writes no
+dataset of references at all.
 
 anndata 0.7 writes plain object references only, as attributes (a
 categorical's `categories`). References in any other form are refused in a
