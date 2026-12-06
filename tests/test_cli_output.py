@@ -574,38 +574,41 @@ def test_a_closed_pipe_leaves_the_results_console_working_for_the_next_run(
         assert list(f) and all(name in printed for name in f)
 
 
-def test_a_run_with_stdout_closed_still_succeeds(tmp_path):
-    """F184, from the review: flushing stdout before the run ended took it
-    for granted. Started with stdout closed (`>&-`), Python has none, and a
-    store written in full ended in a traceback and exit 1."""
-    out = tmp_path / "made.h5ad"
+@pytest.mark.parametrize("command", ["create", "export dataframe", "export dict"])
+def test_a_run_with_stdout_closed_still_succeeds(tmp_path, command):
+    """F184, from the review: started with stdout closed (`>&-`), Python has
+    no sys.stdout. Flushing it before the run ended took one for granted, so
+    a store written in full ended in a traceback and exit 1. `export ... -o
+    file` failed the same way already on `main`, with `'NoneType' object has
+    no attribute 'flush'`: the check every export makes for a reader that
+    stopped flushed stdout too, and staging then threw the finished file away."""
+    import json
+
+    source = tmp_path / "in.h5ad"
+    obs = pd.DataFrame({"n": [1, 2, 3]}, index=["c0", "c1", "c2"])
+    ad.AnnData(np.ones((3, 2), dtype="float32"), obs=obs, uns={"k": 1}).write_h5ad(source)
+    out = tmp_path / {"create": "made.h5ad", "export dataframe": "obs.csv", "export dict": "uns.json"}[command]
+    argv = {
+        "create": ["create", out, "--n-obs", "3", "--n-var", "2"],
+        "export dataframe": ["export", "dataframe", source, "obs", "-o", out],
+        "export dict": ["export", "dict", source, "uns", "-o", out],
+    }[command]
     result = subprocess.run(
         ["sh", "-c", 'exec "$@" >&-', "sh", sys.executable, "-c",
-         "from adata.cli import main; main()", "create", str(out), "--n-obs", "3", "--n-var", "2"],
+         "from adata.cli import main; main()", *map(str, argv)],
         stdin=subprocess.DEVNULL,
         capture_output=True,
         env=_clean_env(),
         timeout=120,
     )
     assert result.returncode == 0, result.stderr
-    assert b"Traceback" not in result.stderr
-    assert ad.read_h5ad(out).shape == (3, 2)
-
-
-def _messages_unread(argv) -> int:
-    """Run the CLI with stderr a pipe closed before its first message
-    (`2>&1 | head` gone), and stdout read; the exit code."""
-    proc = subprocess.Popen(
-        [sys.executable, "-c", "from adata.cli import main; main()", *map(str, argv)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=_clean_env(),
-    )
-    proc.stderr.close()  # long before its first message
-    assert proc.stdout.read() == b""
-    return proc.wait(timeout=120)
-
+    assert b"Traceback" not in result.stderr and b"Error" not in result.stderr
+    if command == "create":
+        assert ad.read_h5ad(out).shape == (3, 2)
+    elif command == "export dataframe":
+        assert pd.read_csv(out, index_col=0)["n"].tolist() == ad.read_h5ad(source).obs["n"].tolist()
+    else:
+        assert json.loads(out.read_text()) == {"k": ad.read_h5ad(source).uns["k"]}
 
 def test_a_writer_whose_messages_have_no_reader_finishes_and_says_so(tmp_path):
     """F184, from the review: Rich ended a run at the first message it could
