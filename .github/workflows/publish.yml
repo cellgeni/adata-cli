@@ -6,14 +6,22 @@ name: Publish
 #
 #   a pushed tag                            PyPI, then the image and the
 #                                           GitHub release
-#   workflow_dispatch, target testpypi      TestPyPI only, from any ref
+#   workflow_dispatch, target testpypi      TestPyPI only, from main, a
+#                                           release/* branch or a tag (the
+#                                           testpypi environment's rule)
 #   workflow_dispatch, target pypi          PyPI, then the image and the
 #                                           release; from a tag only, as
 #                                           check-version refuses a branch
 #
 # Nothing publishes unless the suite passed, and nothing reaches PyPI,
-# quay.io or the releases page unless the tag matches pyproject.toml and
-# docs/changelog.md has a section for it.
+# quay.io or the releases page unless the tag is on main, matches
+# pyproject.toml and has a section in docs/changelog.md. Once the release
+# is out, this starts the benchmark (benchmark.yml).
+#
+# Those checks catch mistakes. The gate is in the repository's settings,
+# since this file runs as the tagged commit has it: a ruleset lets only an
+# admin push a tag, and the pypi environment takes only an X.Y.Z tag and
+# waits for the maintainer's approval.
 on:
   push:
     tags: ["*"]
@@ -26,15 +34,25 @@ on:
         type: choice
         options: [testpypi, pypi]
 
-# None by default: the repository's default token can write, and a job that
-# names no permissions gets that. Each job below asks for what it uses.
+# None by default: a job that names no permissions gets the repository's
+# default token. Each job below asks for what it uses.
 permissions: {}
+
+# One run at a time, never cancelled. Two releases at once raced to move
+# quay.io's :latest and GitHub's Latest, and a release stopped part way
+# would leave a version on PyPI with no image or release page. GitHub keeps
+# one run waiting and cancels it if another arrives, so push one release tag
+# at a time.
+concurrency:
+  group: publish
+  cancel-in-progress: false
 
 jobs:
   # The tag must match the version in pyproject.toml. Nothing enforced this
   # before, and 0.3.2 was tagged against a tree declaring 0.3.1.
   check-version:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Every tag, and every dispatch to PyPI: one from a branch fails here,
     # rather than pass having published nothing.
     if: startsWith(github.ref, 'refs/tags/') || inputs.target == 'pypi'
@@ -45,6 +63,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          # main's history, for the check that the tag is on it.
+          fetch-depth: 0
           persist-credentials: false
       - name: Tag must match the declared version
         id: version
@@ -61,6 +81,22 @@ jobs:
             exit 1
           fi
           echo "version=$declared" >> "$GITHUB_OUTPUT"
+      # A release is what was reviewed and merged into main. A tag on the
+      # release branch before it was merged, or on a commit main took only
+      # as a squash, stops here: main never had that commit.
+      - name: The tag must be on main
+        id: on-main
+        run: |
+          # The full name: git would take a tag called origin/main first.
+          main=refs/remotes/origin/main
+          if ! git rev-parse --verify --quiet "$main" >/dev/null; then
+            echo "::error::main was not fetched, so the tag cannot be checked against it"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD "$main"; then
+            echo "::error::$GITHUB_REF_NAME is not on main: merge the release branch, then tag main"
+            exit 1
+          fi
       # The GitHub release's notes are this section, so check it before
       # anything is published rather than after: once PyPI has the version
       # the tag cannot change, and no re-run could mend the notes. The
@@ -90,6 +126,7 @@ jobs:
   build:
     needs: [test]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -112,6 +149,7 @@ jobs:
     needs: [build]
     if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: testpypi
     permissions:
       id-token: write   # trusted publishing; no API token secret needed
@@ -131,6 +169,8 @@ jobs:
     needs: [build, check-version]
     if: github.event_name == 'push' || inputs.target == 'pypi'
     runs-on: ubuntu-latest
+    # From when the maintainer approves: the wait for that is not timed.
+    timeout-minutes: 15
     environment: pypi
     permissions:
       id-token: write
@@ -162,12 +202,24 @@ jobs:
   github-release:
     needs: [check-version, publish-pypi]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write   # create the release
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      # GitHub shows each newline in a release's notes as a line break, where
+      # the changelog's page joins wrapped lines into paragraphs, so up to
+      # 0.17.10 every paragraph showed ragged. The second awk joins each
+      # wrapped line to the one before it, as CommonMark does for what the
+      # changelog uses. A blank line, a heading, a rule, a table row that
+      # starts with `|`, a link definition, fenced code, a quote's lines and
+      # a line ending in a hard break keep their own lines. A list item
+      # starts a line where CommonMark starts one: inside a paragraph, an
+      # empty item or a number other than 1 is a wrapped line (`exited` /
+      # `0.`), unless it is indented less than the list item it follows.
+      # tests/test_release_pipeline.py checks every section with markdown-it.
       - name: Notes from the changelog
         id: notes
         env:
@@ -175,15 +227,92 @@ jobs:
         run: |
           awk -v tag="$TAG" \
             '$0 == "## " tag { on = 1; next } on && /^## / { exit } on' \
-            docs/changelog.md > notes.md
+            docs/changelog.md > section.md
+          awk '
+            function flush() { if (held != "") print held; held = "" }
+            function indent(s) { return match(s, /[^[:space:]]/) ? RSTART - 1 : length(s) }
+            fenced { print; if ($0 ~ fence) fenced = 0; next }
+            /^[[:space:]]*(```|~~~)/ {
+              flush(); print; fenced = 1
+              fence = /^[[:space:]]*```/ ? "^[[:space:]]*```+[[:space:]]*$" : "^[[:space:]]*~~~+[[:space:]]*$"
+              next
+            }
+            /^[[:space:]]*$/ { flush(); print; next }
+            /^[[:space:]]*#+[[:space:]]/ || /^[[:space:]]*#+$/ || /^[[:space:]]*[|>]/ || /^[[:space:]]*\[[^]]+\]:/ {
+              flush(); print; next
+            }
+            /^[[:space:]]*(-+|=+|-[[:space:]]*-[[:space:]]*-[-[:space:]]*|\*[[:space:]]*\*[[:space:]]*\*[*[:space:]]*|_[[:space:]]*_[[:space:]]*_[_[:space:]]*)$/ {
+              flush(); print; next
+            }
+            /^[[:space:]]*([-*+]|[0-9]+[.)])[[:space:]]/ || /^[[:space:]]*([-*+]|[0-9]+[.)])$/ {
+              if (indent($0) < heldcol || /^[[:space:]]*([-*+]|0*1[.)])[[:space:]]+[^[:space:]]/) flush()
+            }
+            {
+              if (held == "") {
+                held = $0
+                heldcol = match($0, /^[[:space:]]*([-*+]|[0-9]+[.)])[[:space:]]+/) ? RLENGTH : indent($0)
+              } else {
+                line = $0
+                sub(/[[:space:]]+$/, "", held); sub(/^[[:space:]]+/, "", line)
+                held = held " " line
+              }
+              if (held ~ /  $/ || (match(held, /\\+$/) && RLENGTH % 2)) flush()
+            }
+            END { flush() }
+          ' section.md > notes.md
           grep -q '[^[:space:]]' notes.md
+      # GitHub makes a new release Latest unless told otherwise, so a
+      # backport tagged after a later release would have taken it. The same
+      # test as quay.io's :latest (quay-on-tag.yml), made as late: a re-run
+      # after a newer release still gets it right.
+      - name: Is this the newest release?
+        id: latest
+        env:
+          VERSION: ${{ needs.check-version.outputs.version }}
+        # GitHub runs a bare `run:` without pipefail, which would let a failed
+        # ls-remote pass for "no newer release".
+        run: |
+          set -o pipefail
+          newest=$(git ls-remote --tags --refs origin \
+            | sed 's#.*refs/tags/##' \
+            | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+            | sort -V | tail -n 1)
+          echo "newest release: ${newest:-none}; this one: $VERSION"
+          if [ "$VERSION" = "$newest" ]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Create the release
+        id: create
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.check-version.outputs.version }}
+          LATEST: ${{ steps.latest.outputs.latest }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists"; exit 0
           fi
-          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md
+          gh release create "$TAG" --verify-tag --title "$TAG" \
+            --notes-file notes.md --latest="$LATEST"
+
+  # The benchmark measures the release, so it starts once PyPI has the
+  # version and the release page exists. Up to 0.17.10 it ran on any tag
+  # pushed, beside this workflow, and committed its results to main even for
+  # a tag this workflow refused. A dispatch is the one way this job's token
+  # can start another workflow.
+  benchmark:
+    needs: [check-version, github-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write   # start benchmark.yml
+    steps:
+      - name: Start the benchmark
+        id: start
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check-version.outputs.version }}
+        run: gh workflow run benchmark.yml --ref "$TAG" -f tier=ci -f publish=true

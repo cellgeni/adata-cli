@@ -203,7 +203,12 @@ of that with one choice. Elements are not re-encoded, so a store written by
 anndata 0.7 keeps its legacy layout.
 
 The input and the options are checked before anything is written; what only
-the data can show, such as an index out of range, stops the copy. Either way
+the data can show, such as an index out of range, stops the copy. A
+pycisTopic pickle is refused if it holds anything a pycisTopic object's
+pickle never does, or names a length its bytes do not hold (see
+[pycisTopic pickles](formats/cistopic.md#pickles-are-trusted-input)), or if
+a sample in its `path_to_fragments` holds `/` or is empty, which a store
+cannot hold as a key. Either way
 the output is written beside its destination (`out.adata-tmp.zarr`) and
 moved into place only once complete, so a failed conversion leaves nothing
 behind. An existing output is
@@ -526,8 +531,10 @@ back exactly.
 
 ## `import`
 
-Write data into a store at any path. All subcommands need `--output`/`-o` or
-`--inplace`, and refuse both at once.
+Write data into a store at any path of the AnnData layout: in `X`, `obs`,
+`var`, `obsm`, `varm`, `obsp`, `varp`, `layers`, `uns` or `raw` (and, in a
+MuData `.h5mu`, its own `mod`, `obsmap` and `varmap`). All subcommands need
+`--output`/`-o` or `--inplace`, and refuse both at once.
 
 An import never edits a store in place. The source is copied beside the
 destination (beside itself with `--inplace`), the element is written into
@@ -556,21 +563,36 @@ adata import image     data.h5ad uns/spatial/hires tissue.png --inplace
 | `--chunk`, `-C` | `array` | Elements a block (below) |
 
 Dimensions are validated against the existing obs/var where the path implies
-an axis. Every subcommand checks its target against the layout, and the
-input's shape, before the store is copied, so a target the layout forbids
-or an input of the wrong shape is refused at once rather than after a copy
-of a large store. The shape is read from the header of a `.npy`, an MTX
-file or an image, and from a CSV's rows, counted in the first of its two
-passes, which comes before the copy. A JSON file is read and checked whole
-before the copy too. A CSV that changes between its two passes is refused.
+an axis, and under `raw/` against raw's own variables (a column of
+`raw/var` included). A path needs the dimensions it is aligned on: a scalar
+is refused in `obsm`, `varm` or `raw/varm`, and anything less than a matrix
+in `obsp` or `varp`, with the shape it needs. Every subcommand checks its
+target against the layout, and the input's shape, before the store is
+copied, so a target the layout forbids or an input of the wrong shape is
+refused at once rather than after a copy of a large store. The shape is
+read from the header of a `.npy`, an MTX file or an image, and from a CSV's
+rows, counted in the first of its two passes, which comes before the copy.
+A JSON file is read and checked whole before the copy too. A CSV that
+changes between its two passes is refused.
 
 An element of a kind the AnnData layout does not allow where it would go is
 refused before anything is written, since anndata could not then read the
-store: an array, a matrix, an image or JSON in place of `obs`, `var` or
-`raw/var`; anything in place of the whole of `obsm`, `varm`, `obsp`, `varp`
-or `layers`, or of `uns` but a JSON object; JSON or a dataframe as `X`; an
-array that is not 1-D as a column of a dataframe. Name the entry to write,
-such as `obsm/X_pca` or `uns/params`: an entry is replaced whatever it held.
+store: anything outside the layout's top level, such as `variance_explained`
+(put it in `uns`); an array, a matrix, an image or JSON in place of
+`obs`, `var` or `raw/var`; anything in place of the whole of `obsm`, `varm`,
+`obsp`, `varp` or `layers`, or of `uns` but a JSON object; JSON or a
+dataframe as `X`; an array that is not 1-D as a column of a dataframe. Name
+the entry to write, such as `obsm/X_pca` or `uns/params`: an entry is
+replaced whatever it held.
+
+An array written into a dataframe, such as `obs/score` (or a column of
+`var`, of `raw/var`, or of a frame in `obsm` or `uns`), is a column of it:
+it is added to the frame's `column-order`, from which anndata reads a
+frame's columns, and a column it replaces keeps its place. It is refused if
+it is not as long as the frame, if the store holds no such dataframe, or if
+it is named as the frame's index, which it would replace, or `_index` or
+`__categories`, which anndata keeps for a frame's index and, in older
+stores, its categories.
 
 For `array`: the `.npy` is read a block of rows at a time, so its size is not
 a limit; `--chunk`, `-C` sets how many elements a block holds (1,048,576 by
