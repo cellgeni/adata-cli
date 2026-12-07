@@ -449,26 +449,36 @@ def test_npy_export_refuses_text_with_gaps_before_writing(store, temp_dir):
 
 
 class _Digest(io.RawIOBase):
-    """A stdout that keeps only a hash of what it is given."""
+    """A stdout that keeps only a hash of what it is given, and the most it
+    is given at once."""
 
     def __init__(self):
         self.hash = hashlib.sha256()
+        self.largest = 0
 
     def writable(self):
         return True
 
     def write(self, data):
         self.hash.update(data)
+        self.largest = max(self.largest, len(data))
         return len(data)
 
 
 def test_npy_export_streams_rather_than_mapping_the_output(store, temp_dir, monkeypatch):
     """F080: the output was a writable memmap, so the whole array ended up
     in memory as dirty pages, which tracemalloc cannot see; and the stdout
-    path loaded the array whole. Both now hold a block at a time."""
-    import tracemalloc
+    path loaded the array whole. Both now hold a block at a time.
 
+    The block was measured with tracemalloc, whose peak counts every
+    allocation in the process, and the test failed now and then, in CI on
+    Zarr v3 at 3.95 MB against the 0.5 MB allowed: pathlib interns each part
+    of every chunk path zarr reads, and when CPython rebuilt its table of
+    interned strings (3.8 MB, that far into the suite) during an export,
+    the rebuild counted as the export's. The reads, and the writes to
+    stdout, are counted instead."""
     from adata.storage import create_dataset
+    from tests.perf_counters import count_io
 
     def no_memmap(*args, **kwargs):
         raise AssertionError("open_memmap called")
@@ -478,19 +488,20 @@ def test_npy_export_streams_rather_than_mapping_the_output(store, temp_dir, monk
     monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BufferedWriter(digest)))
     path, opener = store
     array = np.arange(1 << 20, dtype="float64").reshape(-1, 4)
+    chunk_elements = 4096  # 1024 rows, one chunk of the source
+    block = chunk_elements * array.itemsize
     with opener("a") as root:
         ds = create_dataset(root["uns"], "big", shape=array.shape, dtype=array.dtype, chunks=(1024, 4))
         ds[...] = array
         spec.set_encoding(ds, spec.ARRAY)
     for out in (temp_dir / "big.npy", None):
-        with opener("r") as root:
-            tracemalloc.start()
-            try:
-                export_npy(root, "uns/big", out, chunk_elements=4096, console=console)
-                peak = tracemalloc.get_traced_memory()[1]
-            finally:
-                tracemalloc.stop()
-        assert peak < array.nbytes / 16, f"{peak:,} bytes to export {array.nbytes:,} ({out})"
+        with opener("r") as root, count_io() as reads:
+            export_npy(root, "uns/big", out, chunk_elements=chunk_elements, console=console)
+        # All of it through the counted reads, once: `np.asarray(dataset)`
+        # reads an h5py dataset past them.
+        assert reads.read_bytes == array.nbytes, f"read {reads.read_bytes:,} bytes of {array.nbytes:,} ({out})"
+        assert reads.largest_read <= block, f"read {reads.largest_read:,} bytes at once, a block is {block:,} ({out})"
+    assert digest.largest <= block, f"wrote {digest.largest:,} bytes to stdout at once, a block is {block:,}"
     np.testing.assert_array_equal(np.load(temp_dir / "big.npy"), array)
     assert digest.hash.hexdigest() == hashlib.sha256((temp_dir / "big.npy").read_bytes()).hexdigest()
 
