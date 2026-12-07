@@ -8,6 +8,241 @@ nav_order: 7
 Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 `v` prefix.
 
+## 0.17.11
+
+The first wave of fixes from the December 2026 audit
+([#149](https://github.com/cellgeni/adata-cli/issues/149)), on safety.
+Input is checked more closely: HDF5 references that escaped 0.17.5's
+checks; Zarr links that belong to no element, which `import` copied in as
+the files they point at; pickles that could crash `convert` or ask for
+gigabytes; and images in formats the docs never named. When one of several
+outputs fails to move into place, every one is put back; a dead run's lock
+is taken over by one run at a time; the next run names the scratch a killed
+run left, Xenium's unpack folder aside; and the free-space check covers
+folder sources and `recast`'s scratch. Every `import` checks its target and
+its input before it copies the store, and an array imported into `obs` or
+`var` is now a column anndata reads. A command whose reader stops early
+ends quietly, and only a reviewed release tag on `main` publishes. Three
+changes may need attention: `split` refuses a `--min-size` that skips every
+group, where it exited 0 having written no store; `import` refuses a name
+at an AnnData store's top level that is not part of its layout, and
+suggests `uns/`; and `import image` reads only PNG, JPEG and TIFF, as the
+docs said.
+
+### Fixed
+
+- **An array imported into `obs`, `var` or `raw/var` is a column anndata reads**
+  ([#140](https://github.com/cellgeni/adata-cli/issues/140)). `adata import
+  array data.h5ad obs/score score.npy` exited 0 and wrote the column, but left
+  it out of obs's `column-order`, the list anndata reads a frame's columns
+  from, so anndata never showed it and a round trip through anndata dropped
+  it. The column is now listed, in a frame in `obsm` or `uns` too, and a
+  column it replaces keeps its place. A column of `raw/var` is measured
+  against raw's variables, where one of any length was written, and one of a
+  frame in `uns` against the frame. A column named as the frame's index, which
+  it used to replace (`obs/_index` turned obs_names into `0.0`, `1.0`, …), or
+  `_index` or `__categories`, is refused, and so is a column of a frame the
+  store does not hold as a dataframe.
+- **Every `import` refuses before it copies the store**
+  ([#137](https://github.com/cellgeni/adata-cli/issues/137)). `import
+  dataframe`, `import dict` and `import image` refused a target the layout
+  forbids, a CSV of the wrong length, a JSON file that cannot be written
+  there or an image of the wrong height only after copying the whole store,
+  which takes as long, and as much room, as the store is large. Now every
+  subcommand checks its target and its input first, as `array` and `sparse`
+  already did; a CSV's first pass and a JSON file's parse simply come before
+  the copy, so neither is read more than before. `Copied in.h5ad → out.h5ad`
+  is printed only once the import has succeeded. A Zarr source whose
+  metadata hides a codec that runs code is refused naming the array, and a
+  named pipe given as the source is refused at once, where `import` waited
+  on it for ever.
+- **`import` names the shape a path needs, where an input lacks a dimension**
+  ([#140](https://github.com/cellgeni/adata-cli/issues/140)). A scalar `.npy`
+  into `obsm`, `varm`, `obsp`, `varp` or `raw/varm` failed with `Error: tuple
+  index out of range`, and a 1-D array into `obsp` or `varp` was written,
+  though anndata cannot read a store holding one.
+- **A top-level name outside the AnnData layout is refused for what it is**
+  ([#140](https://github.com/cellgeni/adata-cli/issues/140)). `var` was
+  matched as a bare prefix, so `adata import array data.h5ad
+  variance_explained v.npy` was measured against var and refused because
+  "var has 2 features". anndata cannot read a store with an element it does
+  not know at its top level, so every `import` now refuses one, naming the
+  layout, and suggests `uns/`. A MuData `.h5mu`'s own `mod`, `obsmap` and
+  `varmap` are still written to in a store laid out as a MuData, and refused
+  in an AnnData store.
+- **`import dict` refuses MuData's groups in an AnnData store too**
+  ([#140](https://github.com/cellgeni/adata-cli/issues/140)). Like every
+  other import, it now refuses `mod`, `obsmap` and `varmap` in a store that
+  is no MuData, before the copy and with the same message. Written there,
+  they left a store anndata could not read. In a MuData store, such as an
+  `.h5mu`, they are written as before.
+- **A swap that fails part way puts every output back**
+  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). Several
+  outputs are moved into place together (`split`'s groups, a store and its
+  manifest). When one move failed, the outputs already moved were deleted
+  before their old copies were renamed back. If that delete failed part way
+  (a read-only folder in a Zarr store, NFS's `.nfs` files), the output was
+  left half deleted, its old copy stranded as `out.adata-old.*`, and the
+  error was the delete's rather than the one that failed the run. A new
+  output is now renamed back aside, which cannot fail half way. Every step
+  is tried whatever happens to the others, anything left is named in a
+  warning, and the error that failed the run is the one reported. The same
+  holds for cleaning up after a failed write.
+- **Two runs can no longer both take over a dead run's lock**
+  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). With a lock
+  left by a killed run and three runs starting on one output at once, one
+  run could move another's fresh lock aside and delete it, so two runs
+  wrote the same output. A dead run's lock is now taken over by one run at
+  a time, under `out.h5ad.adata-lock.takeover`, and only while it still
+  names that run. The runs that give way are told the lock is taken, not
+  to delete it.
+- **The next run names the scratch a killed run left**
+  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). `concat`'s
+  CSC buckets, `recast`'s transposes and imports that sort entries wrote a
+  hidden scratch file beside the output (`.adata-*.concat-scratch.h5`,
+  `.adata-*.transpose-scratch.h5`), deleted only on the way out. A run
+  killed outright left it there unnamed. The next run's refusal listed only
+  the temporary output, so the scratch, 16 bytes or more an entry, stayed
+  after the clean-up. Scratch is now `out.h5ad.adata-scratch-*.h5`, and the
+  next run names it with the other leftovers.
+- **`recast` to CSC checks free space before writing its scratch**
+  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). A dense
+  matrix written as CSC wrote its whole CSR scratch beside the output,
+  uncompressed with int64 coordinates, and only then checked whether the
+  disk could hold it. On a disk with 1.2 MB free, a 0.8 MB matrix wrote
+  11 MB of scratch, and a full disk can stop HDF5 with nothing cleaned up.
+  It now counts the nonzeros first and refuses before writing anything.
+  Counting costs a read of the matrix, which `--no-space-check` skips.
+- **`subset` and `split` size their outputs by what each element keeps**
+  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). The
+  free-space estimate scaled the whole store by the shares of obs and var
+  kept, as if obs, obsm and obsp shrank with var. Keeping 1 of 100 genes of
+  a store whose obsm was most of it asked for 1% of an output nearly its
+  size, so the check passed on a disk far too small. `split` scaled it by
+  the rows its groups keep, though each group's store holds the whole of
+  uns and of the other axis. Each element is now scaled by the axes it is
+  aligned to, and a sparse matrix's offsets by its rows.
+- **`split` refuses a `--min-size` that skips every group**
+  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). It exited 0
+  having written no store, created the output folder, and replaced any
+  manifest with one listing nothing. It is now refused before anything is
+  written, naming the largest group.
+- **`convert` checks every input before it reads one, and refuses an output
+  that is any of them**
+  ([#135](https://github.com/cellgeni/adata-cli/issues/135)). It used to open
+  a file to tell its format before checking it for data held in another
+  file, so an external link to a FIFO hung the run; a pipe given as the
+  source, or where a folder source keeps its matrix, is now refused too. It
+  also checked the output against the source alone, so `-o` naming
+  CellBender's `--raw` file replaced the raw matrix it was reading, exit 0.
+  A `--to 10x-mtx` folder inside a Zarr input was written among its chunks,
+  and any output reaching into a Zarr input through a link among its folders
+  was written there, one replacing an array of the input with a whole store;
+  both are refused, as every other output inside an input is.
+- **Folder sources are checked for free space**
+  ([#135](https://github.com/cellgeni/adata-cli/issues/135)). A Space Ranger
+  `outs/`, a Xenium bundle, an MTX folder or a Parse run converted to
+  `.h5ad` was written however full the disk was, and a full disk can stop an
+  HDF5 write inside the library, where nothing cleans up. The estimate is
+  the files the conversion reads, its matrix and tables, not the images and
+  BAMs beside them, for a Visium or Xenium matrix named on its own too. A
+  Zarr store kept as links (datalad, git-annex, DVC) was measured by the
+  links' own few bytes; `convert` now measures it by the files they point
+  at.
+- **Xenium's `analysis.tar.gz` is unpacked only while writing, and removed
+  after** ([#135](https://github.com/cellgeni/adata-cli/issues/135)). It was
+  unpacked while planning, before the output was checked, and a refused or
+  failed run left `.adata-xenium-*` beside the output.
+- **The HDF5 guard's remaining gaps are closed**
+  ([#135](https://github.com/cellgeni/adata-cli/issues/135)). Some HDF5
+  references escaped the checks added in 0.17.5, and a crafted file could
+  make the check itself take gigabytes of memory, in `ls` and `view` too.
+- **`import` copies a Zarr store's links as zarr reads them**
+  ([#135](https://github.com/cellgeni/adata-cli/issues/135)). It copied with
+  every link followed, so a link to a file outside the store, part of no
+  element, came out in the output as a copy of that file, and a link to `/`
+  copied the disk. A link zarr reads through, such as a chunk of a datalad,
+  git-annex or DVC store, is still copied as the file it points at; any
+  other link stays a link, whatever it is named; a link to a folder is
+  refused.
+- **Images are read only as the formats the docs name**
+  ([#137](https://github.com/cellgeni/adata-cli/issues/137)). Pillow picked
+  a decoder for an image from among all of its plugins, whatever the file's
+  name. `import image` now reads PNG, JPEG and TIFF, and Visium's tissue
+  images are read as PNG; a file of any other format is refused, before
+  anything is written.
+- **A crafted pycisTopic pickle is refused rather than crash `convert`**
+  ([#136](https://github.com/cellgeni/adata-cli/issues/136)). Pickles are
+  trusted input, but the reader promises to check what numpy, scipy and
+  pandas are given before they act on it, and a crafted pickle could get
+  past that: `convert` crashed, with no `Error:` line. Every object is now
+  checked before they act on it.
+- **A pickle cannot ask for memory out of proportion to its size**
+  ([#136](https://github.com/cellgeni/adata-cli/issues/136)). A length it
+  names without holding the data for it, or a value it builds from one part
+  shared many times over, is held to the bytes it holds, and counted before
+  anything is made for it: a pickle of a few hundred bytes made the reader
+  take hundreds of MiB, or gigabytes, before refusing it. Names must be text
+  or numbers, and only text, numbers and flat lists of them are written as
+  text.
+- **Detecting a large text table no longer reads it**
+  ([#136](https://github.com/cellgeni/adata-cli/issues/136)). The pickle
+  sniffer reads 64 KiB at most. A table whose header began with "B" was read
+  as a pickle's 1.87 GB of bytes, and a gzipped one inflated.
+- **Column labels holding `/`, or empty, are renamed with a warning**
+  ([#136](https://github.com/cellgeni/adata-cli/issues/136)), as a loom's
+  fields are: `/var` wrote an h5ad anndata could not open, and `/uns/x` a
+  stray `uns["x"]`, both with exit 0. A sample in `path_to_fragments` like
+  that is refused instead, since a renamed key would no longer match
+  `sample_id` and the cell names.
+- **Integers held as `object` keep their values past int64**
+  ([#136](https://github.com/cellgeni/adata-cli/issues/136)): `2**63` was
+  written as `-2**63`. They are written as uint64, as pandas reads them, and
+  as floats, with a warning, only where no integer dtype holds them.
+- **A pickle saved by pandas 3 converts**
+  ([#136](https://github.com/cellgeni/adata-cli/issues/136)). pandas 3 keeps
+  text in Arrow arrays, whose pickles were refused. Their text is now decoded
+  without pyarrow, every offset checked first.
+- **Control characters in names print as escapes**
+  ([#137](https://github.com/cellgeni/adata-cli/issues/137)). A store's
+  member names, labels and attribute values reached the terminal as they
+  were. A control character in one now prints as an escape such as `\x1b`
+  or `\n`, in every message and in `ls`. `ls -1` writes such a name on one
+  line, where a newline used to make it two paths.
+- **A reader that stops early ends any command quietly**
+  ([#137](https://github.com/cellgeni/adata-cli/issues/137)). `adata ls
+  data.h5ad -1 | head -1` and `adata export image ... | head` printed
+  `Error: Broken pipe` and exited 1, which fails a `pipefail` script. `ls`
+  without `-1`, `view` and `--version` exited 1 as well, without a word.
+  Only the other exports ended quietly
+  ([#91](https://github.com/cellgeni/adata-cli/issues/91)). Every command
+  now ends quietly, with exit code 0. When stderr's reader goes
+  (`2>&1 | head`), the messages it misses are dropped and the command
+  finishes, its exit code saying whether it wrote its output; the first of
+  them used to end the run with exit 1, whether or not the output was in
+  place. A run started with stdout closed (`>&-`) works, where
+  `export … -o` failed and threw away the file it had written.
+- **Python warnings print as `Warning:` lines**
+  ([#137](https://github.com/cellgeni/adata-cli/issues/137)). A warning
+  from the storage layer or a library printed in Python's own format, with
+  the tool's source file, line number and line of code. Each is now one
+  `Warning:` line on stderr, like the CLI's own.
+- **Only a reviewed release tag on `main` publishes, one release at a time**
+  ([#139](https://github.com/cellgeni/adata-cli/issues/139)). Release tags
+  and the publishing environments are now restricted in the repository's
+  settings, and `publish.yml` checks that the tagged commit is on `main`
+  before anything is published. Releases run one at a time, none is
+  cancelled once started, and every job has a timeout. The release notes
+  show the changelog's paragraphs as paragraphs, where every wrapped line
+  had been a line break since 0.17.7. A release is marked Latest on GitHub
+  only when it is the newest `X.Y.Z`, as the image's `:latest` already
+  was. The benchmark runs once a release is out, rather than for every tag
+  pushed, and its results arrive as a branch for a pull request rather
+  than a commit to `main`. Quay's credentials are used from the `quay`
+  environment. Dependabot proposes updates to the pinned actions, the lock
+  and the image's base, and `SECURITY.md` says how to report a
+  vulnerability privately.
+
 ## 0.17.10
 
 numcodecs 0.16.6 or later is now required. numcodecs fixed the root of
