@@ -465,6 +465,16 @@ class _Digest(io.RawIOBase):
         return len(data)
 
 
+class _LargestWrite(io.BufferedWriter):
+    """A file that keeps the most it is given at once."""
+
+    largest = 0
+
+    def write(self, data):
+        self.largest = max(self.largest, memoryview(data).nbytes)
+        return super().write(data)
+
+
 def test_npy_export_streams_rather_than_mapping_the_output(store, temp_dir, monkeypatch):
     """F080: the output was a writable memmap, so the whole array ended up
     in memory as dirty pages, which tracemalloc cannot see; and the stdout
@@ -475,8 +485,9 @@ def test_npy_export_streams_rather_than_mapping_the_output(store, temp_dir, monk
     Zarr v3 at 3.95 MB against the 0.5 MB allowed: pathlib interns each part
     of every chunk path zarr reads, and when CPython rebuilt its table of
     interned strings (3.8 MB, that far into the suite) during an export,
-    the rebuild counted as the export's. The reads, and the writes to
-    stdout, are counted instead."""
+    the rebuild counted as the export's. The reads are counted instead, and
+    the writes, to the file and to stdout alike."""
+    import adata.formats.array as array_format
     from adata.storage import create_dataset
     from tests.perf_counters import count_io
 
@@ -484,6 +495,18 @@ def test_npy_export_streams_rather_than_mapping_the_output(store, temp_dir, monk
         raise AssertionError("open_memmap called")
 
     monkeypatch.setattr(np.lib.format, "open_memmap", no_memmap)
+    files = []
+
+    def open_recording(file, mode="r", *args, **kwargs):
+        # Only the output: `_holds_objects` reads a .npy with `open` too.
+        if mode != "wb":
+            return open(file, mode, *args, **kwargs)
+        files.append(_LargestWrite(io.FileIO(file, "w")))
+        return files[-1]
+
+    # The module has no `open` of its own, so this shadows the builtin there
+    # alone: no other module's files are wrapped.
+    monkeypatch.setattr(array_format, "open", open_recording, raising=False)
     digest = _Digest()
     monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BufferedWriter(digest)))
     path, opener = store
@@ -501,6 +524,8 @@ def test_npy_export_streams_rather_than_mapping_the_output(store, temp_dir, monk
         # reads an h5py dataset past them.
         assert reads.read_bytes == array.nbytes, f"read {reads.read_bytes:,} bytes of {array.nbytes:,} ({out})"
         assert reads.largest_read <= block, f"read {reads.largest_read:,} bytes at once, a block is {block:,} ({out})"
+    assert len(files) == 1, f"{len(files)} files opened to write through `open`: big.npy's writes went unseen"
+    assert files[0].largest <= block, f"wrote {files[0].largest:,} bytes to big.npy at once, a block is {block:,}"
     assert digest.largest <= block, f"wrote {digest.largest:,} bytes to stdout at once, a block is {block:,}"
     np.testing.assert_array_equal(np.load(temp_dir / "big.npy"), array)
     assert digest.hash.hexdigest() == hashlib.sha256((temp_dir / "big.npy").read_bytes()).hexdigest()
