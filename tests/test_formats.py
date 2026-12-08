@@ -449,48 +449,121 @@ def test_npy_export_refuses_text_with_gaps_before_writing(store, temp_dir):
 
 
 class _Digest(io.RawIOBase):
-    """A stdout that keeps only a hash of what it is given."""
+    """A stdout that keeps only a hash of what it is given, and the most it
+    is given at once. `before_write` is told each write's size first."""
 
-    def __init__(self):
+    def __init__(self, before_write):
         self.hash = hashlib.sha256()
+        self.largest = 0
+        self.before_write = before_write
 
     def writable(self):
         return True
 
     def write(self, data):
+        # In bytes: with no buffer in front, an array would arrive as it is,
+        # and its len() is its rows.
+        size = memoryview(data).nbytes
+        self.before_write(size)
         self.hash.update(data)
-        return len(data)
+        self.largest = max(self.largest, size)
+        return size
+
+
+class _LargestWrite(io.BufferedWriter):
+    """A file that keeps the most it is given at once. `before_write` is
+    told each write's size first."""
+
+    largest = 0
+
+    def __init__(self, raw, before_write):
+        super().__init__(raw)
+        self.before_write = before_write
+
+    def write(self, data):
+        size = memoryview(data).nbytes
+        self.before_write(size)
+        self.largest = max(self.largest, size)
+        return super().write(data)
+
+
+class _ReadAhead:
+    """The furthest a pass's reads ran ahead of its writes: what it held
+    between reading and writing. Call it with each write's size, before the
+    write."""
+
+    def start(self, reads):
+        # `count_io`'s counts for the pass, which grow as it reads.
+        self.reads, self.written, self.most = reads, 0, 0
+
+    def __call__(self, size):
+        self.most = max(self.most, self.reads.read_bytes - self.written)
+        self.written += size
 
 
 def test_npy_export_streams_rather_than_mapping_the_output(store, temp_dir, monkeypatch):
     """F080: the output was a writable memmap, so the whole array ended up
     in memory as dirty pages, which tracemalloc cannot see; and the stdout
-    path loaded the array whole. Both now hold a block at a time."""
-    import tracemalloc
+    path loaded the array whole. Both now hold a block at a time.
 
+    The block was measured with tracemalloc, whose peak counts every
+    allocation in the process, and the test failed now and then, in CI on
+    Zarr v3 at 3.95 MB against the 0.5 MB allowed: pathlib interns each part
+    of every chunk path zarr reads, and when CPython rebuilt its table of
+    interned strings (3.8 MB, that far into the suite) during an export,
+    the rebuild counted as the export's. The reads and the writes are
+    counted instead, to the file and to stdout alike, and how far the reads
+    run ahead of the writes, which is what the export holds."""
+    import adata.formats.array as array_format
     from adata.storage import create_dataset
+    from tests.perf_counters import count_io
 
     def no_memmap(*args, **kwargs):
         raise AssertionError("open_memmap called")
 
     monkeypatch.setattr(np.lib.format, "open_memmap", no_memmap)
-    digest = _Digest()
-    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(io.BufferedWriter(digest)))
+    ahead = _ReadAhead()
+    files = []
+
+    def open_recording(file, mode="r", *args, **kwargs):
+        # Only the output: `_holds_objects` reads a .npy with `open` too.
+        if mode != "wb":
+            return open(file, mode, *args, **kwargs)
+        files.append(_LargestWrite(io.FileIO(file, "w"), ahead))
+        return files[-1]
+
+    # The module has no `open` of its own, so this shadows the builtin there
+    # alone: no other module's files are wrapped.
+    monkeypatch.setattr(array_format, "open", open_recording, raising=False)
+    digest = _Digest(ahead)
+    # The digest is stdout's buffer itself, as under `python -u` (the image
+    # sets PYTHONUNBUFFERED), so it sees each write as the export makes it.
+    # A BufferedWriter in front would gather them up to its size first,
+    # 128 KiB from Python 3.14 (8 KiB before), and hold the header back.
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(digest, write_through=True))
     path, opener = store
     array = np.arange(1 << 20, dtype="float64").reshape(-1, 4)
+    chunk_elements = 4096  # 1024 rows, one chunk of the source
+    block = chunk_elements * array.itemsize
     with opener("a") as root:
         ds = create_dataset(root["uns"], "big", shape=array.shape, dtype=array.dtype, chunks=(1024, 4))
         ds[...] = array
         spec.set_encoding(ds, spec.ARRAY)
     for out in (temp_dir / "big.npy", None):
-        with opener("r") as root:
-            tracemalloc.start()
-            try:
-                export_npy(root, "uns/big", out, chunk_elements=4096, console=console)
-                peak = tracemalloc.get_traced_memory()[1]
-            finally:
-                tracemalloc.stop()
-        assert peak < array.nbytes / 16, f"{peak:,} bytes to export {array.nbytes:,} ({out})"
+        with opener("r") as root, count_io() as reads:
+            ahead.start(reads)
+            export_npy(root, "uns/big", out, chunk_elements=chunk_elements, console=console)
+        # All of it through the counted reads, once: `np.asarray(dataset)`
+        # reads an h5py dataset past them.
+        assert reads.read_bytes == array.nbytes, f"read {reads.read_bytes:,} bytes of {array.nbytes:,} ({out})"
+        assert reads.largest_read <= block, f"read {reads.largest_read:,} bytes at once, a block is {block:,} ({out})"
+        # A block per read and per write is not enough: an export that kept
+        # every block and wrote them one by one at the end would pass. What
+        # it has read and not yet written, it holds.
+        assert ahead.most <= block, f"read {ahead.most:,} bytes ahead of what was written, a block is {block:,} ({out})"
+    assert len(files) == 1, f"{len(files)} files opened to write through `open`: big.npy's writes went unseen"
+    assert files[0].largest <= block, f"wrote {files[0].largest:,} bytes to big.npy at once, a block is {block:,}"
+    assert digest.largest <= block, f"wrote {digest.largest:,} bytes to stdout at once, a block is {block:,}"
     np.testing.assert_array_equal(np.load(temp_dir / "big.npy"), array)
     assert digest.hash.hexdigest() == hashlib.sha256((temp_dir / "big.npy").read_bytes()).hexdigest()
 

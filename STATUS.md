@@ -142,15 +142,31 @@ below are October's.
     which would retire "push one tag at a time"; and the unit suite never
     runs at pandas 2.2.3, the `pickle` extra's floor, since the floors job
     resolves the dev extra's pandas 3.
-- `test_formats.py::test_npy_export_streams_rather_than_mapping_the_output[zarr3]`
-  fails now and then in CI: on 2026-10-30 (`tests (py3.12)`) and on `main`
-  at `a89115c` (the floors job on 3.12), whose tree had passed the same job
-  as #155. Both times the stdout pass peaked at about 3.95 MB, against the
-  0.5 MB it allows. `export_npy` holds one block at a time, but tracemalloc
-  counts every thread's allocations, zarr's I/O threads included, so
-  something allocated elsewhere in the window may be what tips it. The
-  memory guards in `test_performance.py` measure a fresh process's peak
-  RSS as the input grows, which a one-off allocation does not tip.
+- Guards that hold code to tracemalloc's peak can fail with nothing
+  wrong: the peak is the whole process's, and when CPython rebuilds its
+  table of interned strings (3,844,800 bytes in a large process) inside
+  the window, the rebuild counts as the code's. On Zarr, pathlib interns
+  each part of every chunk path, so reading or writing chunks can set
+  the rebuild off. The npy export's test counts its reads and writes
+  instead now, and how far the reads run ahead of the writes (#162).
+  Not fixed yet:
+  - `test_import.py::test_an_array_import_holds_a_block_not_the_array`
+    holds `import_npy` to the peak. Run 300 times a backend in one
+    process, it failed once, on zarr2, at 4,042,483 bytes against the
+    1 MiB allowed. Bounding the largest write `count_io` sees, and how
+    far the reads of the .npy run ahead of those writes, would make it
+    exact.
+  - `test_performance.py::test_writing_whole_units_holds_a_few_units_not_the_shard`
+    subsets sharded Zarr v3, and peaks at about 2.4 MB (dense) and 2.9 MB
+    (CSR) against its 10 units of 512 KiB (5,242,880 bytes), so a
+    3,844,800-byte rebuild inside it would fail it.
+  - `test_performance.py::test_csc_densify_and_sparsify_read_blocks_set_by_the_chunk`
+    already measures twice and keeps the smaller, since "a one-time growth
+    of the process's own structures" of 4 MB once landed in one
+    measurement. That was very likely the same rebuild, but the test runs
+    on h5ad only, so it is not proven.
+
+  The other tracemalloc guards weren't swept.
 - From the Lustre probe (0.17.8; docs/reference/cluster-storage.md), what
   could make `adata` faster, in order:
   - compress gzip HDF5 outputs on several cores (gzip h5ad, 10x `.h5` and

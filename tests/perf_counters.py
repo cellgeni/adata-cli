@@ -39,9 +39,10 @@ keeps them deterministic. It follows HDF5's per-dataset chunk cache; see
 
 Memory has two instruments. `count_allocations` (tracemalloc) is exact and
 in-process, and sees numpy's buffers but not what HDF5, blosc or zarr's codecs
-allocate in C. `peak_rss` runs a command in a fresh interpreter and reads the
-operating system's high-water mark, which sees everything, with a few
-megabytes of noise: guard it with generous ratios.
+allocate in C; its peak is the whole process's, which on Zarr is more than
+the code's (see its notes). `peak_rss` runs a command in a fresh interpreter
+and reads the operating system's high-water mark, which sees everything, with
+a few megabytes of noise: guard it with generous ratios.
 
 Known bypasses
 --------------
@@ -526,7 +527,13 @@ def count_allocations() -> Iterator[List[int]]:
     here: the defects this catches are whole-column Python lists, and h5py's
     own buffers are not what we are policing.
 
-    Deterministic for deterministic input, which is why it can gate a merge.
+    Deterministic for deterministic input, which is why it can gate a merge,
+    with one exception: the peak counts the interpreter's own tables too.
+    pathlib interns each part of every chunk path zarr reads or writes, and
+    when CPython rebuilds its table of interned strings (1.9 to 3.8 MB, by
+    how many the process holds) inside the block, the rebuild counts as the
+    block's. On a Zarr store, bound the largest read or write `count_io`
+    sees instead, and how far the reads run ahead of the writes.
     """
     peak = [0]
     started = not tracemalloc.is_tracing()
