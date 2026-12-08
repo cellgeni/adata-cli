@@ -221,8 +221,10 @@ is the whole process's, the interpreter's own tables included: pathlib
 interns each part of every chunk path Zarr reads or writes, and when
 CPython rebuilds its table of interned strings (1.9 to 3.8 MB, by how many
 the process holds) inside the window, the rebuild counts too. On a Zarr
-store, bound the largest read or write `count_io` sees instead, as
-`test_npy_export_streams_rather_than_mapping_the_output` does.
+store, bound instead the largest read or write `count_io` sees and how far
+the reads run ahead of the writes, as
+`test_npy_export_streams_rather_than_mapping_the_output` does: a loop can
+read and write a block at a time and still keep every block.
 `peak_rss(argv)` runs `adata <argv>` in a fresh interpreter and returns how far
 the command raised the operating system's high-water mark (`ru_maxrss`, read
 once the CLI is imported and again when the command ends; on Linux `VmHWM`,

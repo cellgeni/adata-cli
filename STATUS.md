@@ -148,12 +148,14 @@ below are October's.
   the window, the rebuild counts as the code's. On Zarr, pathlib interns
   each part of every chunk path, so reading or writing chunks can set
   the rebuild off. The npy export's test counts its reads and writes
-  instead now (#162). Not fixed yet:
+  instead now, and how far the reads run ahead of the writes (#162).
+  Not fixed yet:
   - `test_import.py::test_an_array_import_holds_a_block_not_the_array`
     holds `import_npy` to the peak. Run 300 times a backend in one
     process, it failed once, on zarr2, at 4,042,483 bytes against the
-    1 MiB allowed. Bounding the largest write `count_io` sees would make
-    it exact.
+    1 MiB allowed. Bounding the largest write `count_io` sees, and how
+    far the reads of the .npy run ahead of those writes, would make it
+    exact.
   - `test_performance.py::test_writing_whole_units_holds_a_few_units_not_the_shard`
     subsets sharded Zarr v3, and peaks at about 2.4 MB (dense) and 2.9 MB
     (CSR) against its 10 units of 512 KiB (5,242,880 bytes), so a

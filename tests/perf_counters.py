@@ -533,7 +533,7 @@ def count_allocations() -> Iterator[List[int]]:
     when CPython rebuilds its table of interned strings (1.9 to 3.8 MB, by
     how many the process holds) inside the block, the rebuild counts as the
     block's. On a Zarr store, bound the largest read or write `count_io`
-    sees instead.
+    sees instead, and how far the reads run ahead of the writes.
     """
     peak = [0]
     started = not tracemalloc.is_tracing()
