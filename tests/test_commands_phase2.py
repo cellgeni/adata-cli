@@ -877,17 +877,21 @@ def test_split_rejects_a_bad_zarr_format(tmp_path, sample):
 
 
 def _count_var_column_reads(monkeypatch):
-    """Count full-column reads performed while merging var."""
+    """Count the column reads concat makes while merging var: whole columns
+    as text (`read_str_all`), or the bands of --chunk rows its comparison
+    reads them in (`read_str_chunk`), one for a column this short."""
     from adata.core import concat as concat_mod
 
     calls: list = []
-    original = concat_mod.read_str_all
 
-    def counting(obj, *args, **kwargs):
-        calls.append(getattr(obj, "name", "?"))
-        return original(obj, *args, **kwargs)
+    def counted(original):
+        def counting(obj, *args, **kwargs):
+            calls.append(getattr(obj, "name", "?"))
+            return original(obj, *args, **kwargs)
+        return counting
 
-    monkeypatch.setattr(concat_mod, "read_str_all", counting)
+    for reader in ("read_str_all", "read_str_chunk"):
+        monkeypatch.setattr(concat_mod, reader, counted(getattr(concat_mod, reader)))
     return calls
 
 
