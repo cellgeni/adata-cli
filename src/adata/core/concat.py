@@ -37,6 +37,7 @@ from adata.elements.read import (
     dataframe_columns,
     decode_str_array,
     read_str_all,
+    read_str_chunk,
     is_ordered,
     resolve_index,
 )
@@ -2071,7 +2072,7 @@ def concat_on_disk(
             _write_obs(
                 dst, inputs, target_obs, obs_counts, join, label, input_keys, console
             )
-            _write_var(dst, inputs, positions, target_var, merge, console)
+            _write_var(dst, inputs, positions, target_var, merge, console, chunk_rows)
             ensure_anndata_skeleton(dst)
 
             _write_matrices(
@@ -2167,6 +2168,7 @@ def _write_var(
     target_var: List[str],
     merge: Optional[str],
     console: Console,
+    chunk_rows: int = 1024,
 ) -> None:
     """Write the aligned var frame, keeping columns the merge strategy allows.
 
@@ -2205,7 +2207,8 @@ def _write_var(
                     # which is quadratic and turns a 36k-var merge into hours
                     # of pure CPU.
                     lacking = where < 0
-                    kind, values = _comparable(column, group, padded=bool(lacking.any()))
+                    kind, values = _comparable(column, group, padded=bool(lacking.any()),
+                                               chunk_rows=chunk_rows)
                     yield kind, tuple(values[i] if i >= 0 else None for i in where.tolist())
 
         source = _merge_choice(aligned(), merge)
@@ -2218,28 +2221,36 @@ def _write_var(
     set_column_order(var_group, written)
 
 
-def _comparable(column: Any, frame: Any, *, padded: bool) -> Tuple[Any, List[Optional[str]]]:
+def _comparable(
+    column: Any, frame: Any, *, padded: bool, chunk_rows: int
+) -> Tuple[Any, List[Optional[str]]]:
     """A var column as the merge strategies compare it: `(dtype, values)`.
 
     anndata reindexes each input's var to the output's genes, then compares
     the columns with `Series.equals`, which asks for the same dtype as well
     as the same values, NaN equal to NaN. So `dtype` is the one pandas holds
     the column in by then: an integer column of an input that lacks some
-    genes (`padded`) is float64, and a boolean one nullable; text, plain or
-    nullable with NaN for a missing value, is pandas' `str`; a categorical
-    is its categories, in order only when it is ordered. `values` are the
-    values as text, None where one is missing: a code of -1, a set mask,
-    NaN. Comparing the text alone, as an earlier version did, kept columns
-    anndata drops (float32 meeting float64, a categorical meeting plain
-    text), and dropped an integer column whose padding makes it equal to
-    another input's floats.
+    genes (`padded`) is float64, and a boolean one nullable (as anndata
+    0.13.3 pads it, scverse/anndata#2609; 0.13.0 to 0.13.2 left it object);
+    text, plain or nullable with NaN for a missing value, is pandas' `str`;
+    a categorical is its categories, in order only when it is ordered.
+    `values` are the values as text, None where one is missing: a code of
+    -1, a set mask, NaN. Comparing the text alone, as an earlier version
+    did, kept columns anndata drops (float32 meeting float64, a categorical
+    meeting plain text), and dropped an integer column whose padding makes
+    it equal to another input's floats.
+
+    The dtype comes from the column's metadata, and the column is read once,
+    in bands of `chunk_rows` rows (`row_bands`): a second whole read for
+    the missing values made a column's comparison cost the column twice
+    over, whatever --chunk was.
 
     Plain text counts as `str` whatever the backend, though anndata reads it
     from Zarr as object, which never equals `str`: as for uns, the values
     decide there, not how one backend hands them back.
     """
-    values = read_str_all(column, parent_group=frame)
     kind = _column_kind(column)
+    values: List[Optional[str]] = []
     if kind == "categorical":
         categories = _categories(column, frame)
         labels = [str(c) for c in categories.tolist()]
@@ -2248,9 +2259,15 @@ def _comparable(column: Any, frame: Any, *, padded: bool) -> Tuple[Any, List[Opt
             "category", ordered, "text" if categories.dtype == object else str(categories.dtype),
             tuple(labels) if ordered else tuple(sorted(labels)),
         )
-        codes = np.asarray(_codes(column)[...], dtype=np.int64)
-        missing = (codes < 0) | (codes >= len(labels))
-    elif kind == "masked":
+        codes = _codes(column)
+        for start, end in row_bands(codes, chunk_rows):
+            values.extend(
+                labels[code] if 0 <= code < len(labels) else None
+                for code in np.asarray(codes[start:end], dtype=np.int64).tolist()
+            )
+        return dtype, values
+
+    if kind == "masked":
         enc = _masked_encoding(column)
         if enc == spec.NULLABLE_STRING_ARRAY:
             dtype = "str" if _na_value(column) == "NaN" else "string"
@@ -2259,20 +2276,35 @@ def _comparable(column: Any, frame: Any, *, padded: bool) -> Tuple[Any, List[Opt
         else:
             number = column["values"].dtype
             dtype = f"{'U' if number.kind == 'u' else ''}Int{8 * number.itemsize}"
-        missing = np.asarray(column["mask"][...], dtype=bool)
-    elif kind == "numeric":
-        array = np.asarray(column[...])
-        dtype = str(array.dtype)
-        if padded and array.dtype.kind in "iu":
+        for start, end in row_bands(column["values"], chunk_rows):
+            values.extend(read_str_chunk(column, start, end, na_repr=None))
+        return dtype, values
+
+    if kind != "numeric":
+        for start, end in row_bands(column, chunk_rows):
+            values.extend(read_str_chunk(column, start, end))
+        return "str", values
+
+    number = np.dtype(column.dtype)
+    dtype = str(number)
+    widened = padded and number.kind in "iu"
+    if widened:
+        dtype = "float64"
+    elif padded and number.kind == "b":
+        dtype = "boolean"
+    for start, end in row_bands(column, chunk_rows):
+        text = read_str_chunk(column, start, end)
+        if widened:
             # As the float64 pandas makes of it, so 1 reads as another
             # input's 1.0.
-            dtype, values = "float64", [str(v) for v in array.astype(np.float64).tolist()]
-        elif padded and array.dtype.kind == "b":
-            dtype = "boolean"
-        missing = np.isnan(array) if array.dtype.kind in "fc" else np.zeros(len(array), dtype=bool)
-    else:
-        return "str", values
-    return dtype, [None if gap else value for value, gap in zip(values, missing.tolist())]
+            values.extend(str(float(int(value))) for value in text)
+        elif number.kind in "fc":
+            # A float renders as "nan" only when it is NaN, and a complex
+            # number holds "nan" only where a part is.
+            values.extend(None if "nan" in value else value for value in text)
+        else:
+            values.extend(text)
+    return dtype, values
 
 
 def _write_var_column(

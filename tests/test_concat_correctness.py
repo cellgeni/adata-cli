@@ -9,6 +9,7 @@ output, read back by anndata, must equal.
 
 from __future__ import annotations
 
+import functools
 import re
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence
@@ -1117,6 +1118,21 @@ def test_the_cli_pads_with_nan_unless_given_a_fill_value(tmp_path):
 # F205: an outer join's var columns under --merge
 
 
+@functools.lru_cache(maxsize=None)
+def _anndata_pads_booleans_as_nullable() -> bool:
+    """Whether this anndata pads a boolean var column, for the genes an input
+    lacks under an outer join, as nullable boolean, as anndata 0.13.3 does
+    (scverse/anndata#2609). 0.13.0 to 0.13.2, CI's dependency floors, leave
+    it object, which anndata itself cannot write; concat writes nullable
+    boolean, as 0.13.3 does, whichever is installed."""
+    def one(cell: str, gene: str, value: bool):
+        return ad.AnnData(np.zeros((1, 1), dtype=np.float32), obs=pd.DataFrame(index=[cell]),
+                          var=pd.DataFrame({"b": [value]}, index=[gene]))
+
+    padded = ad.concat([one("c1", "g1", True), one("c2", "g2", False)], join="outer", merge="first")
+    return isinstance(padded.var["b"].dtype, pd.BooleanDtype)
+
+
 @pytest.mark.parametrize("merge", ["first", "same", "unique", "only"])
 def test_an_outer_join_pads_var_columns_before_merging_them_as_anndata_does(tmp_path, backend, merge):
     """F205: under --join outer, an input lacking some of the output's genes
@@ -1157,26 +1173,33 @@ def test_an_outer_join_pads_var_columns_before_merging_them_as_anndata_does(tmp_
         if column == "s":
             # Text with missing values, written as anndata writes it.
             assert isinstance(got.var[column].dtype, pd.CategoricalDtype)
+        elif column == "b" and not _anndata_pads_booleans_as_nullable():
+            # Before anndata 0.13.3, an object column; concat writes what
+            # 0.13.3 does.
+            assert ref.var[column].dtype == object
+            assert isinstance(got.var[column].dtype, pd.BooleanDtype)
         else:
             assert got.var[column].dtype == ref.var[column].dtype, column
 
 
 @pytest.mark.parametrize("merge", ["same", "unique"])
 @pytest.mark.parametrize(
-    "join, a, b",
+    "join, a, b, pads_a_boolean",
     [
-        ("outer", dense(1, 2, dtype=np.int64), dense(1.0, 2.0, np.nan)),
-        ("outer", dense(1, 2, dtype=np.int64), masked(spec.NULLABLE_INTEGER, [1, 2, 0], [False, False, True])),
-        ("outer", dense(True, False), masked(spec.NULLABLE_BOOLEAN, [True, False, False], [False, False, True])),
-        ("outer", categorical(["x", "y"], [0, 1]), categorical(["y", "x"], [1, 0, -1])),
-        ("inner", dense(1.0, 2.0, 3.0, dtype=np.float32), dense(1.0, 2.0, 3.0)),
-        ("inner", categorical(["x", "y", "z"], [0, 1, 2]), strings("x", "y", "z")),
-        ("inner", nullable_text("x", "y", "z", na_value="NaN"), nullable_text("x", "y", "z", na_value="NA")),
+        ("outer", dense(1, 2, dtype=np.int64), dense(1.0, 2.0, np.nan), False),
+        ("outer", dense(1, 2, dtype=np.int64), masked(spec.NULLABLE_INTEGER, [1, 2, 0], [False, False, True]), False),
+        ("outer", dense(True, False), masked(spec.NULLABLE_BOOLEAN, [True, False, False], [False, False, True]), True),
+        ("outer", categorical(["x", "y"], [0, 1]), categorical(["y", "x"], [1, 0, -1]), False),
+        ("inner", dense(1.0, 2.0, 3.0, dtype=np.float32), dense(1.0, 2.0, 3.0), False),
+        ("inner", categorical(["x", "y", "z"], [0, 1, 2]), strings("x", "y", "z"), False),
+        ("inner", nullable_text("x", "y", "z", na_value="NaN"), nullable_text("x", "y", "z", na_value="NA"), False),
     ],
     ids=["int-padded-meets-float", "int-padded-meets-Int64", "bool-padded-meets-boolean",
          "categories-reordered", "float32-meets-float64", "categorical-meets-text", "str-meets-string"],
 )
-def test_same_and_unique_compare_var_columns_by_dtype_as_anndata_does(tmp_path, backend, merge, join, a, b):
+def test_same_and_unique_compare_var_columns_by_dtype_as_anndata_does(
+    tmp_path, backend, merge, join, a, b, pads_a_boolean
+):
     """F205, found in review: with the padding in, var columns compared as
     text alone kept or dropped what anndata does not. anndata compares the
     reindexed columns with `Series.equals`, dtype and all: an int64 column
@@ -1189,6 +1212,13 @@ def test_same_and_unique_compare_var_columns_by_dtype_as_anndata_does(tmp_path, 
     second = _on(backend, tmp_path, "b", ["b0"], ["g1", "g2", "g3"], var={"n": b})
     got = _concat([first, second], backend_path(tmp_path, backend, "out"), join=join, merge=merge)
     ref = _reference([first, second], join=join, merge=merge)
+    if pads_a_boolean and not _anndata_pads_booleans_as_nullable():
+        # Before anndata 0.13.3 the padded column was object, which equals
+        # no nullable boolean, so anndata dropped it; concat keeps it, as
+        # 0.13.3 does.
+        assert "n" not in ref.var
+        assert _cells(got.var["n"]) == [True, False, None]
+        return
     assert list(got.var.columns) == list(ref.var.columns)
     if "n" in ref.var:
         assert _cells(got.var["n"]) == _cells(ref.var["n"])
