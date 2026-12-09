@@ -91,19 +91,99 @@ def _lines(block: bytes) -> List[bytes]:
     return [line[:-1] if line.endswith(b"\r") else line for line in lines]
 
 
-def count_lines(path: Path, block_bytes: int = TEXT_BLOCK_BYTES) -> int:
-    """Lines in a file, not counting blank ones at its end."""
+def count_lines(
+    path: Path, block_bytes: int = TEXT_BLOCK_BYTES, *, first_field: bool = False
+) -> int:
+    """Lines in a file, not counting blank ones at its end.
+
+    With `first_field`, each line's first field is checked as
+    `iter_first_column` will read it: one that opens with a double quote
+    must close on its line, or the file is refused here, before anything
+    is written, rather than when the column is read.
+    """
     total = 0
     trailing_blank = 0
+    number = 0
     with open_binary(path) as fh:
         for block in iter_line_blocks(fh, block_bytes):
+            quoted = first_field and b'"' in block
             for line in _lines(block):
+                number += 1
                 if line.strip():
                     total += trailing_blank + 1
                     trailing_blank = 0
+                    if quoted and line.startswith(b'"'):
+                        try:
+                            split_fields(line, 1)
+                        except _Unclosed:
+                            raise _unclosed(path, number) from None
                 else:
                     trailing_blank += 1
     return total
+
+
+class _Unclosed(Exception):
+    """A quoted field whose closing quote is not on its line."""
+
+
+def _quoted(line: bytes, start: int) -> Tuple[bytes, int]:
+    """The field that opens with the double quote at `line[start]`, read as
+    pandas reads it, and where it ends: at the next tab, or the line's end.
+
+    It runs to the quote that closes it, tabs and all, and `""` inside it
+    is one quote. What follows the closing quote, up to the next tab, is
+    kept, as pandas keeps it.
+    """
+    parts: List[bytes] = []
+    at = start + 1
+    while True:
+        close = line.find(b'"', at)
+        if close < 0:
+            raise _Unclosed
+        parts.append(line[at:close])
+        if line[close + 1 : close + 2] != b'"':
+            break
+        parts.append(b'"')
+        at = close + 2
+    end = line.find(b"\t", close + 1)
+    end = len(line) if end < 0 else end
+    parts.append(line[close + 1 : end])
+    return b"".join(parts), end
+
+
+def split_fields(line: bytes, limit: Optional[int] = None) -> List[bytes]:
+    """The tab-separated fields of `line`, the first `limit` of them if given.
+
+    A field that opens with a double quote is quoted, as pandas' `read_csv`
+    (and so scanpy's `read_10x_mtx` before 1.12.5) and R's `read.delim`
+    (Seurat's `Read10X`) read it: R's `write.table` quotes every name by
+    default. A quote anywhere else is part of the field. A quoted field may
+    not span lines: each line is read on its own, so one that does is
+    refused (`_Unclosed`) rather than misread.
+    """
+    if b'"' not in line:
+        return line.split(b"\t") if limit is None else line.split(b"\t", limit)[:limit]
+    fields: List[bytes] = []
+    at = 0
+    while True:
+        if line[at : at + 1] == b'"':
+            value, end = _quoted(line, at)
+        else:
+            end = line.find(b"\t", at)
+            end = len(line) if end < 0 else end
+            value = line[at:end]
+        fields.append(value)
+        if end >= len(line) or len(fields) == limit:
+            return fields
+        at = end + 1
+
+
+def _unclosed(path: Path, line: int) -> ValueError:
+    return ValueError(
+        f"{Path(path).name}, line {line:,}: a field opens with a double quote "
+        "that does not close on its line. A quoted field may hold tabs, but "
+        "not line breaks."
+    )
 
 
 def iter_first_column(
@@ -113,19 +193,30 @@ def iter_first_column(
 
     A barcodes file has one column, but some tools add more; only the first
     is the barcode. Blank lines at the end are ignored, as `count_lines` does.
+    A quoted field is unquoted (`split_fields`).
     """
     pending: List[str] = []
     blank = 0
+    number = 0
     with open_binary(path) as fh:
         for block in iter_line_blocks(fh, block_bytes):
+            quoted = b'"' in block
             for line in _lines(block):
+                number += 1
                 if not line.strip():
                     blank += 1
                     continue
                 if blank:
                     pending.extend([""] * blank)
                     blank = 0
-                pending.append(line.split(b"\t", 1)[0].decode("utf-8"))
+                if quoted:
+                    try:
+                        first = split_fields(line, 1)[0]
+                    except _Unclosed:
+                        raise _unclosed(path, number) from None
+                else:
+                    first = line.split(b"\t", 1)[0]
+                pending.append(first.decode("utf-8"))
                 if len(pending) >= rows_per_block:
                     yield pending[:rows_per_block]
                     pending = pending[rows_per_block:]
@@ -134,12 +225,20 @@ def iter_first_column(
 
 
 def read_tsv(path: Path) -> List[List[str]]:
-    """Every line of a small tab-separated file, split into fields."""
+    """Every line of a small tab-separated file, split into fields, a
+    quoted field unquoted (`split_fields`)."""
     with open_binary(path) as fh:
         lines = _lines(fh.read())
     while lines and not lines[-1].strip():
         lines.pop()
-    return [line.decode("utf-8").split("\t") for line in lines]
+    rows: List[List[str]] = []
+    for number, line in enumerate(lines, 1):
+        try:
+            fields = split_fields(line)
+        except _Unclosed:
+            raise _unclosed(path, number) from None
+        rows.append([value.decode("utf-8") for value in fields])
+    return rows
 
 
 # ---------------------------------------------------------------------------

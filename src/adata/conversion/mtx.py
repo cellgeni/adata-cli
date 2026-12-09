@@ -23,7 +23,11 @@ integers -- as in the 10x HDF5 import -- where scanpy gives float32; by
 default features are named by gene id instead.
 
 Export writes a Cell Ranger 3 folder: gzipped files, three feature columns,
-entries in barcode order.
+and the entries in the order the matrix stores them: barcode by barcode
+from a CSR or dense matrix, as Cell Ranger writes them, and gene by gene
+from a CSC one. Matrix Market readers (scipy's, and so scanpy's; R's
+`Matrix::readMM`, and so Seurat's) take entries in any order, so a CSC
+matrix is not transposed on disk for the sake of the order.
 """
 
 from __future__ import annotations
@@ -336,7 +340,9 @@ class MtxImport(Converter):
                 f"{folder.features.name} lists {len(rows):,} features, but the "
                 f"matrix has {n_features:,} rows."
             )
-        barcodes = count_lines(folder.barcodes)
+        # Checking each barcode's quoting too, so a quote that does not
+        # close on its line is refused now rather than as obs is written.
+        barcodes = count_lines(folder.barcodes, first_field=True)
         if barcodes != n_barcodes:
             raise ValueError(
                 f"{folder.barcodes.name} lists {barcodes:,} barcodes, but the "
@@ -513,27 +519,39 @@ def _write_uns(root: Any, folder: _Folder, metadata: Dict[str, Any]) -> None:
 # export
 
 
+#: Why a name that would need quoting is refused rather than quoted.
+_NO_QUOTES = (
+    "Readers disagree about quotes -- pandas, R and adata's import unquote a "
+    "quoted field, scanpy 1.12.5 and later read the quotes as part of the "
+    "name -- and Cell Ranger never writes them, so names are not quoted."
+)
+
+
 def _check_text(values: Sequence[str], what: str) -> None:
     """Refuse what the TSV readers would not read back as written.
 
-    A tab or a line break splits the field. pandas (and so scanpy) and R
-    take a field that starts with a double quote for a quoted one, and read
-    on to the next quote, across tabs and lines. pandas reads an empty field
-    as missing, and both skip the blank line an empty barcode makes. scanpy
-    reads barcodes.tsv as comma-separated, so a comma cuts a barcode short.
-    A name may be empty: pandas reads it as missing, as it would read the
-    gap in the table it came from.
+    A tab or a line break splits the field. A field that starts with a
+    double quote is a quoted one to pandas and R, which read on to the
+    closing quote across tabs and lines, and to `convert`'s import, which
+    reads to it within the line (`textio.split_fields`); scanpy 1.12.5 and
+    later read it as written, quotes and all (scverse/scanpy#4329). Quoting
+    would not settle either, so both are refused (`_NO_QUOTES`). pandas
+    reads an empty field as missing, and pandas and R skip the blank line
+    an empty barcode makes. scanpy up to 1.12.4 reads barcodes.tsv as
+    comma-separated, so a comma cuts a barcode short. A name may be empty:
+    pandas reads it as missing, as it would read the gap in the table it
+    came from.
     """
     for value in values:
         if "\t" in value or "\n" in value or "\r" in value:
             raise ValueError(
                 f"A {what} contains a tab or a line break, which would break "
-                f"the TSV file: {value!r}."
+                f"the TSV file: {value!r}. {_NO_QUOTES}"
             )
         if value.startswith('"'):
             raise ValueError(
                 f"A {what} starts with a double quote, which pandas and R read "
-                f"as the start of a quoted field: {value!r}."
+                f"as the start of a quoted field: {value!r}. {_NO_QUOTES}"
             )
         if not value and what != "feature name":
             raise ValueError(
@@ -546,8 +564,8 @@ def _check_text(values: Sequence[str], what: str) -> None:
             )
         if "," in value and what == "barcode":
             raise ValueError(
-                f"A barcode contains a comma, where scanpy, which reads "
-                f"barcodes.tsv as comma-separated, would cut it: {value!r}."
+                f"A barcode contains a comma, where scanpy up to 1.12.4, which "
+                f"reads barcodes.tsv as comma-separated, would cut it: {value!r}."
             )
 
 
@@ -647,6 +665,8 @@ class MtxExport(Converter):
                     comments=_metadata_comment(root),
                 )
                 with console.status(f"[cyan]Writing {literal(source.path)}...[/]"):
+                    # In stored order: by barcode from CSR or dense, by gene
+                    # from CSC (see the module's docstring).
                     write_entries(fh, iter_matrix_entries(matrix, transpose=True))
 
 

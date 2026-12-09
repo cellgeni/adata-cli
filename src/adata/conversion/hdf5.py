@@ -7,9 +7,10 @@ and columns, as `read_hdf` lists the file's keys.
 The dataset's rows are cells (`--transpose`: genes). Its names are the root
 datasets `row_names` and `col_names`, as `read_hdf` takes them, naming the
 dataset's rows and columns; `--obs-names-key` and `--var-names-key` name
-others. Values keep their dtype. The dataset is read as a loom's matrix is
-(`dense.py`): a slab of cells at a time, memory set by the slab whatever its
-chunks.
+others. Values keep their dtype, but for float16 in a CSR X, which becomes
+float32 with a warning (`dense.sparse_dtype`). The dataset is read as a
+loom's matrix is (`dense.py`): a slab of cells at a time, memory set by the
+slab whatever its chunks.
 
 A plain `.h5` is claimed by 10x, so it is read with `--from hdf5`; only
 `.hdf5`, `.he5` and `.hdf` are taken for this format by their extension.
@@ -26,7 +27,7 @@ import numpy as np
 from rich.console import Console
 
 from adata.conversion.base import ConversionPlan, Converter, Options
-from adata.conversion.dense import write_dense_matrix
+from adata.conversion.dense import sparse_dtype, write_dense_matrix
 from adata.conversion.features import STRING_STEP, Target, write_obs_index, write_var
 from adata.elements.write import ensure_anndata_skeleton, set_column_order, write_mapping, write_scalar
 from adata.storage import COMPRESSIONS, open_store
@@ -176,6 +177,12 @@ class Hdf5Import(Converter):
                 f"{count_duplicates(var_index):,} var names repeat an earlier one. "
                 "Pass --make-unique to suffix them as anndata's "
                 "var_names_make_unique does."
+            )
+        if not options.dense and sparse_dtype(matrix_dtype) != matrix_dtype:
+            warnings.append(
+                f"{key}'s float16 values are written as float32: scipy has no "
+                "float16 sparse matrix, so anndata could not read them back. "
+                "--dense keeps them float16."
             )
         for axis in ("obs", "var"):
             if found[axis] is None:

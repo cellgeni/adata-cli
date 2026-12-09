@@ -344,13 +344,16 @@ def write_10x_h5(
     probe_gene_ids: Optional[Sequence[str]] = None,
     filtered_barcodes: Optional[Sequence[bool]] = None,
     untagged: Optional[dict] = None,
+    target_sets: Optional[dict] = None,
 ) -> Path:
     """A Cell Ranger 3+ `*_feature_bc_matrix.h5`.
 
     `extra` features are tags, listed in `_all_tag_keys`; `untagged` ones
     are not. With `probe_gene_ids` it is a probe-barcode (Flex) matrix, whose
     `id` and `name` are the probe's: Cell Ranger then lists `gene_id` among
-    the tags, sorted, and keeps `filtered_probes` untagged.
+    the tags, sorted, and keeps `filtered_probes` untagged. `target_sets`
+    maps a set's name to its features' indices, written as Cell Ranger's
+    `FeatureReference.to_hdf5` writes them: sorted, uint32, compressed.
     """
     n = counts.shape[1]
     with h5py.File(path, "w") as f:
@@ -383,6 +386,12 @@ def write_10x_h5(
         if probe_gene_ids is not None:
             features.create_dataset("gene_id", data=_fixed(probe_gene_ids))
             tag_keys = sorted([*tag_keys, "gene_id"])
+        if target_sets is not None:
+            sets = features.create_group("target_sets")
+            for name, indices in target_sets.items():
+                sets.create_dataset(
+                    name, data=sorted(set(indices)), dtype="uint32", compression="gzip"
+                )
         features.create_dataset("_all_tag_keys", data=_fixed(tag_keys))
         if filtered_barcodes is not None:
             group.create_dataset(

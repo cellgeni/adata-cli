@@ -620,6 +620,94 @@ def test_an_r_loomexperiment_file_reads_its_version_and_float_graphs(tmp_path):
     assert "not a whole number" in _out(result)
 
 
+def _spoil_graph(path: Path, spoil: str) -> None:
+    with h5py.File(path, "a") as f:
+        graph = f["col_graphs/knn"]
+        if spoil == "lengths":
+            b = graph["b"][...]
+            del graph["b"]
+            graph["b"] = b[:-1]
+        elif spoil == "2-D w":
+            w = graph["w"][...]
+            del graph["w"]
+            graph["w"] = w.reshape(-1, 2)
+        elif spoil == "group a":
+            del graph["a"]
+            graph.create_group("a")
+        elif spoil == "text b":
+            b = graph["b"][...]
+            del graph["b"]
+            graph["b"] = np.array([str(v).encode() for v in b])
+
+
+@pytest.mark.parametrize(
+    "spoil,message",
+    [
+        ("lengths", "Graph 'knn' in col_graphs has a, b and w of different lengths: a 60, b 59, w 60."),
+        ("2-D w", "Graph 'knn' in col_graphs: w is a 2-D float32 dataset"),
+        ("group a", "Graph 'knn' in col_graphs: a is a group"),
+        ("text b", "Graph 'knn' in col_graphs: b is a 1-D |S2 dataset"),
+    ],
+)
+def test_a_graph_that_is_no_coo_graph_is_refused_before_any_output(tmp_path, monkeypatch, spoil, message):
+    """F213: a graph's a, b and w lengths, which the file's metadata shows,
+    were compared only while the graph was written, after the output store
+    had been created and obs, var and the attributes written into it."""
+    from adata.conversion import loom
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the write started")
+
+    monkeypatch.setattr(loom.LoomImport, "write", refuse)
+    truth = write_loom(tmp_path / "in.loom")
+    _spoil_graph(truth.path, spoil)
+    with h5py.File(truth.path) as f:
+        lengths = {key: f["col_graphs/knn"][key].shape for key in ("a", "b", "w")
+                   if isinstance(f["col_graphs/knn"][key], h5py.Dataset)}
+    out = tmp_path / "out.h5ad"
+    result = _convert(truth.path, "-o", out)
+    assert result.exit_code == 1
+    assert message in _out(result), (lengths, _out(result))
+    assert "Converting" not in _out(result)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in.loom"], "nothing written"
+
+
+def test_a_vertex_out_of_range_is_refused_as_the_graph_is_read(tmp_path):
+    """F213: what only the data shows, an edge outside the cells, is still
+    refused while the graph is written, and staging leaves nothing."""
+    truth = write_loom(tmp_path / "in.loom")
+    with h5py.File(truth.path, "a") as f:
+        a = f["col_graphs/knn/a"][...]
+        n_cells = len(truth.cell_ids)
+        a[3] = n_cells
+        f["col_graphs/knn/a"][...] = a
+    result = _convert(truth.path, "-o", tmp_path / "out.h5ad")
+    assert result.exit_code == 1
+    assert f"Graph 'knn' has an edge outside 0..{n_cells - 1}" in _out(result)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in.loom"]
+
+
+@pytest.mark.parametrize("dtype", ["<f2", ">f2"], ids=["little-endian", "big-endian"])
+def test_float16_graph_weights_become_float32(tmp_path, dtype):
+    """F211, found in review: a graph's float16 weights became a float16
+    obsp, a CSR anndata cannot read, so it read none of the store: the
+    graph went through the writer F211 fixed for matrices, but not its fix."""
+    truth = write_loom(tmp_path / "in.loom")
+    with h5py.File(truth.path, "a") as f:
+        graph = f["col_graphs/knn"]
+        a, b, w = graph["a"][...], graph["b"][...], graph["w"][...]
+        del graph["w"]
+        graph["w"] = w.astype(dtype)
+    out = tmp_path / "out.h5ad"
+    result = _ok(truth.path, "-o", out)
+    assert "float16 graph weights become float32: col_graphs/knn" in _out(result)
+    got = _read(out).obsp["knn"]
+    assert got.dtype == np.float32
+    n = len(truth.cell_ids)
+    expected = sparse.coo_matrix((w.astype(dtype).astype(np.float32), (a, b)), shape=(n, n))
+    assert np.array_equal(got.toarray(), expected.toarray())
+
+
 def test_baysor_names_genes_by_name(tmp_path):
     truth = write_loom(tmp_path / "b.loom")
     with h5py.File(truth.path, "a") as f:
@@ -702,3 +790,26 @@ def test_loompy_validates_and_anndata_reads_the_looms_the_audit_fixes_write(tmp_
         args += [str(source), str(out), matrix]
     problems = _run(["anndata", "loompy", "scipy"], _CHECK_FIXED_EXPORTS, *args)
     assert problems == [], problems
+
+
+def test_a_store_made_unique_exports_its_genes_as_they_were(tmp_path):
+    """F212, found in review: with the names --make-unique suffixed kept in
+    var["gene_symbols"], the loom export writes them as `Gene`, where it
+    wrote the suffixed var names. `Gene` is the gene's symbol, as the
+    source recorded it, and `Accession` its id."""
+    from tests.conftest import write_10x_h5
+
+    names = ["A", "B", "B", "C", "B"]
+    ids = [f"ENSG{i}" for i in range(5)]
+    source = write_10x_h5(
+        tmp_path / "in.h5", np.ones((4, 5), dtype=np.int32),
+        barcodes=[f"c{i}-1" for i in range(4)], ids=ids, names=names,
+    )
+    h5ad, loom = tmp_path / "x.h5ad", tmp_path / "x.loom"
+    _ok(source, "-o", h5ad, "--var-names", "gene_symbols", "--make-unique")
+    _ok(h5ad, "-o", loom)
+    with h5py.File(source) as f:
+        expected = [v.decode() for v in f["matrix/features/name"][...]]
+    with h5py.File(loom) as f:
+        assert [v.decode() for v in f["row_attrs/Gene"][...]] == expected == names
+        assert [v.decode() for v in f["row_attrs/Accession"][...]] == ids

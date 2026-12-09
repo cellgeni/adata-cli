@@ -48,7 +48,7 @@ Reading gives what `anndata.read_loom` gives, checked against it in CI, with
 four differences: values keep their dtype (velocyto's integer counts stay
 integers, where anndata makes X float32), but for float16, which scipy's
 sparse matrices cannot hold, so it becomes float32 unless `--dense` is
-given; graphs and global attributes are
+given (a graph's float16 weights always do); graphs and global attributes are
 kept, where anndata drops them, and so is the main matrix: a loom with a
 layer named `matrix` was written from an AnnData that had one, so its main
 matrix, that AnnData's X, is X again, where anndata takes `spliced` and
@@ -62,6 +62,13 @@ R's LoomExperiment (graph vertices stored as floats), Baysor (genes in a
 recognised by its name), and R's writers' factors and logicals, which
 become categoricals and booleans rather than their codes.
 
+Each graph is checked before anything is written: its `a`, `b` and `w`
+must each be a 1-D array of numbers, all three of one length, and the
+refusal names the graph and their lengths. A graph group that lacks one
+of the three is no graph, and is left out. An edge whose vertex lies
+outside the cells (or genes) can only be seen in the data, so it is
+refused as the graph is copied, and the output is not kept.
+
 The matrix is read a slab of cells at a time, a whole number of the file's
 chunks along the cells (loompy writes 64 x 64 chunks), so each chunk is
 decompressed once and memory is set by the slab, not the file. A loom
@@ -74,6 +81,12 @@ Writing produces a spec 3.0.0 loom that loompy reads and validates: X (or
 the matrix `--layer` names) as `/matrix`, every layer, obs and var as
 attributes (`CellID`; `Gene` for symbols and `Accession` for ids), 2-D obsm
 and varm, obsp and varp as graphs, and uns scalars as global attributes.
+`Gene` and `Accession` come from var's `gene_symbols` and `gene_ids`
+columns where it has them, and from the var names otherwise. So a store
+converted with `--make-unique` writes the names as they were, which it keeps
+in those columns, not the suffixed var names: `Gene` repeats as the
+source's symbols do, and `anndata.read_loom`, which names genes by `Gene`,
+reads the repeats back.
 anndata 0.7's categoricals are written as their labels, as current ones are.
 Strings are written as loompy writes them, ASCII with XML references. A
 loom's matrices are dense by definition: the summary gives their size before

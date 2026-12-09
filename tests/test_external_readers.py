@@ -192,12 +192,17 @@ warnings.filterwarnings("ignore")
 import numpy as np, scanpy as sc, anndata as ad
 
 folder, h5ad, prefix, compressed, make_unique = sys.argv[1:6]
-ref = sc.read_10x_mtx(
-    folder, var_names="gene_symbols", make_unique=make_unique == "1",
-    gex_only=False, prefix=prefix or None, compressed=compressed == "1",
-)
+kwargs = dict(gex_only=False, prefix=prefix or None, compressed=compressed == "1")
+ref = sc.read_10x_mtx(folder, var_names="gene_symbols", make_unique=make_unique == "1", **kwargs)
 got = ad.read_h5ad(h5ad)
 problems = []
+if make_unique == "1" and "gene_symbols" in got.var and "gene_symbols" not in ref.var:
+    # The names --make-unique suffixed, which scanpy drops and ours keeps
+    # for an export to write (F212): scanpy's names without make_unique.
+    plain = sc.read_10x_mtx(folder, var_names="gene_symbols", make_unique=False, **kwargs)
+    if list(got.var["gene_symbols"]) != list(plain.var_names):
+        problems.append("var['gene_symbols'] is not the names as they were")
+    got.var = got.var.drop(columns="gene_symbols")
 if ref.shape != got.shape:
     problems.append(f"shape {ref.shape} != {got.shape}")
 else:
@@ -243,6 +248,51 @@ def test_an_mtx_folder_imports_as_scanpy_reads_it(tmp_path, layout, make_unique)
         "1" if make_unique else "0",
     )
     assert problems == [], problems
+
+
+_READ_MTX_NAMES = r"""
+import json, sys, warnings
+warnings.filterwarnings("ignore")
+import scanpy as sc
+
+got = sc.read_10x_mtx(sys.argv[1], var_names="gene_symbols", make_unique=False, gex_only=False)
+print("RESULT " + json.dumps({
+    "obs": list(got.obs_names), "var": list(got.var_names),
+    "gene_ids": list(got.var["gene_ids"]), "feature_types": list(got.var["feature_types"]),
+}))
+"""
+
+
+def test_a_quoted_folder_imports_as_scanpy_with_pandas_quoting_reads_it(tmp_path):
+    """F214: a folder quoted as R's write.table quotes it kept its quotes in
+    obs and var, where scanpy, reading the files with pandas' defaults up to
+    1.12.4, unquotes them. 1.12.5 turned quoting off and keeps the quotes;
+    the docs say so, and this checks that they still need to."""
+    ad = pytest.importorskip("anndata")
+
+    def quoted(value: str) -> str:  # R's write.table, qmethod = "double"
+        return '"' + value.replace('"', '""') + '"'
+
+    barcodes = _barcodes(20)
+    ids, names = [f"ENSG{i:05d}" for i in range(5)], ["A", 'say "hi"', "B", "B", "C"]
+    types = ["Gene Expression"] * 5
+    folder = write_10x_mtx(
+        tmp_path / "quoted", _counts(20, 5),
+        barcodes=[quoted(b) for b in barcodes], ids=[quoted(i) for i in ids],
+        names=[quoted(n) for n in names], types=[quoted(t) for t in types],
+    )
+    out = tmp_path / "out.h5ad"
+    _convert(str(folder), "-o", str(out), "--var-names", "gene_symbols")
+    got = ad.read_h5ad(out)
+    ours = {
+        "obs": list(got.obs_names), "var": list(got.var_names),
+        "gene_ids": list(got.var["gene_ids"]), "feature_types": list(got.var["feature_types"]),
+    }
+    assert _run(["scanpy-quoting"], _READ_MTX_NAMES, str(folder)) == ours
+    assert ours == {"obs": barcodes, "var": names, "gene_ids": ids, "feature_types": types}
+    literal = _run(["scanpy"], _READ_MTX_NAMES, str(folder))
+    assert literal["obs"] == [quoted(b) for b in barcodes], "scanpy 1.12.5 keeps the quotes"
+    assert literal["var"] == [quoted(n) for n in names]
 
 
 _COMPARE_VELOCYTO = r"""
@@ -429,7 +479,12 @@ import json, sys, warnings
 warnings.filterwarnings("ignore")
 import numpy as np, scanpy as sc
 
-ref, got = (sc.read_10x_h5(path, gex_only=False) for path in sys.argv[1:3])
+def read(path):
+    if len(sys.argv) > 3 and sys.argv[3] == "mtx":
+        return sc.read_10x_mtx(path, gex_only=False, make_unique=False)
+    return sc.read_10x_h5(path, gex_only=False)
+
+ref, got = (read(path) for path in sys.argv[1:3])
 problems = []
 if ref.shape != got.shape:
     problems.append(f"shape {ref.shape} != {got.shape}")
@@ -471,6 +526,37 @@ def test_scanpy_reads_an_exported_flex_matrix_as_it_reads_the_original(tmp_path,
     _convert(str(h5), "-o", str(h5ad), *flags)
     _convert(str(h5ad), "-o", str(back))
     problems = _run(["scanpy"], _COMPARE_10X_FILES, str(h5), str(back))
+    assert problems == [], problems
+
+
+@pytest.mark.parametrize("to", ["10x-h5", "10x-mtx"])
+def test_scanpy_reads_an_export_of_names_made_unique_as_it_reads_the_original(tmp_path, to):
+    """F212: --var-names gene_symbols --make-unique kept only the suffixed
+    names, so an export wrote them as Cell Ranger's names, and scanpy read
+    back B-1 where the source has B twice. The .h5 also carries target
+    sets (F217), which scanpy must still read past."""
+    counts = _counts(30, 6, seed=2)
+    ids = [f"ENSG{i:05d}" for i in range(6)]
+    names = ["A", "B", "B", "C", "B", "D"]
+    if to == "10x-h5":
+        source = write_10x_h5(
+            tmp_path / "in.h5", counts, barcodes=_barcodes(30), ids=ids, names=names,
+            target_sets={"Panel": [0, 2, 5]},
+        )
+        back = tmp_path / "back.h5"
+    else:
+        source = write_10x_mtx(
+            tmp_path / "in", counts, barcodes=_barcodes(30), ids=ids, names=names,
+            types=["Gene Expression"] * 6,
+        )
+        back = tmp_path / "back"
+    h5ad = tmp_path / "unique.h5ad"
+    _convert(str(source), "-o", str(h5ad), "--var-names", "gene_symbols", "--make-unique")
+    _convert(str(h5ad), "-o", str(back), *(["--to", "10x-mtx"] if to == "10x-mtx" else []))
+    problems = _run(
+        ["scanpy"], _COMPARE_10X_FILES, str(source), str(back),
+        "mtx" if to == "10x-mtx" else "h5",
+    )
     assert problems == [], problems
 
 

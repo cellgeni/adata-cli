@@ -765,12 +765,14 @@ def test_float16_counts_export_as_float32(tmp_path):
         assert np.array_equal(got.X.toarray(), counts)
 
 
+@pytest.mark.parametrize("dtype", ["<f2", ">f2"], ids=["little-endian", "big-endian"])
 @pytest.mark.parametrize("extra", [[], ["--feature-type", "Gene Expression"]])
-def test_a_float16_matrix_imports_as_float32(tenx, tmp_path, counts, extra):
+def test_a_float16_matrix_imports_as_float32(tenx, tmp_path, counts, extra, dtype):
     """F049: a 10x file holding float16 data -- as this export wrote one --
-    was imported into a float16 CSR, which anndata cannot read."""
+    was imported into a float16 CSR, which anndata cannot read. F211, found
+    in review: a big-endian float16 is no `np.float16`, and was not widened."""
     with h5py.File(tenx, "a") as f:
-        data = f["matrix/data"][...].astype(np.float16)
+        data = f["matrix/data"][...].astype(dtype)
         del f["matrix/data"]
         f["matrix/data"] = data
     out = tmp_path / "out.h5ad"
@@ -867,6 +869,198 @@ def test_a_zarr_source_exports_too(tenx, tmp_path, counts):
     got = _read(_ok_import(back, tmp_path))
     assert np.array_equal(got.X.toarray(), counts)
     assert got.uns["cellranger"]["attrs"]["software_version"] == "cellranger-8.0.1"
+
+
+@pytest.mark.parametrize("suffix", [".h5ad", ".zarr"])
+def test_symbols_made_unique_export_as_the_names_they_were(tenx, tmp_path, suffix):
+    """F212: with --var-names gene_symbols --make-unique, the suffixed names
+    were var's only record of the features' names, so an export wrote B-1
+    as Cell Ranger's features/name where the source has B twice."""
+    h5ad, back = tmp_path / f"x{suffix}", tmp_path / "back.h5"
+    _ok(tenx, "-o", h5ad, "--var-names", "gene_symbols", "--make-unique")
+    var = _read(h5ad).var
+    expected = ad.AnnData(np.zeros((1, len(NAMES))), var=pd.DataFrame(index=NAMES))
+    expected.var_names_make_unique()
+    assert list(var.index) == list(expected.var_names)
+    assert list(var["gene_symbols"]) == NAMES, "the names as they were, beside the ids"
+    assert list(var.columns[:2]) == ["gene_ids", "gene_symbols"]
+
+    _ok(h5ad, "-o", back)
+    before, after = _datasets(tenx), _datasets(back)
+    assert sorted(before) == sorted(after)
+    for key in before:
+        if not key.startswith("/"):
+            assert np.array_equal(before[key][0], after[key][0]), key
+            assert before[key][1] == after[key][1], key
+
+
+def test_make_unique_adds_no_column_when_no_name_repeats(tenx, tmp_path):
+    """F212: the unsuffixed names are kept only when --make-unique changes
+    one, so var is laid out as scanpy lays it out otherwise."""
+    out = tmp_path / "ab.h5ad"
+    _ok(tenx, "-o", out, "--var-names", "gene_symbols", "--make-unique",
+        "--feature-type", "Antibody Capture")
+    var = _read(out).var
+    assert list(var.index) == NAMES[6:]
+    assert "gene_symbols" not in var
+
+
+def test_mtx_export_writes_the_names_made_unique_as_they_were(tenx, tmp_path):
+    """F212: the MTX export reads names as the HDF5 one does, so it wrote
+    the suffixed names into features.tsv too."""
+    h5ad, folder = tmp_path / "x.h5ad", tmp_path / "mtx"
+    _ok(tenx, "-o", h5ad, "--var-names", "gene_symbols", "--make-unique")
+    _ok(h5ad, "-o", folder, "--to", "10x-mtx")
+    features = pd.read_csv(folder / "features.tsv.gz", sep="\t", header=None, dtype=str)
+    with h5py.File(tenx) as f:
+        assert list(features[1]) == [v.decode() for v in f["matrix/features/name"][...]]
+        assert list(features[0]) == [v.decode() for v in f["matrix/features/id"][...]]
+
+
+def _targeted(path: Path, target_sets: dict) -> Path:
+    """A targeted matrix: the tenx fixture with Cell Ranger's target sets."""
+    return write_10x_h5(
+        path, _counts(), barcodes=_barcodes(), ids=IDS, names=NAMES, types=TYPES,
+        target_sets=target_sets,
+    )
+
+
+_SETS = {"Pan-Cancer Panel": [0, 2, 3, 5], "Immunology": [1, 2], "Empty": []}
+
+
+@pytest.mark.parametrize(
+    "suffix,flags", [(".h5ad", []), (".zarr", []), (".zarr", ["--zarr-format", "2"])],
+    ids=["h5ad", "zarr3", "zarr2"],
+)
+def test_target_sets_round_trip_through_uns(tmp_path, suffix, flags):
+    """F217: Flex's and targeted assays' features/target_sets was neither
+    read into the store nor written back, so a round trip through an h5ad
+    lost which features each panel targets."""
+    source = _targeted(tmp_path / "in.h5", _SETS)
+    h5ad, back = tmp_path / f"x{suffix}", tmp_path / "back.h5"
+    _ok(source, "-o", h5ad, *flags)
+    sets = _read(h5ad).uns["cellranger"]["target_sets"]
+    assert {name: list(ids) for name, ids in sets.items()} == {
+        name: [IDS[i] for i in indices] for name, indices in _SETS.items()
+    }, "each set by its features' ids"
+
+    _ok(h5ad, "-o", back)
+    before, after = _datasets(source), _datasets(back)
+    assert sorted(before) == sorted(after)
+    for name in _SETS:
+        key = f"matrix/features/target_sets/{name}"
+        assert np.array_equal(before[key][0], after[key][0]), name
+        assert after[key][1] == np.uint32, "uint32, as Cell Ranger writes them"
+
+
+def test_target_sets_follow_var_through_a_subset(tmp_path):
+    """F217: the sets are kept by feature id, not position, so after var is
+    subset and reordered (by anndata here) each set still names its own
+    features, at their new positions."""
+    source = _targeted(tmp_path / "in.h5", _SETS)
+    h5ad, subset, back = tmp_path / "x.h5ad", tmp_path / "sub.h5ad", tmp_path / "back.h5"
+    _ok(source, "-o", h5ad)
+    keep = [5, 2, 7, 0, 1]
+    ad.read_h5ad(h5ad)[:, keep].copy().write_h5ad(subset)
+    _ok(subset, "-o", back)
+    with h5py.File(back) as f:
+        assert [v.decode() for v in f["matrix/features/id"][...]] == [IDS[i] for i in keep]
+        for name, indices in _SETS.items():
+            expected = sorted(keep.index(i) for i in indices if i in keep)
+            assert list(f[f"matrix/features/target_sets/{name}"][...]) == expected, name
+
+
+def test_split_outputs_each_export_their_own_features_of_each_set(tmp_path):
+    """F217: an output that keeps some of the features still records each set
+    whole; its export writes the set's features that it holds."""
+    source = _targeted(tmp_path / "in.h5", _SETS)
+    out = tmp_path / "x.h5ad"
+    _ok(source, "-o", out, "--split-feature-types")
+    for label, columns in (("Gene_Expression", range(6)), ("Antibody_Capture", range(6, 8))):
+        back = tmp_path / f"{label}.h5"
+        _ok(tmp_path / f"x.{label}.h5ad", "-o", back)
+        kept = list(columns)
+        with h5py.File(back) as f:
+            for name, indices in _SETS.items():
+                expected = [kept.index(i) for i in indices if i in kept]
+                assert list(f[f"matrix/features/target_sets/{name}"][...]) == expected
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [[], ["--var-names", "gene_symbols"], ["--make-unique"], ["--var-names", "gene_symbols", "--make-unique"]],
+    ids=["ids", "symbols", "ids-unique", "symbols-unique"],
+)
+def test_a_flex_matrix_round_trips_its_target_sets(tmp_path, flags):
+    """F217: a probe-level (Flex) matrix is where target sets come from;
+    each lists probes, so the sets follow the probe ids, whichever way var
+    is named, and the whole file round trips."""
+    genes = ["ENSG1", "ENSG1", "ENSG2", "ENSG3"]
+    symbols = ["G1", "G1", "G2", "G3"]
+    flex = write_10x_h5(
+        tmp_path / "flex.h5", _counts(n_features=4), barcodes=_barcodes(),
+        ids=[f"{g}|{n}|h{i}" for i, (g, n) in enumerate(zip(genes, symbols))],
+        names=[f"{n}|h{i}" for i, n in enumerate(symbols)],
+        probe_gene_ids=genes,
+        extra={"gene_name": symbols, "probe_region": ["spliced", "unspliced", "spliced", "none"]},
+        untagged={"filtered_probes": [True, False, True, True]},
+        target_sets={"Human WTA": [0, 1, 3], "Custom": [2]},
+    )
+    h5ad, back = tmp_path / "x.h5ad", tmp_path / "back.h5"
+    _ok(flex, "-o", h5ad, *flags)
+    _ok(h5ad, "-o", back)
+    before, after = _datasets(flex), _datasets(back)
+    assert sorted(before) == sorted(after)
+    for key in before:
+        if not key.startswith("/"):
+            assert np.array_equal(before[key][0], after[key][0]), key
+            assert before[key][1] == after[key][1], key
+
+
+def test_an_empty_target_sets_group_round_trips(tmp_path):
+    """F217, found in review: a file whose target_sets group holds no set
+    lost the group, where Cell Ranger writes it for an empty set list."""
+    source = _targeted(tmp_path / "in.h5", {})
+    h5ad, back = tmp_path / "x.h5ad", tmp_path / "back.h5"
+    _ok(source, "-o", h5ad)
+    assert dict(_read(h5ad).uns["cellranger"]["target_sets"]) == {}
+    _ok(h5ad, "-o", back)
+    with h5py.File(source) as before, h5py.File(back) as after:
+        assert list(before["matrix/features/target_sets"]) == []
+        assert list(after["matrix/features/target_sets"]) == []
+
+
+def test_target_sets_of_repeated_ids_warn(tmp_path):
+    """F217, found in review: sets are matched by id, so where the exported
+    ids repeat (Cell Ranger's never do), a set holds every feature with the
+    id, and the export says so."""
+    source = _targeted(tmp_path / "in.h5", {"Panel": [0, 2]})
+    h5ad, back = tmp_path / "x.h5ad", tmp_path / "back.h5"
+    _ok(source, "-o", h5ad)
+    obj = ad.read_h5ad(h5ad)
+    obj.var["gene_ids"] = [IDS[0], IDS[0], *IDS[2:]]
+    obj.write_h5ad(h5ad)
+    result = _ok(h5ad, "-o", back)
+    assert "1 target-set entries name a feature id that several exported features share" in _out(result)
+    with h5py.File(back) as f:
+        assert list(f["matrix/features/target_sets/Panel"][...]) == [0, 1, 2]
+
+
+def test_a_target_set_that_lists_no_feature_indices_is_left_out(tmp_path):
+    """F217: a set that is not a 1-D array of feature indices is left out
+    with a warning, and the others are kept: the matrix reads without it."""
+    source = _targeted(tmp_path / "in.h5", {"Good": [0, 1]})
+    with h5py.File(source, "a") as f:
+        sets = f["matrix/features/target_sets"]
+        sets["Too far"] = np.array([0, len(IDS)], dtype=np.uint32)
+        sets["Fractions"] = np.array([0.5])
+        sets["Grid"] = np.zeros((2, 2), dtype=np.uint32)
+    out = tmp_path / "x.h5ad"
+    result = _ok(source, "-o", out)
+    assert "Not kept: features/target_sets Fractions, Grid, Too far" in _out(result)
+    with h5py.File(source) as f:
+        assert len(f["matrix/features/target_sets"]) == 4
+    assert list(_read(out).uns["cellranger"]["target_sets"]) == ["Good"]
 
 
 # ---------------------------------------------------------------------------
