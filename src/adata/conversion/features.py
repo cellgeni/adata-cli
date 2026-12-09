@@ -117,19 +117,34 @@ def annotate(
         index = list(pick(names))
     if options.make_unique:
         unique = make_index_unique(index)
-        if options.var_names == "gene_ids" and unique != index:
-            # Ids that repeat -- a probe-level matrix's, several probes to a
-            # gene -- are not ids once suffixed. The originals are kept
-            # beside the symbols, so an export writes them rather than the
-            # suffixed names.
-            kept: Dict[str, np.ndarray] = {}
-            for key, values in picked.items():
-                kept[key] = values
-                if key == "gene_symbols":
-                    kept["gene_ids"] = ids
-            picked = kept
+        if unique != index:
+            # Names that repeat are not the source's names once suffixed:
+            # ids repeat in a probe-level matrix, several probes to a gene,
+            # and symbols whenever two genes share one. The originals are
+            # kept in the column that holds them in the other layout --
+            # gene_ids beside the symbols, gene_symbols beside the ids -- so
+            # an export writes them rather than the suffixed names.
+            column, originals, beside = (
+                ("gene_ids", ids, "gene_symbols") if options.var_names == "gene_ids"
+                else ("gene_symbols", np.asarray(index, dtype=object), "gene_ids")
+            )
+            picked = _insert_after(picked, beside, column, originals)
         index = unique
     return Target(label=label, keep=keep, var_names=index, columns=picked)
+
+
+def _insert_after(
+    columns: Dict[str, np.ndarray], after: str, key: str, values: np.ndarray
+) -> Dict[str, np.ndarray]:
+    """`columns` with `key` added right after `after`, or first without it."""
+    if after not in columns:
+        return {key: values, **columns}
+    out: Dict[str, np.ndarray] = {}
+    for name, column in columns.items():
+        out[name] = column
+        if name == after:
+            out[key] = values
+    return out
 
 
 def plan_targets(
@@ -522,3 +537,49 @@ def recorded_feature_keys(root: Any) -> Optional[List[str]]:
         return None
     return read_str_all(meta["feature_keys"])
 
+
+def recorded_target_sets(
+    root: Any, ids: Sequence[str], warnings: List[str]
+) -> Optional[Dict[str, np.ndarray]]:
+    """The target sets an import recorded, each as Cell Ranger writes it:
+    the sorted indices, as uint32, of its features among `ids`, the ids of
+    the features exported. None when the import recorded none.
+
+    The import keeps each set as its features' ids, so it follows var
+    through a subset: a feature var no longer has drops out of the set, as
+    Cell Ranger drops it when it subsets a matrix. A set that is not a
+    list of ids is not written, with a warning. Cell Ranger's ids are
+    unique; where the exported ones repeat, an id stands for every feature
+    that has it, and a warning says so.
+    """
+    meta = cellranger_meta(root)
+    if meta is None or "target_sets" not in meta or not is_group(meta["target_sets"]):
+        return None
+    group = meta["target_sets"]
+    where: Dict[str, List[int]] = {}
+    for position, value in enumerate(ids):
+        where.setdefault(value, []).append(position)
+    sets: Dict[str, np.ndarray] = {}
+    skipped: List[str] = []
+    shared = 0
+    for name in group.keys():
+        item = group[name]
+        if not is_dataset(item) or spec.encoding_type(item) != spec.STRING_ARRAY:
+            skipped.append(name)
+            continue
+        found = [where.get(value, ()) for value in read_str_all(item)]
+        shared += sum(1 for positions in found if len(positions) > 1)
+        positions = [p for matches in found for p in matches]
+        sets[name] = np.unique(np.asarray(positions, dtype=np.int64)).astype(np.uint32)
+    if skipped:
+        warnings.append(
+            f"Not written: uns['cellranger']['target_sets'] {', '.join(skipped)} -- "
+            "each set there is a list of feature ids."
+        )
+    if shared:
+        entries = "entry names" if shared == 1 else "entries name"
+        warnings.append(
+            f"{shared:,} target-set {entries} a feature id that several "
+            "exported features share; each set holds every feature with the id."
+        )
+    return sets

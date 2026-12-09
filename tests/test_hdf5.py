@@ -215,6 +215,59 @@ def test_repeated_gene_names_warn_or_are_made_unique(tmp_path):
     assert list(_read(tmp_path / "u.h5ad").var_names)[:2] == ["Gene0", "Gene0-1"]
 
 
+@pytest.mark.parametrize("dtype", ["<f2", ">f2"], ids=["little-endian", "big-endian"])
+@pytest.mark.parametrize("transpose", [False, True], ids=["cells-as-rows", "genes-as-rows"])
+@pytest.mark.parametrize("suffix", [".h5ad", ".zarr"])
+def test_a_float16_dataset_goes_sparse_as_float32(tmp_path, suffix, transpose, dtype):
+    """F211: a float16 dataset became a float16 CSR, which anndata cannot
+    read: scipy has no float16 sparse matrix. The 10x and loom imports
+    widened it to float32; the plain HDF5 import, through the same writer
+    as loom's, did not. Found in review: a big-endian float16 is no
+    `np.float16`, so it was not widened either."""
+    values = (np.arange(60, dtype=np.float32).reshape(12, 5) % 7 / 8).astype(dtype)
+    truth = write_hdf5_matrix(tmp_path / "half.hdf5", values, transpose=transpose)
+    out = tmp_path / f"out{suffix}"
+    result = _ok(truth.path, "-o", out, "--key", truth.key,
+                 *(["--transpose"] if transpose else []))
+    assert "float16 values are written as float32" in _out(result)
+    with h5py.File(truth.path) as f:
+        stored = f[truth.key][...]
+    got = _read(out).X
+    assert sparse.issparse(got) and got.dtype == np.float32
+    assert np.array_equal(got.toarray(), (stored.T if transpose else stored).astype(np.float32))
+
+
+@pytest.mark.parametrize("suffix", [".h5ad", ".zarr"])
+def test_a_float16_dataset_kept_dense_stays_float16(tmp_path, suffix):
+    """F211: only a sparse X widens; dense, anndata reads float16 as it is."""
+    values = (np.arange(60, dtype=np.float32).reshape(12, 5) % 7 / 8).astype(np.float16)
+    truth = write_hdf5_matrix(tmp_path / "half.hdf5", values)
+    out = tmp_path / f"out{suffix}"
+    result = _ok(truth.path, "-o", out, "--key", truth.key, "--dense")
+    assert "written as float32" not in _out(result), "nothing widens, so no warning"
+    got = _read(out).X
+    assert got.dtype == np.float16
+    assert np.array_equal(got, values)
+
+
+@pytest.mark.parametrize("shape", [(3, 0), (0, 3), (0, 0)], ids=["no-genes", "no-cells", "neither"])
+@pytest.mark.parametrize("suffix", [".h5ad", ".zarr"])
+def test_dense_writes_an_empty_axis_as_sparse_does(tmp_path, suffix, shape):
+    """F215: --dense chunked a matrix of no genes one gene wide, which h5py
+    refuses ("Chunk shape must not be greater than data shape"), though the
+    same dataset converted without --dense. Both now give the empty matrix
+    anndata reads."""
+    truth = write_hdf5_matrix(tmp_path / "empty.hdf5", np.zeros(shape, dtype=np.float32))
+    shapes = []
+    for dense in (False, True):
+        out = tmp_path / f"out.{'dense' if dense else 'csr'}{suffix}"
+        _ok(truth.path, "-o", out, "--key", truth.key, *(["--dense"] if dense else []))
+        got = _read(out)
+        assert isinstance(got.X, np.ndarray) == dense
+        shapes.append(got.X.shape)
+    assert shapes == [shape, shape]
+
+
 @pytest.mark.parametrize("dense", [False, True], ids=["csr", "dense"])
 def test_a_complex_matrix_keeps_its_dtype(tmp_path, dense):
     """Complex datasets were refused as not numeric, though anndata stores

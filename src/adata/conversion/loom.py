@@ -19,7 +19,7 @@ lists the same four):
 
 * values keep their dtype, where anndata casts X to float32 (but for
   float16, which no scipy sparse matrix holds: it becomes float32 unless
-  kept dense);
+  kept dense, and in a graph's weights always);
 * graphs become obsp/varp and global attributes `uns["loom"]`, where
   anndata drops them; and the main matrix is never dropped: with a layer
   named `matrix` (a loom written from an AnnData that had one), X is the
@@ -57,7 +57,7 @@ from rich.console import Console
 
 from adata.conversion import scope
 from adata.conversion.base import ConversionPlan, Converter, Options
-from adata.conversion.dense import slab_size, write_dense_matrix
+from adata.conversion.dense import slab_size, sparse_dtype, write_dense_matrix
 from adata.conversion.features import (
     STRING_STEP,
     Target,
@@ -294,7 +294,10 @@ class LoomImport(Converter):
             for name, ds in (("matrix", matrix), *layers.items()):
                 if ds.dtype.kind not in "biuf":
                     raise ValueError(f"{name} holds {ds.dtype} values, which a loom may not.")
-            half = [name for name, ds in (("matrix", matrix), *layers.items()) if ds.dtype == np.float16]
+            half = [
+                name for name, ds in (("matrix", matrix), *layers.items())
+                if sparse_dtype(ds.dtype) != ds.dtype
+            ]
             if half and not options.dense:
                 warnings.append(
                     f"float16 matrices become float32: {', '.join(half)}. scipy's sparse "
@@ -398,13 +401,19 @@ class LoomImport(Converter):
                 )
 
             graphs = {
-                kind: [
-                    name for name, graph in handle[kind].items()
-                    if isinstance(graph, h5py.Group) and {"a", "b", "w"} <= set(graph)
-                ]
+                kind: _plan_graphs(handle[kind], kind)
                 for kind in ("col_graphs", "row_graphs")
                 if isinstance(handle.get(kind), h5py.Group)
             }
+            half_weights = [
+                f"{kind}/{name}" for kind, names in graphs.items() for name in names
+                if sparse_dtype(handle[kind][name]["w"].dtype) != handle[kind][name]["w"].dtype
+            ]
+            if half_weights:
+                warnings.append(
+                    f"float16 graph weights become float32: {', '.join(half_weights)}. "
+                    "A graph is a sparse matrix, and scipy's, so anndata's, have no float16."
+                )
             version = _version(handle)
             velocyto = any(
                 key.startswith("velocyto") for key in attrs
@@ -678,13 +687,53 @@ def _copy_rows(ds: h5py.Dataset, parent: Any, name: str) -> None:
         target[lo : lo + STRING_STEP] = ds[lo : lo + STRING_STEP]
 
 
+def _plan_graphs(group: h5py.Group, kind: str) -> List[str]:
+    """The COO graphs in `group`, each checked before the output exists.
+
+    What the file's metadata shows is checked here: `a`, `b` and `w` must
+    each be a 1-D array of numbers, and all three one length. A vertex out
+    of range only the data can show, so `_write_graph` refuses it as it
+    reads the edges. A group without all three is not a graph, and is left
+    out as before.
+    """
+    names = []
+    for name, graph in group.items():
+        if not isinstance(graph, h5py.Group) or not {"a", "b", "w"} <= set(graph):
+            continue
+        parts = {key: graph[key] for key in ("a", "b", "w")}
+        for key, part in parts.items():
+            if not (isinstance(part, h5py.Dataset) and part.ndim == 1 and part.dtype.kind in "biuf"):
+                what = (
+                    f"a {part.ndim}-D {part.dtype} dataset" if isinstance(part, h5py.Dataset)
+                    else "a group"
+                )
+                raise ValueError(
+                    f"Graph {name!r} in {kind}: {key} is {what}, where a graph "
+                    "holds a 1-D array of numbers."
+                )
+        lengths = {key: part.shape[0] for key, part in parts.items()}
+        if len(set(lengths.values())) > 1:
+            raise ValueError(
+                f"Graph {name!r} in {kind} has a, b and w of different lengths: "
+                + ", ".join(f"{key} {n:,}" for key, n in lengths.items()) + "."
+            )
+        names.append(name)
+    return names
+
+
 def _write_graph(graph: h5py.Group, root: Any, key: str, name: str, n: int) -> None:
-    """A COO graph as an n x n CSR matrix, its edges sorted through buckets."""
+    """A COO graph as an n x n CSR matrix, its edges sorted through buckets.
+
+    `_plan_graphs` has checked that `a`, `b` and `w` are 1-D and of one
+    length; a vertex outside the axis is refused here, as it is read.
+    """
     a, b, w = graph["a"], graph["b"], graph["w"]
     m = a.shape[0]
-    if b.shape[0] != m or w.shape[0] != m:
-        raise ValueError(f"Graph {name!r} has a, b and w of different lengths.")
     step = 1 << 20
+    # float16 weights as float32, read so, before duplicate edges are
+    # summed: an obsp of float16 is a CSR anndata cannot read, and then it
+    # reads none of the store; summed in float16, two weights can overflow.
+    weight = sparse_dtype(w.dtype)
 
     def coordinates(ds: h5py.Dataset, lo: int) -> np.ndarray:
         values = np.asarray(ds[lo : lo + step])
@@ -698,7 +747,7 @@ def _write_graph(graph: h5py.Group, root: Any, key: str, name: str, n: int) -> N
             rows, cols = coordinates(a, lo), coordinates(b, lo)
             if rows.size and (rows.min() < 0 or rows.max() >= n or cols.min() < 0 or cols.max() >= n):
                 raise ValueError(f"Graph {name!r} has an edge outside 0..{n - 1}.")
-            yield rows, cols, np.asarray(w[lo : lo + step])
+            yield rows, cols, np.asarray(w[lo : lo + step]).astype(weight, copy=False)
 
     counts = np.zeros(n, dtype=np.int64)
     grouped, last = True, -1
@@ -707,10 +756,10 @@ def _write_graph(graph: h5py.Group, root: Any, key: str, name: str, n: int) -> N
         if rows.size:
             grouped = grouped and rows[0] >= last and bool((np.diff(rows) >= 0).all())
             last = int(rows[-1])
-    appender = CsrAppender(root[key], name, shape=(n, n), data_dtype=w.dtype)
+    appender = CsrAppender(root[key], name, shape=(n, n), data_dtype=weight)
     write_runs(
         blocks(), n_rows=n, n_targets=1, destinations=[[appender]], scratch_parent=root,
-        grouped=grouped, canonical=False, counts=counts, value_dtype=w.dtype, chunk=step,
+        grouped=grouped, canonical=False, counts=counts, value_dtype=weight, chunk=step,
     )
     appender.finish()
 
@@ -745,32 +794,18 @@ def slab_cells(n_genes: int, itemsize: int, chunk_width: int) -> int:
 def _write_matrix(ds: h5py.Dataset, root: Any, places: List[str], detail: _Import) -> None:
     """One loom matrix, read once, written to every place that holds it.
 
-    float16 goes sparse as float32: a CSR of float16, which scipy has no
-    sparse matrix for, is one anndata cannot read back.
+    float16 goes sparse as float32 (`dense.sparse_dtype`): a CSR of
+    float16, which scipy has no sparse matrix for, is one anndata cannot
+    read back.
     """
     parents = [
         (root, "X") if place == "X" else (root["layers"], place.split("/", 1)[1])
         for place in places
     ]
-    source = _AsFloat32(ds) if ds.dtype == np.float16 and not detail.dense else ds
     write_dense_matrix(
-        source, parents, cells_axis=1, dense=detail.dense, compression=detail.compression,
+        ds, parents, cells_axis=1, dense=detail.dense, compression=detail.compression,
         zarr_format=detail.zarr_format, slab_bytes=SLAB_BYTES,
     )
-
-
-class _AsFloat32:
-    """A float16 dataset read as float32, a slice at a time: what
-    `write_dense_matrix` reads (shape, chunks, dtype, slices) and no more."""
-
-    dtype = np.dtype(np.float32)
-
-    def __init__(self, ds: h5py.Dataset) -> None:
-        self._ds = ds
-        self.shape, self.chunks = ds.shape, ds.chunks
-
-    def __getitem__(self, key: Any) -> np.ndarray:
-        return np.asarray(self._ds[key]).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------

@@ -418,6 +418,79 @@ def test_count_lines_and_first_column(tmp_path):
     ]
 
 
+#: Lines as R's `write.table` and others quote them, and the corner cases
+#: of pandas' rules: only a field that opens with a quote is quoted, `""`
+#: inside it is a quote, it may hold tabs, and what follows its closing
+#: quote is kept.
+QUOTED_LINES = [
+    '"AAAC-1"\t"A1BG"\t"Gene Expression"',
+    '"a ""quoted"" name"\tx',
+    '"tab\tinside"\t"b"',
+    '""\t"x"',
+    '"a"b\tc',
+    '"a"b"c\td',
+    'mid"dle\t"q"',
+    ' "space first"\tx',
+    '"é"\t"ü"',
+    'plain\tfields\tonly',
+    '"ends with a tab"\t',
+]
+
+
+def _pandas_rows(path: Path, width: int) -> list:
+    pd = pytest.importorskip("pandas")
+    frame = pd.read_csv(
+        path, sep="\t", header=None, dtype=str, na_filter=False, names=list(range(width))
+    )
+    return [list(row) for row in frame.itertuples(index=False)]
+
+
+@pytest.mark.parametrize("line", QUOTED_LINES)
+def test_quoted_fields_read_as_pandas_reads_them(tmp_path, line):
+    """F214: fields were split on tabs and kept their quotes, where pandas
+    (as scanpy's read_10x_mtx called it before 1.12.5) unquotes them, as
+    R's read.delim does: a folder written by R's write.table,
+    which quotes every name, came in with every name in quotes."""
+    from adata.formats.textio import read_tsv
+
+    path = tmp_path / "features.tsv"
+    path.write_bytes((line + "\n" + line + "\n").encode("utf-8"))
+    rows = read_tsv(path)
+    assert rows == _pandas_rows(path, len(rows[0]))
+    first = [value for block in iter_first_column(path, 1) for value in block]
+    assert first == [row[0] for row in rows]
+
+
+def test_quoted_fields_read_as_pandas_reads_them_across_blocks(tmp_path):
+    """F214: the first column unquotes in every block, a quote in one block
+    or none, as pandas reads the file whole."""
+    lines = [f'"BC{i}-1"\tx' if i % 3 else f"BC{i}-1" for i in range(500)]
+    path = tmp_path / "barcodes.tsv.gz"
+    path.write_bytes(gzip.compress(("\n".join(lines) + "\n").encode()))
+    got = [value for block in iter_first_column(path, 7, block_bytes=64) for value in block]
+    assert got == [row[0] for row in _pandas_rows(path, 2)]
+
+
+@pytest.mark.parametrize("reader", ["first column", "every field", "line count"])
+def test_a_quoted_field_spanning_lines_is_refused(tmp_path, reader):
+    """F214: each line is read on its own, so a quoted field holding a line
+    break -- which pandas reads on into the next line -- is refused with
+    its line, not read as two fields. Counting the lines checks the first
+    field too, so the import refuses it while planning."""
+    from adata.formats.textio import read_tsv
+
+    path = tmp_path / "barcodes.tsv"
+    path.write_bytes(b'"AAAC-1"\n"two\nlines"\nGGG-1\n')
+    with pytest.raises(ValueError, match=r"barcodes.tsv, line 2: a field opens with a double quote"):
+        if reader == "first column":
+            list(iter_first_column(path, 10))
+        elif reader == "every field":
+            read_tsv(path)
+        else:
+            count_lines(path, block_bytes=4, first_field=True)
+    assert count_lines(path) == 4, "unchecked, it counts lines as before"
+
+
 def test_the_integer_formatter_matches_python():
     rng = np.random.default_rng(6)
     a = rng.integers(-10**12, 10**12, size=500)
