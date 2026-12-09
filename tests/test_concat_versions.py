@@ -98,3 +98,36 @@ def test_a_csc_concat_with_varp_opens_in_the_release_that_wrote_the_inputs(
     assert read_back(out, "bool((a.layers['counts'].toarray() == a.layers['dense']).all())") == "True"
     assert read_back(out, "sorted(a.varp)") == "['corr']"
     assert read_back(out, "a.obs['cell_type'].cat.ordered") == "True"
+
+
+def test_an_outer_joins_padding_opens_in_the_release_that_wrote_the_inputs(
+    store, tmp_path, fmt, read_back
+):
+    """F204, F205: an outer join now pads a dense layer's cells for the genes
+    an input lacks with NaN, where it wrote 0, and `--merge first` pads the
+    first input's var columns for them, where it dropped every column: a
+    boolean column becomes nullable-boolean and plain text a categorical
+    with code -1. The release that wrote the inputs, 0.8 to 0.13, opens the
+    output and reads the padding as missing."""
+    genes = tmp_path / "genes.txt"
+    genes.write_text("gene_0\ngene_1\ngene_2\n")
+    fewer = tmp_path / f"fewer.{fmt}"
+    result = runner.invoke(app, ["subset", str(store), "--var", str(genes), "-o", str(fewer)])
+    assert result.exit_code == 0, _out(result)
+
+    out = tmp_path / f"merged.{fmt}"
+    result = runner.invoke(app, [
+        "concat", str(fewer), str(store), "-o", str(out),
+        "--join", "outer", "--merge", "first", "--index-unique", "-",
+    ])
+    assert result.exit_code == 0, _out(result)
+
+    assert read_back(out, "a.shape") == f"({2 * N_OBS}, 4)"
+    # NaN is the one value unequal to itself; numpy is not imported there.
+    assert read_back(out, "int((a.layers['dense'] != a.layers['dense']).sum())") == str(N_OBS)
+    assert read_back(out, "int((a.X.toarray() != a.X.toarray()).sum())") == "0"
+    for column in ("gene_ids", "highly_variable", "feature_types"):
+        assert read_back(out, f"a.var[{column!r}].isna().tolist()") == str([False] * 3 + [True])
+    assert read_back(out, "list(a.var['gene_ids'].astype(object)[:3])") == str(
+        ["ENSG0", "ENSG1", "ENSG2"]
+    )
