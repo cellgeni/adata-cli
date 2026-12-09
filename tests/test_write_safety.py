@@ -457,16 +457,16 @@ def test_a_full_disk_at_the_final_flush_fails_rather_than_replacing_the_source(
 # F015: --chunk
 
 
-def _chunk_options():
-    """Every (command path, --chunk option) in the CLI, hidden ones too."""
+def _chunk_commands():
+    """Every command path in the CLI that takes --chunk, hidden ones too."""
     import typer
 
-    found = []
+    found = set()
 
     def walk(command, path):
-        for param in getattr(command, "params", []):
-            if "--chunk" in getattr(param, "opts", []):
-                found.append((" ".join(path), param))
+        params = getattr(command, "params", [])
+        if any("--chunk" in getattr(param, "opts", []) for param in params):
+            found.add(" ".join(path))
         for name, sub in getattr(command, "commands", {}).items():
             walk(sub, path + [name])
 
@@ -474,18 +474,37 @@ def _chunk_options():
     return found
 
 
+# Rich draws typer's errors in a panel, so a message that wraps carries the
+# panel's borders (box-drawing characters) into the text.
+_PANEL = re.compile("[\u2500-\u257f]")
+
+
+def _refuses_chunk_below_one(result) -> bool:
+    """Whether typer refused --chunk for its bound: click words it "x>=1",
+    and typer 0.29, which no longer uses click, "greater than or equal to 1"."""
+    text = " ".join(_PANEL.sub(" ", _out(result)).split())
+    return "Invalid value for '--chunk'" in text and (
+        "x>=1" in text or "greater than or equal to 1" in text
+    )
+
+
 def test_every_chunk_option_refuses_zero_and_below():
     """F015: subset and split took --chunk -1, skipped the copy loop, and
     wrote an all-zero dense X with exit 0; --chunk 0 failed with range()'s
     message. Every command's --chunk now shares one bounded definition."""
-    options = _chunk_options()
-    commands = {path for path, _ in options}
+    commands = _chunk_commands()
     assert {
         "subset", "split", "concat", "recast", "convert",
         "export dataframe", "export array", "export sparse", "import array",
     } <= commands
-    for path, param in options:
-        assert getattr(param.type, "min", None) == 1, path
+    # Checked by running each command, since typer 0.29's options have no
+    # `.type` to read the bound from. The bound is checked before the
+    # missing arguments, so the command needs nothing else.
+    for path in sorted(commands):
+        for chunk in ("0", "-1"):
+            result = runner.invoke(app, [*path.split(), "--chunk", chunk])
+            assert result.exit_code == 2, (path, chunk, _out(result))
+            assert _refuses_chunk_below_one(result), (path, chunk, _out(result))
 
 
 @pytest.mark.parametrize("chunk", ["0", "-1"])
@@ -504,7 +523,7 @@ def test_a_chunk_below_one_is_refused_before_anything_is_written(
 
     result = runner.invoke(app, _args(argv))
     assert result.exit_code == 2
-    assert "x>=1" in _out(result)
+    assert _refuses_chunk_below_one(result), _out(result)
     assert _snapshot(src) == before
     assert not (tmp_path / "parts").exists()
 
