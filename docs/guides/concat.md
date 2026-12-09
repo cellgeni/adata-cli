@@ -28,7 +28,7 @@ backend.
 | `--join` | var of the output | Cells' values for genes an input lacks |
 |---|---|---|
 | `inner` (default) | the genes every input has | none: those genes are dropped |
-| `outer` | every gene any input has | zero in a sparse matrix; `--fill-value` (default 0) in a dense one |
+| `outer` | every gene any input has | zero in a sparse matrix; NaN in a dense one, as in anndata, or `--fill-value` |
 
 ## Where each cell came from: labels and keys
 
@@ -69,8 +69,9 @@ merge strategy says what the output keeps:
 | `only` | exactly one input has it at all |
 
 `--merge` applies to var's columns and to varm, compared on the output's
-genes: in an outer join, an input lacking some of them counts as not having
-the entry. `--uns-merge` applies to uns.
+genes. In an outer join, an input lacking some genes still has its var
+columns, missing for those genes, as anndata pads them; it counts as not
+having a varm entry. `--uns-merge` applies to uns.
 
 ```bash
 adata concat a.h5ad b.h5ad -o m.h5ad --merge same --uns-merge first

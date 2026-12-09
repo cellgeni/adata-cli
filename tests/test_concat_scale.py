@@ -185,24 +185,24 @@ def test_concat_with_one_input_open_at_a_time_matches_anndata(tmp_path, monkeypa
 
     one, every = ad.read_h5ad(tmp_path / "one.h5ad"), ad.read_h5ad(tmp_path / "all.h5ad")
     ref = ad.concat([ad.read_h5ad(p) for p in paths], join=join, merge="first",
-                    uns_merge="same", label="batch", keys=["a", "b", "c"], fill_value=0)
+                    uns_merge="same", label="batch", keys=["a", "b", "c"])
     for got in (one, every):
         assert list(got.var_names) == list(ref.var_names)
         assert np.array_equal(got.X.toarray(), ref.X.toarray())
-        assert np.allclose(got.layers["dense"], ref.layers["dense"])
+        assert np.allclose(got.layers["dense"], ref.layers["dense"], equal_nan=True)
         assert np.array_equal(got.layers["csr"].toarray(), ref.layers["csr"].toarray())
         assert np.allclose(got.obsm["X_pca"], ref.obsm["X_pca"])
         assert list(got.obs.columns) == list(ref.obs.columns)
         for column in ref.obs.columns:
             assert [str(v) for v in got.obs[column]] == [str(v) for v in ref.obs[column]], column
         assert got.uns["title"] == ref.uns["title"] == "atlas"
+        # Under an outer join anndata pads each input's var columns, varm and
+        # varp for the genes it lacks. concat pads var's columns too; varm
+        # and varp it still counts as lacking, so `first` finds none of them.
+        assert [str(v) for v in got.var["gene_ids"]] == [str(v) for v in ref.var["gene_ids"]]
         if join == "inner":
-            # Under an outer join anndata pads an input's var columns, varm
-            # and varp for the genes it lacks; concat counts that input as
-            # lacking them, so `first` finds none here.
             assert sorted(got.varm) == sorted(ref.varm) == ["loadings"]
             assert sorted(got.varp) == sorted(ref.varp) == ["corr"]
-            assert list(got.var["gene_ids"]) == list(ref.var["gene_ids"])
     pd.testing.assert_frame_equal(one.obs, every.obs)
     assert np.array_equal(one.X.toarray(), every.X.toarray())
 

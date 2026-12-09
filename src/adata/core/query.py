@@ -136,10 +136,17 @@ class Column:
 Predicate = Callable[[Dict[str, Any]], np.ndarray]
 
 
+#: How deep parentheses may nest. Each level costs the parser three Python
+#: frames and the predicate one, so this keeps both far below Python's
+#: recursion limit of 1,000, whatever calls them.
+MAX_NESTING = 100
+
+
 class _Parser:
     def __init__(self, tokens: Sequence[Token]) -> None:
         self.tokens = list(tokens)
         self.pos = 0
+        self.depth = 0
 
     def peek(self) -> Optional[Token]:
         return self.tokens[self.pos] if self.pos < len(self.tokens) else None
@@ -163,41 +170,54 @@ class _Parser:
             raise QueryError(f"Unexpected {token.text!r} in query.")
         return node
 
+    # A chain of `or` (or `and`) terms is one list, evaluated in a loop, and
+    # a run of `not` one count. Folded one operator at a time, as they were,
+    # a query generated with 1,200 terms nested 1,200 functions deep and
+    # failed with "maximum recursion depth exceeded".
+
     def parse_or(self) -> Predicate:
-        left = self.parse_and()
+        operands = [self.parse_and()]
         while self.peek() is not None and self.peek().kind == "or":
             self.take()
-            right = self.parse_and()
-            left = _combine(left, right, np.logical_or)
-        return left
+            operands.append(self.parse_and())
+        return _combine(operands, np.logical_or)
 
     def parse_and(self) -> Predicate:
-        left = self.parse_term()
+        operands = [self.parse_term()]
         while self.peek() is not None and self.peek().kind == "and":
             self.take()
-            right = self.parse_term()
-            left = _combine(left, right, np.logical_and)
-        return left
+            operands.append(self.parse_term())
+        return _combine(operands, np.logical_and)
 
     def parse_term(self) -> Predicate:
+        negations = 0
+        while self.peek() is not None and self.peek().kind == "not":
+            self.take()
+            negations += 1
         token = self.peek()
         if token is None:
             raise QueryError("Unexpected end of query.")
 
-        if token.kind == "not":
-            self.take()
-            inner = self.parse_term()
-            return lambda cols: np.logical_not(inner(cols))
-
         if token.kind == "lparen":
+            if self.depth >= MAX_NESTING:
+                raise QueryError(
+                    f"The query nests parentheses more than {MAX_NESTING} deep; "
+                    "write it with fewer levels, such as a list: "
+                    "`col in (a, b, c)`."
+                )
             self.take()
+            self.depth += 1
             inner = self.parse_or()
+            self.depth -= 1
             closing = self.take()
             if closing.kind != "rparen":
                 raise QueryError("Unbalanced parentheses in query.")
-            return inner
+        else:
+            inner = self.parse_comparison()
 
-        return self.parse_comparison()
+        if negations % 2:
+            return lambda cols: np.logical_not(inner(cols))
+        return inner
 
     def parse_comparison(self) -> Predicate:
         name_token = self.take()
@@ -255,8 +275,20 @@ class _Parser:
         return items
 
 
-def _combine(left: Predicate, right: Predicate, op: Any) -> Predicate:
-    return lambda cols: op(left(cols), right(cols))
+def _combine(operands: List[Predicate], op: Any) -> Predicate:
+    """One predicate of `operands` joined by `op` (`np.logical_or` or
+    `np.logical_and`), each evaluated in turn into one mask."""
+    if len(operands) == 1:
+        return operands[0]
+
+    def run(cols: Dict[str, Any]) -> np.ndarray:
+        # A copy, so that the first operand's own array is never written to.
+        mask = np.array(operands[0](cols), dtype=bool)
+        for operand in operands[1:]:
+            op(mask, operand(cols), out=mask)
+        return mask
+
+    return run
 
 
 def _column(cols: Dict[str, Any], name: str) -> Column:

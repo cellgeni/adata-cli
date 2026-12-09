@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import os
 from collections import Counter
 from contextlib import ExitStack
@@ -94,13 +95,40 @@ def _decode_attr(value: Any) -> Any:
 
 
 def _read_name_file(path: Path) -> Set[str]:
+    """The names in a names file, one a line, blank lines skipped.
+
+    Read as `utf-8-sig`, which drops the byte-order mark Excel and Windows
+    Notepad put before "UTF-8" text. Read as plain UTF-8, the mark stayed on
+    the first name, which then matched nothing, and that row was left out
+    with only a count in a warning.
+    """
     names: Set[str] = set()
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8-sig") as f:
         for line in f:
             line = line.strip()
             if line:
                 names.add(line)
     return names
+
+
+#: How many of the names that match nothing a warning shows.
+SHOWN_UNMATCHED = 10
+
+
+def _unmatched_warning(missing: Set[str], given: int, axis: str, name_file: Path) -> str:
+    """The warning naming the names of a names file that match no row:
+    the first few in sorted order, and how many more there are. Only those
+    few are sorted, since a list of a million barcodes without the `-1`
+    the index carries matches none of them."""
+    shown = heapq.nsmallest(SHOWN_UNMATCHED, missing)
+    listed = ", ".join(literal(repr(name)) for name in shown)
+    if len(missing) > SHOWN_UNMATCHED:
+        listed += f" and {len(missing) - SHOWN_UNMATCHED:,} more"
+    verb = "matches" if len(missing) == 1 else "match"
+    return (
+        f"[yellow]Warning: {len(missing):,} of the {given:,} {axis} names in "
+        f"{literal(repr(str(name_file)))} {verb} no {axis} row: {listed}[/]"
+    )
 
 
 def indices_from_name_set(
@@ -1357,9 +1385,10 @@ def _select_axis(
     names_ds, _ = resolve_index(src[axis], axis)
     indices, missing, repeated = indices_from_name_set(names_ds, keep)
     if missing:
-        console.print(
-            f"[yellow]Warning: {len(missing)} {axis} names not found in file[/]"
-        )
+        # Named, not only counted: a count alone hid a first name that a
+        # byte-order mark kept from matching. With nothing matched at all,
+        # the refusal follows.
+        console.print(_unmatched_warning(missing, len(keep), axis, name_file))
     if repeated:
         # The index repeats names, so a name can stand for several rows;
         # all of them are kept, as anndata's `isin` keeps them.

@@ -7,11 +7,14 @@ The stems come from `util.names.unique_names`, which split, convert's
 from __future__ import annotations
 
 import csv
+import random
+import re
+import unicodedata
 
 import numpy as np
 import pytest
 
-from adata.util.names import unique_names
+from adata.util.names import MAX_STEM_BYTES, same_file_key, sanitize_label, unique_names
 from tests.conftest import write_10x_h5
 from tests.test_subset_oracle import _out, invoke, ok, read_anndata, write_anndata
 
@@ -129,3 +132,102 @@ def test_split_writes_missing_labels_and_empty_labels_to_different_stores(
         assert [row["anndatas"].rsplit("/", 1)[-1] for row in manifest] == [
             f"NA{src.suffix}", f"NA_1{src.suffix}", f"x{src.suffix}"
         ]
+
+
+# ---------------------------------------------------------------------------
+# F209, F210: long labels and labels in other scripts
+
+
+def _manifest(parts, src):
+    """The manifest's value -> store name, which split writes as a list."""
+    with open(parts / f"{src.stem}_manifest.csv", newline="", encoding="utf-8") as fh:
+        return {row["value"]: row["anndatas"].rsplit("/", 1)[-1] for row in csv.DictReader(fh)}
+
+
+def test_split_cuts_a_label_too_long_for_a_file_name(tmp_path, backend):
+    """F209: a label is a stem as it is, so one over the 255 bytes a file
+    name holds planned fine, then failed with "File name too long" while
+    staging. Stems are now cut to MAX_STEM_BYTES bytes, between characters,
+    and two labels the cut makes alike get their own stores, as pandas
+    groups them."""
+    long_x = "x" * 300
+    long_y = "x" * 250 + "y"
+    wide = "日本" * 60
+    labels = ["short", long_x, long_y, wide, "short", long_x]
+    obs = pd.DataFrame({"grp": pd.Categorical(labels)}, index=[f"c{i}" for i in range(len(labels))])
+    source = ad.AnnData(np.arange(2 * len(labels), dtype=np.float32).reshape(-1, 2), obs=obs)
+    src = write_anndata(source, tmp_path, backend)
+    parts = tmp_path / "parts"
+    ok("split", src, "--by", "grp", "-o", parts)
+
+    stores = _manifest(parts, src)
+    assert set(stores) == set(labels)
+    assert len(set(stores.values())) == len(stores)
+    for label, name in stores.items():
+        assert len(name.encode("utf-8")) <= MAX_STEM_BYTES + len("_1") + len(src.suffix)
+        assert list(read_anndata(parts / name).obs_names) == list(obs.index[obs.grp == label])
+    assert stores["short"] == f"short{src.suffix}"
+    assert stores[long_x] == "x" * MAX_STEM_BYTES + src.suffix
+    assert stores[long_y] == "x" * MAX_STEM_BYTES + "_1" + src.suffix
+    assert stores[wide] == "日本" * 33 + src.suffix  # 198 bytes: a character is not split
+
+
+def test_split_keeps_letters_and_digits_of_every_script(tmp_path, backend):
+    """F210: stems kept only [A-Za-z0-9_.-], so `Zürich` was written as
+    `Zrich` and `日本語` as `NA`, the name of the rows with no value. Letters,
+    digits and combining marks of every script are kept now, as written in
+    NFC; `Zürich` written with a combining diaeresis (NFD) is one file name
+    with it on macOS, so it gets a store of its own. The stores hold what
+    pandas groups under each label."""
+    labels = ["Zürich", "日本語", "plain", "Zu\u0308rich", "हिन्दी", "Ελλάδα", "café 2", "★", None]
+    obs = pd.DataFrame({"grp": pd.Categorical(labels)}, index=[f"c{i}" for i in range(len(labels))])
+    source = ad.AnnData(np.ones((len(labels), 2), dtype=np.float32), obs=obs)
+    src = write_anndata(source, tmp_path, backend)
+    parts = tmp_path / "parts"
+    ok("split", src, "--by", "grp", "-o", parts)
+
+    stems = {
+        "Zürich": "Zürich", "日本語": "日本語", "plain": "plain", "Zu\u0308rich": "Zürich_1",
+        "हिन्दी": "हिन्दी", "Ελλάδα": "Ελλάδα", "café 2": "café_2", "★": "NA_1", None: "NA",
+    }
+    for label, stem in stems.items():
+        rows = obs.grp.isna() if label is None else obs.grp == label
+        got = read_anndata(parts / f"{stem}{src.suffix}")
+        assert list(got.obs_names) == list(obs.index[rows.to_numpy(bool)]), label
+
+
+def _old_sanitize(label):
+    """sanitize_label as 0.17.11 had it, for ASCII labels."""
+    text = (label or "").strip()
+    if not text:
+        return "NA"
+    text = text.replace("/", "_").replace("\\", "_")
+    text = re.sub(r"\s+", "_", text)
+    text = re.sub(r"[^A-Za-z0-9_.-]+", "", text)
+    return text or "NA"
+
+
+def test_ascii_labels_that_fit_keep_the_stems_they_had():
+    """F209, F210: the stems of ASCII labels that fit are what they were,
+    so the feature types of convert's --split-feature-types and Parse's
+    samples keep their file names."""
+    rng = random.Random(0)
+    alphabet = "".join(chr(c) for c in range(32, 127)) + "\t"
+    labels = ["Gene Expression", "Antibody Capture", "CRISPR Guide Capture", "T/NK", "CD4+", "a b", ""]
+    labels += ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, MAX_STEM_BYTES))) for _ in range(2_000)]
+    for label in labels:
+        assert sanitize_label(label) == _old_sanitize(label), repr(label)
+    assert sanitize_label("x" * (MAX_STEM_BYTES + 1)) == "x" * MAX_STEM_BYTES
+
+
+def test_stems_that_name_one_file_on_some_filesystem_are_told_apart():
+    """F210: with letters of every script kept, two stems can differ in
+    case beyond ASCII (`Ä`, `ä`) or in how a letter is composed, and still
+    be one file on macOS. unique_names compares them as it does."""
+    nfd = unicodedata.normalize("NFD", "Zürich")
+    stems = unique_names(["Zürich", nfd, "ZÜRICH", "Straße", "STRASSE"])
+    # `ZÜRICH_1` would be `Zürich_1`'s file, which the NFD spelling took.
+    assert stems == {"Zürich": "Zürich", nfd: "Zürich_1", "ZÜRICH": "ZÜRICH_2", "Straße": "Straße",
+                     "STRASSE": "STRASSE_1"}
+    keys = [same_file_key(stem) for stem in stems.values()]
+    assert len(set(keys)) == len(keys)

@@ -112,6 +112,17 @@ A name list keeps every row with a listed name, as anndata's
 barcode names one cell per sample, and all of them are kept. `subset` says
 how many of the names matched more than one row.
 
+A name list is read as UTF-8, one name a line, with blank lines and the
+spaces around a name ignored. A byte-order mark at its start, which Excel
+and Windows Notepad write before "UTF-8" text, is dropped, as pandas drops
+it. Names that match no row are named in a warning, the first ten in
+sorted order and how many more there are, and the rest of the list is
+kept:
+
+```text
+Warning: 2 of the 1,200 obs names in 'barcodes.txt' match no obs row: 'AAACCTG', 'AAAGATG'
+```
+
 Every element is narrowed as anndata's subsetting narrows it: layers, `obsp`
 and `varp` on both their axes, `obsm` and `varm` arrays of any rank on their
 first, and `obsm` and `varm` dataframes as `obs` and `var` are. A store
@@ -317,8 +328,16 @@ adata split data.h5ad --by cluster -o out/ --min-size 50
 | `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
 
 Labels are sanitised for use as filenames, and a label that is a safe
-filename already keeps it. Collisions get a numeric suffix, and so do labels
-that differ only in case (`B`, `b_1`), which would be one file on macOS and
+filename already keeps it. Letters and digits of every script are kept, as
+written in NFC (`Zürich`, `日本語`), with `_`, `.` and `-`; whitespace and
+slashes become `_`, the rest of the punctuation is dropped, and a label
+left with nothing becomes `NA`. A label is cut to 200 bytes (of UTF-8),
+between characters, so that a file name made from it fits the 255 bytes
+most filesystems allow, with room for the extension and the files written
+beside an output while it is staged. Collisions get a numeric suffix: labels
+that sanitise alike, labels the cut makes alike, and labels that differ only
+in case (`B`, `b_1`) or in how a letter is composed (`ü` as one character
+or as `u` and a combining mark), which would be one file on macOS and
 Windows: `CD4`, `CD4_1` and `CD4+` give `CD4`, `CD4_1` and `CD4_2`.
 `convert --split-feature-types` and `--all-samples` name their outputs the
 same way.
@@ -350,11 +369,11 @@ adata concat a.h5ad b.h5ad -o m.h5ad --keys a,b --index-unique - --uns-merge sam
 |---|---|
 | `--output`, `-o` | Output path (required) |
 | `--join`, `-j` | `inner` (shared vars only) or `outer` (their union) |
-| `--label` | Add an obs column recording each cell's source |
+| `--label` | Add an obs column recording each cell's source; a name no column can have (empty, `.`, `..`, holding `/`, or one of Zarr's metadata files) is refused |
 | `--keys` | Names for the inputs; defaults to their filenames |
 | `--index-unique` | Delimiter for suffixing obs names with their key |
 | `--merge` / `--uns-merge` | `drop` (default), `same`, `unique`, `first`, `only` |
-| `--fill-value` | Value for dense cells introduced by an outer join; an integer matrix that cannot hold it becomes float64 |
+| `--fill-value` | Value for the cells of a dense matrix that an input lacks under an outer join: NaN by default, as anndata pads them; `0` gives the old fill. An integer matrix that cannot hold it becomes float64 |
 | `--chunk`, `-C` | Row chunk size while streaming (at least 1) |
 | `--zarr-format` | Zarr version to write; defaults to the inputs' when they agree, otherwise v3 |
 | `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
@@ -385,7 +404,10 @@ Missing values stay missing:
 - Text with missing values (from a categorical, a nullable column, or an
   input without the column) is written as a categorical whose missing rows
   have code -1, as anndata writes it, which every anndata release reads. If
-  an input already used a `nullable-string-array`, the output does too.
+  an input already used a `nullable-string-array`, the output does too, with
+  the inputs' `na-value`: pandas' `str` (NaN for a missing value) stays
+  `str`, and `str` meeting `string` (pd.NA) gives `string`, as pandas
+  gives it.
 - Integers padded for an input without the column become float with NaN, as
   pandas pads them; booleans become `nullable-boolean`.
 - A column plain in one input and nullable in another is nullable in the
@@ -403,8 +425,14 @@ their columns following `--join`. Like X, an entry must be stored the same
 way in every input (CSR, CSC or dense); concat refuses a mix before writing,
 and `adata recast` can convert one to match. var's columns, varm (a SCope
 import's `Regulons`, pycisTopic's `topic_region`) and varp follow `--merge`,
-compared on the output's genes: an input lacking some of them, as in an
-outer join, counts as not having the entry. Sparse varp entries are compared
+compared on the output's genes. Under an outer join, an input lacking some
+of those genes still has its var columns, missing for the genes it lacks,
+as anndata reindexes them, so `first` keeps the first input's column: a
+categorical's code is -1 there, a nullable column's mask is set, and a float
+column holds NaN; an integer column becomes float64 with NaN, a boolean one
+`nullable-boolean` and plain text a categorical, as pandas pads them and
+anndata writes them. varm and varp entries are not padded yet: an input
+lacking some of the genes counts as not having the entry. Sparse varp entries are compared
 by value, whatever their format (CSR or CSC) and dtype, and stored zeros
 count as absent, as in anndata; a sparse entry never equals a dense one,
 where anndata's answer depends on which input comes first. Without
@@ -415,9 +443,17 @@ meaning when they come from different inputs. anndata's own
 `concat_on_disk` refuses these too.
 
 Dense matrices and obsm arrays keep the first input's chunking and
-compression, as sparse ones do. A dense integer matrix stays integer unless
-an outer join fills cells with a `--fill-value` it cannot hold, such as 0.5
-or NaN; then it becomes float64.
+compression, as sparse ones do.
+
+Under `--join outer`, the cells of a dense X or layer that an input has no
+value for, the genes it lacks, are NaN, as `anndata.concat` pads them: a
+gene an input never measured is missing, not measured at zero. Before
+0.17.12 they were 0; `--fill-value 0` gives that fill again. Sparse matrices
+leave those cells out, so they read as zeros, as in anndata. A dense integer
+matrix stays integer when no cell is filled, as under `--join inner`; when
+cells are filled with a value it cannot hold, NaN by default or 0.5, it
+becomes float64, as anndata's does. A float matrix keeps its dtype when
+cells are filled (float32 stays float32), where anndata's becomes float64.
 
 concat opens its inputs as it needs them, at most 64 at once (or a quarter
 of the process's file descriptor limit, `ulimit -n`, if that is fewer), so
