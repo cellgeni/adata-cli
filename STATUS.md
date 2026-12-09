@@ -7,6 +7,7 @@ moves; the plan of record for the current item is in the section below.
 
 | Version | What | Issues |
 |---|---|---|
+| 0.17.12 | December audit fixes, wave 2 (fidelity): `concat` pads an outer join as anndata does (NaN in dense matrices, var columns before `--merge`, a text column's missing value); queries of thousands of terms; names files with a byte-order mark; `split` names in every script, long labels cut; float16 sparse matrices widened, `--make-unique` names kept for export, Flex target sets, quoted MTX names, loom graphs checked first; the image on typer 0.29, rich 15 and numpy 2.5 | #141, #142, #159 |
 | 0.17.11 | December audit fixes, wave 1 (safety): HDF5, Zarr, pickle and image inputs checked more closely; a failed swap of several outputs undone whole, a dead run's lock taken over by one run at a time, a killed run's scratch named (Xenium's unpack folder aside); every `import` checks before it copies, and an imported `obs` column is one anndata reads; a reader that stops early ends any command with exit 0; only a reviewed tag on `main` publishes | #135, #136, #137, #138, #139, #140 |
 | 0.17.10 | numcodecs 0.16.6 or later, which refuses to unpickle unless asked; the image no longer ships 0.16.5 | #134 |
 | 0.17.9 | A Zarr store naming a codec adata does not decode is refused when opened: numcodecs' `pickle`, which a v2 store could name for any text array, ran its author's code on the first read | #132 |
@@ -36,8 +37,11 @@ The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings
 codecs that ran code, in 0.17.9 with advisory GHSA-q5v7-469m-2xj2; and B0b
 (#134), a patched numcodecs, in 0.17.10. Wave 1 (B1-B6, #135-#140), on
 safety, is done in 0.17.11, with advisory GHSA-44m4-cx93-4p4p for B3's
-image formats. Next is wave 2 (B7 and B8, #141 and #142, on fidelity) for
-0.17.12. F251, which B3's review found, has no batch yet (below).
+image formats. Wave 2 (B7 and B8, #141 and #142), on fidelity, is done in
+0.17.12. Next is wave 3 (B9, B10 and B11, #143-#145, on streaming) for
+0.17.13, with wave 4 (B12 and B13, #146 and #147). F251, which B3's review
+found, and an outer join's dropped layers, which B7's found, have no batch
+yet (below).
 
 Repository settings: the workflow token, the publishing environments and
 the tag ruleset were applied on 2026-12-04, and the `quay` environment,
@@ -46,19 +50,20 @@ vulnerability reporting and CodeQL on 2026-12-06. The ruleset on `main`
 waits for B12 (#146) to rename two jobs; it, deleting merged branches and
 the housekeeping are in S (#148).
 
-Dependabot's first pull requests, held until 0.17.11 was out:
-- #159 (the lock: typer 0.29, rich 15, numpy 2.5 and six more) passes
-  once rebased onto `main`. Its only failures were the two `--chunk`
-  tests in `test_write_safety.py`, since typer 0.29 words the refusal
-  differently and its options have no `.type`. They now accept either
-  wording, and run each command rather than read the option.
-- #158 (the actions, most across a major version) makes F232's bumps,
-  which B12 (#146) owns, and leaves no action on Node 20. Each action's
-  breaking changes were read against the workflows on 2026-12-09: none
-  touches an input or output they use. Next: a rebase for a fresh run,
-  the maintainer's merge, then a TestPyPI dispatch from `main` before
-  0.17.12. Quay's metadata and login steps and the benchmark's push job
-  first run at 0.17.12.
+Dependabot's first pull requests were merged on 2026-12-09, after
+0.17.11:
+- #158 (the actions, most across a major version) made F232's bumps, for
+  B12 (#146), and left no action on Node 20. Each action's breaking
+  changes were read against the workflows first: none touches an input or
+  output they use.
+- #159 (the lock: typer 0.29, rich 15, numpy 2.5 and six more) passed once
+  #163 changed the two `--chunk` tests in `test_write_safety.py` to accept
+  typer 0.29's wording, and to run each command rather than read the
+  option's `.type`.
+
+A TestPyPI dispatch from `main` at 716c37c then ran the publish workflow's
+tests, build and upload with the new actions, end to end. Quay's metadata
+and login steps and the benchmark's push job first run at the 0.17.12 tag.
 
 The fixes from the October 2026 audit (epic #87, 164 findings in 16
 batches) finished with 0.17.6. The batch names B1 to B10 in the follow-ups
@@ -66,6 +71,36 @@ below are October's.
 
 ## Follow-ups noticed
 
+- From wave 2 of the December audit fixes (0.17.12):
+  - `concat --join outer` leaves out a layer, or an obsm entry, that only
+    some inputs have; `anndata.concat` keeps it, padded as it pads X. This
+    predates 0.17.12 and needs a ref and a batch (#165).
+  - `--make-unique` in the loom, HDF5, text and cisTopic imports keeps no
+    unsuffixed names, so an export of what they wrote writes the suffixed
+    ones: F212, fixed for the 10x-style imports, through other importers.
+    For loom, the import could keep the naming attribute as a column when
+    `--make-unique` changes a name (#164).
+  - `recast` refuses float16 for a sparse layout by comparing with
+    `np.dtype("float16")`, so `recast --layout csr` on a float16 X stored
+    big-endian writes a `>f2` CSR that anndata cannot read; it should use
+    `conversion/dense.sparse_dtype`'s test (#164).
+  - `create` reads `--obs-names` and `--var-names` lists as plain UTF-8,
+    so a byte-order mark stays on the first name there: F207's cause,
+    fixed in `subset` (#165).
+  - `convert --split-feature-types`, `--all-samples` and the MuData export
+    put the output's own stem before a label's (`out.<label>.h5ad`), which
+    the 200-byte cut of a label does not allow for, so a long output name
+    with a long label can still pass 255 bytes. A budget passed to
+    `unique_names` by those callers would close it. The MuData export
+    also claims its stems with `claim()`, which compares exactly, so `RNA`
+    and `rna` are one file on macOS and Windows (#165).
+  - `formats/validate.check_element_name` keeps its own, case-sensitive
+    copy of the rule now in `util/names.column_name_problem`, so `import
+    dataframe` of a column named `.ZATTRS` into a Zarr v2 store fails part
+    way on macOS. Calling the shared rule would fix it, and would also
+    refuse `_index` and names over 255 bytes (#165).
+  - For B12 (#146): `test_concat_versions.py`, which checks concat against
+    anndata 0.8 to 0.13, runs in no CI job (#165).
 - From wave 1 of the December audit fixes (0.17.11):
   - F251, from B3's review (#155): in a MuData store, an import replaces
     `mod`, `obsmap`, `varmap` or a whole modality (`mod/rna`) as it would
@@ -227,8 +262,8 @@ below are October's.
     item, Dependabot came with #139 in 0.17.11, and the 3.14 leg and
     Codecov are in #146).
   - Under an outer join, an input lacking some genes counts as lacking varm
-    and varp entirely; anndata pads them (B3b; the var columns are F205 in
-    #141).
+    and varp entirely; anndata pads them (B3b; var's columns are padded
+    since 0.17.12, #141).
 - From wave 1 of the October audit fixes:
   - The dense tile path's temporaries run to about 10-17x the budget, a
     constant factor rather than growth with the input (B2a).
