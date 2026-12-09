@@ -233,6 +233,29 @@ def test_stems_that_name_one_file_on_some_filesystem_are_told_apart():
     assert len(set(keys)) == len(keys)
 
 
+@pytest.mark.perf
+def test_naming_labels_the_cut_makes_alike_costs_linear_work(monkeypatch):
+    """F209, found in review: each label's numeric suffix was searched for
+    from 1, so labels that the 200-byte cut makes alike cost probes that grew
+    with the square of their number: 4,000 of them took 2.7 s. Counted, not
+    timed: the probes of `same_file_key` stay a few a label."""
+    import adata.util.names as names
+
+    calls = [0]
+    real = names.same_file_key
+
+    def counted(stem):
+        calls[0] += 1
+        return real(stem)
+
+    monkeypatch.setattr(names, "same_file_key", counted)
+    for n in (500, 2_000):
+        calls[0] = 0
+        stems = names.unique_names(["p" * 250 + str(i) for i in range(n)])
+        assert len(set(stems.values())) == n
+        assert calls[0] <= 5 * n, (n, calls[0])
+
+
 def test_stems_are_distinct_files_on_this_filesystem(tmp_path):
     """F210, with the filesystem as the oracle: every stem unique_names gives
     is a file of its own here. On macOS, whose disks ignore case and how a

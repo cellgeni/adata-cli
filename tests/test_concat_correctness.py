@@ -1171,14 +1171,12 @@ def test_an_outer_join_pads_var_columns_before_merging_them_as_anndata_does(tmp_
         ("outer", categorical(["x", "y"], [0, 1]), categorical(["y", "x"], [1, 0, -1])),
         ("inner", dense(1.0, 2.0, 3.0, dtype=np.float32), dense(1.0, 2.0, 3.0)),
         ("inner", categorical(["x", "y", "z"], [0, 1, 2]), strings("x", "y", "z")),
-        ("inner", strings("x", "y", "z"), nullable_text("x", "y", "z", na_value="NaN")),
         ("inner", nullable_text("x", "y", "z", na_value="NaN"), nullable_text("x", "y", "z", na_value="NA")),
     ],
     ids=["int-padded-meets-float", "int-padded-meets-Int64", "bool-padded-meets-boolean",
-         "categories-reordered", "float32-meets-float64", "categorical-meets-text", "text-meets-str",
-         "str-meets-string"],
+         "categories-reordered", "float32-meets-float64", "categorical-meets-text", "str-meets-string"],
 )
-def test_same_and_unique_compare_var_columns_by_dtype_as_anndata_does(tmp_path, merge, join, a, b):
+def test_same_and_unique_compare_var_columns_by_dtype_as_anndata_does(tmp_path, backend, merge, join, a, b):
     """F205, found in review: with the padding in, var columns compared as
     text alone kept or dropped what anndata does not. anndata compares the
     reindexed columns with `Series.equals`, dtype and all: an int64 column
@@ -1187,23 +1185,45 @@ def test_same_and_unique_compare_var_columns_by_dtype_as_anndata_does(tmp_path, 
     kept. Without padding, float32 never equals float64, nor a categorical
     plain text, though their text is the same."""
     genes_a = ["g1", "g2"] if join == "outer" else ["g1", "g2", "g3"]
-    first = _store(tmp_path / "a.h5ad", ["a0"], genes_a, var={"n": a})
-    second = _store(tmp_path / "b.h5ad", ["b0"], ["g1", "g2", "g3"], var={"n": b})
-    got = _concat([first, second], tmp_path / "out.h5ad", join=join, merge=merge)
+    first = _on(backend, tmp_path, "a", ["a0"], genes_a, var={"n": a})
+    second = _on(backend, tmp_path, "b", ["b0"], ["g1", "g2", "g3"], var={"n": b})
+    got = _concat([first, second], backend_path(tmp_path, backend, "out"), join=join, merge=merge)
     ref = _reference([first, second], join=join, merge=merge)
     assert list(got.var.columns) == list(ref.var.columns)
     if "n" in ref.var:
         assert _cells(got.var["n"]) == _cells(ref.var["n"])
 
 
-@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("merge", ["same", "unique"])
+def test_plain_text_equals_the_same_str_text_on_every_backend(tmp_path, backend, merge):
+    """F205, found in review: plain text and a nullable `str` column (NaN for
+    a missing value) holding the same values are one dtype to anndata on
+    h5ad, so `same` keeps the column, as concat does. From Zarr, anndata
+    reads plain text as object, which equals no `str` column, and drops it;
+    concat keeps it there too, as it does for uns: the values decide, not
+    how one backend hands them back."""
+    first = _on(backend, tmp_path, "a", ["a0"], ["g1", "g2"], var={"n": strings("x", "y")})
+    second = _on(backend, tmp_path, "b", ["b0"], ["g1", "g2"],
+                 var={"n": nullable_text("x", "y", na_value="NaN")})
+    got = _concat([first, second], backend_path(tmp_path, backend, "out"), merge=merge)
+    ref = _reference([first, second], merge=merge)
+    assert list(got.var["n"]) == ["x", "y"]
+    if backend == "h5ad":
+        assert list(ref.var["n"]) == ["x", "y"]
+    else:
+        assert _read(first).var["n"].dtype == object and "n" not in ref.var
+
+
+@pytest.mark.parametrize("layouts", [("plain", "plain"), ("gzip", "gzip"), ("plain", "gzip"), ("gzip", "plain")])
 @pytest.mark.parametrize("fill", [None, 0])
-def test_the_free_space_check_counts_what_an_outer_joins_fill_adds(tmp_path, monkeypatch, compressed, fill):
+def test_the_free_space_check_counts_what_an_outer_joins_fill_adds(tmp_path, monkeypatch, layouts, fill):
     """F204, found in review: an outer join's NaN fill makes an integer matrix
     float64, twice what int32 inputs hold, but the free-space check asked
     for the inputs' size alone, so an HDF5 output could fill the disk part
     way. It now counts the filled cells and the wider dtype, scaled by how
-    well the inputs compress."""
+    well the first input compresses, whose layout the output takes: a
+    blend of every input's understated an uncompressed first input beside
+    a compressed second."""
     import adata.core.concat as concat_mod
     from adata.util.staging import disk_size
 
@@ -1212,9 +1232,10 @@ def test_the_free_space_check_counts_what_an_outer_joins_fill_adds(tmp_path, mon
                         lambda output, needed, check=True: asked.append(needed() if callable(needed) else needed))
     rng = np.random.default_rng(0)
     paths = []
-    for stem, genes in (("a", [f"g{j}" for j in range(200)]), ("b", [f"g{j}" for j in range(20, 220)])):
+    inputs = (("a", [f"g{j}" for j in range(200)]), ("b", [f"g{j}" for j in range(20, 220)]))
+    for (stem, genes), layout in zip(inputs, layouts):
         x = rng.integers(0, 50, (600, 200)).astype(np.int32)
-        X = chunked(x, (100, 50)) if compressed else x
+        X = chunked(x, (100, 50)) if layout == "gzip" else x
         paths.append(_store(tmp_path / f"{stem}.h5ad", [f"{stem}{i}" for i in range(600)], genes,
                             X=X, layers={"counts": matrix(x)}))
     out = tmp_path / "out.h5ad"
@@ -1256,3 +1277,24 @@ def test_a_label_that_cannot_name_a_column_is_refused_before_anything_is_written
     got = _concat([a, b], tmp_path / "named.h5ad", label=" ")
     ref = _reference([a, b], label=" ", keys=["a", "b"])
     assert list(got.obs[" "]) == list(ref.obs[" "]) == ["a", "a", "b"]
+
+
+def test_a_label_that_differs_from_a_column_only_in_case_is_refused_for_zarr(tmp_path, backend):
+    """F208, found in review: `--label Batch` beside an obs column `batch`
+    failed part way through a Zarr write on macOS, whose disk ignores case,
+    with zarr's "An array exists in store". A Zarr output refuses it, on
+    every filesystem, with the reason; an h5ad output holds both columns,
+    as anndata does."""
+    a = _on(backend, tmp_path, "a", ["a0", "a1"], ["g"], obs={"batch": strings("p", "q")})
+    b = _on(backend, tmp_path, "b", ["b0"], ["g"], obs={"batch": strings("r")})
+    out = backend_path(tmp_path, backend, "out")
+    result = runner.invoke(app, ["concat", str(a), str(b), "-o", str(out), "--label", "Batch"])
+    if backend == "h5ad":
+        assert result.exit_code == 0, _out(result)
+        got, ref = _read(out), _reference([a, b], label="Batch", keys=["a", "b"])
+        assert list(got.obs.columns) == list(ref.obs.columns) == ["batch", "Batch"]
+        assert list(got.obs["Batch"]) == list(ref.obs["Batch"]) == ["a", "a", "b"]
+    else:
+        assert result.exit_code == 1
+        assert "would share a folder with the obs column 'batch'" in _out(result)
+        _no_output(out)

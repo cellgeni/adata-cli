@@ -69,7 +69,8 @@ merge strategy says what the output keeps:
 | `only` | exactly one input has it at all |
 
 `--merge` applies to var's columns, varm and varp, compared on the output's
-genes as anndata compares them, dtype and all. In an outer join, an input
+genes; var's columns by dtype as well as by value, as anndata compares
+them. In an outer join, an input
 lacking some genes still has its var columns, missing for those genes, as
 anndata pads them; it counts as not having a varm or varp entry.
 `--uns-merge` applies to uns.

@@ -68,7 +68,7 @@ from adata.storage import (
     zarr_format_of,
 )
 from adata.util.markup import literal
-from adata.util.names import column_name_problem, natural_sorted
+from adata.util.names import column_name_problem, natural_sorted, same_file_key
 from adata.util.staging import (
     SCRATCH_TAG,
     check_free_space,
@@ -1892,7 +1892,9 @@ def _fill_growth(inputs: _Inputs, col_maps: List[np.ndarray], n_var: int, fill_v
     cannot hold the fill, as it cannot hold the default NaN: eight bytes a
     cell where it had as few as one, in every input's rows. Measured from
     what the inputs store and their shapes, with no data read, and scaled
-    by how well the inputs compress, since the output keeps their layout.
+    by how well the first input compresses, since the output takes its
+    layout (`_layout_like`): an uncompressed first input makes an
+    uncompressed output, however well the others compress.
     """
     if all(np.count_nonzero(m >= 0) == n_var for m in col_maps):
         return 0.0
@@ -1901,17 +1903,23 @@ def _fill_growth(inputs: _Inputs, col_maps: List[np.ndarray], n_var: int, fill_v
     growth = 0.0
     for path in paths:
         stored = raw = cells = 0
+        ratios: List[float] = []
         dtypes: List[np.dtype] = []
         for source in inputs.each(path):
             if source is None or _matrix_kind(source) != "dense" or source.ndim != 2:
                 break
-            stored += _stored_size(source)
-            raw += int(np.prod(source.shape)) * source.dtype.itemsize
+            size = _stored_size(source)
+            nbytes = int(np.prod(source.shape)) * source.dtype.itemsize
+            if nbytes:
+                ratios.append(size / nbytes)
+            stored += size
+            raw += nbytes
             cells += int(source.shape[0]) * n_var
             dtypes.append(source.dtype)
         else:
             dtype = _dtype_holding(np.result_type(*dtypes), fill_value)
-            ratio = stored / raw if raw else 1.0
+            # The first input's ratio, or the first with any cells.
+            ratio = ratios[0] if ratios else 1.0
             growth += max(0.0, cells * dtype.itemsize * ratio - stored)
     return growth
 
@@ -2132,6 +2140,17 @@ def _write_obs(
             raise ValueError(
                 f"--label {label!r} collides with an existing obs column."
             )
+        if is_zarr_group(dst):
+            # A Zarr store holds each column as a folder, and on a disk that
+            # ignores case, as macOS's and Windows' do, `Batch` beside
+            # `batch` was one folder: the write failed part way.
+            alike = [c for c in written if same_file_key(c) == same_file_key(label)]
+            if alike:
+                raise ValueError(
+                    f"--label {label!r} would share a folder with the obs column "
+                    f"{alike[0]!r} in a Zarr store on a disk that ignores case or "
+                    "accents, as macOS's and Windows' do. Choose another label."
+                )
         codes = np.concatenate(
             [np.full(n, i, dtype=np.int64) for i, n in enumerate(obs_counts)]
         )

@@ -371,7 +371,7 @@ adata concat a.h5ad b.h5ad -o m.h5ad --keys a,b --index-unique - --uns-merge sam
 |---|---|
 | `--output`, `-o` | Output path (required) |
 | `--join`, `-j` | `inner` (shared vars only) or `outer` (their union) |
-| `--label` | Add an obs column recording each cell's source; a name no column can have is refused: empty, `.`, `..`, holding `/`, `_index`, `__categories`, one of Zarr's metadata files in any case, or longer than 255 bytes |
+| `--label` | Add an obs column recording each cell's source; a name no column can have is refused: empty, `.`, `..`, holding `/`, `_index`, `__categories`, one of Zarr's metadata files in any case, or longer than 255 bytes. So is an existing obs column's name, and, for a Zarr output, one that differs from it only in case |
 | `--keys` | Names for the inputs; defaults to their filenames |
 | `--index-unique` | Delimiter for suffixing obs names with their key |
 | `--merge` / `--uns-merge` | `drop` (default), `same`, `unique`, `first`, `only` |
@@ -429,7 +429,9 @@ and `adata recast` can convert one to match. var's columns, varm (a SCope
 import's `Regulons`, pycisTopic's `topic_region`) and varp follow `--merge`,
 compared on the output's genes. `same` and `unique` compare var's columns
 as anndata does, by dtype as well as values: float32 never equals float64,
-nor a categorical plain text. Under an outer join, an input lacking some
+nor a categorical plain text. Plain text counts as text whatever the
+backend, where anndata reads it from Zarr as `object`, which equals no other
+kind of text column there. Under an outer join, an input lacking some
 of those genes still has its var columns, missing for the genes it lacks,
 as anndata reindexes them, so `first` keeps the first input's column: a
 categorical's code is -1 there, a nullable column's mask is set, and a float
@@ -457,7 +459,9 @@ leave those cells out, so they read as zeros, as in anndata. A dense integer
 matrix stays integer when no cell is filled, as under `--join inner`; when
 cells are filled with a value it cannot hold, NaN by default or 0.5, it
 becomes float64, as anndata's does. A float matrix keeps its dtype when
-cells are filled (float32 stays float32), where anndata's becomes float64.
+cells are filled (float32 stays float32), where anndata's becomes float64,
+and so does an integer matrix that holds the fill, as int32 holds
+`--fill-value 0`, where anndata's becomes int64.
 
 concat opens its inputs as it needs them, at most 64 at once (or a quarter
 of the process's file descriptor limit, `ulimit -n`, if that is fewer), so
