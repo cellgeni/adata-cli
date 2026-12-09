@@ -8,6 +8,142 @@ nav_order: 7
 Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 `v` prefix.
 
+## 0.17.12
+
+The second wave of fixes from the December 2026 audit
+([#149](https://github.com/cellgeni/adata-cli/issues/149)), on fidelity.
+`concat` now pads an outer join as `anndata.concat` does: a dense matrix's
+missing cells are NaN, var's columns are padded before `--merge` decides,
+and a text column keeps its kind of missing value. A query of thousands of
+terms runs, a names file saved with a byte-order mark keeps its first name,
+and `split` names its stores in every script, cutting a label too long for
+a file name. Converted stores read as Cell Ranger, scanpy and anndata
+expect: float16 becomes a float32 sparse matrix, the names `--make-unique`
+changes are kept for export, Flex's target sets survive a round trip,
+quoted names in an MTX folder are unquoted, and a malformed loom graph is
+refused before anything is written. Four changes may need attention:
+`concat --join outer` pads dense matrices with NaN where it padded 0
+(`--fill-value 0` keeps the old fill); `concat --merge same` and `unique`
+compare var columns by dtype as well as by value, on an inner join too;
+the stores `split` and `convert` name after labels keep non-ASCII letters;
+and the MTX export refuses a double quote anywhere in a feature's id, name
+or type.
+
+### Changed
+
+- **`concat --join outer` pads dense matrices with NaN, as anndata does**
+  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). The cells of a
+  dense X or layer that an input has no value for, the genes it lacks, were
+  0, so a gene an input never measured read as one measured at zero.
+  `anndata.concat` pads them with NaN, and now so does `concat`. An integer
+  matrix becomes float64 when cells are filled, and stays integer when none
+  is. `--fill-value 0` keeps the old fill. Sparse matrices leave those cells
+  out, as zeros, as before and as in anndata. The free-space check counts
+  what the fill adds.
+- **The container image moves to typer 0.29, rich 15 and numpy 2.5**
+  ([#159](https://github.com/cellgeni/adata-cli/pull/159)). Dependabot
+  updated the lock the image installs. typer 0.29 no longer installs click,
+  and checks options with Pydantic, which adds about 0.1 s to a command's
+  start. A pip install has resolved typer 0.29 since its release on
+  2026-11-09.
+
+### Fixed
+
+- **`concat --merge` keeps var columns under an outer join**
+  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). An input
+  lacking some of the output's genes counted as lacking every var column, so
+  `--merge first` dropped a column every input had. Each input's columns are
+  now padded to the output's genes, missing where it lacks one, before the
+  strategy decides, as anndata reindexes them. `same` and `unique` compare
+  the columns as anndata does, by dtype as well as by value, so float32 no
+  longer equals float64, nor a categorical plain text. A boolean column
+  padded this way is nullable, as anndata 0.13.3 makes it; 0.13.0 to 0.13.2
+  left it as objects. varm and varp are not padded yet.
+- **`concat` keeps a text column's kind of missing value**
+  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). anndata 0.13's
+  pandas `str` columns, whose missing value is NaN, came back as `string`,
+  whose missing value is pd.NA, because the concatenated column lost its
+  `na-value`. It is kept now, and `str` meeting `string` gives `string`, as
+  pandas gives it.
+- **`concat --label ''` is refused**
+  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). An empty label,
+  as `--label "$SAMPLE"` gives when the variable is unset, was taken for no
+  label: exit 0 and no column. It is refused before anything is written. So
+  are the other names a column cannot have: `.`, `..`, a name holding `/`,
+  `_index`, Zarr's metadata names, and names longer than 255 bytes. Some of
+  these failed part way through the write.
+- **A query of thousands of terms selects rows**
+  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). A generated
+  `--obs-query` of about 1,000 `or` terms failed with "maximum recursion
+  depth exceeded". Chains of `and` and `or` are now evaluated in a loop.
+  Parentheses nested more than 100 deep are refused, with the reason.
+- **A names file saved by Excel or Notepad keeps its first name**
+  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). Those editors
+  write a byte-order mark, which stayed on the first name. That name then
+  matched nothing, and `subset --obs`/`--var` left its row out with only a
+  count in a warning. The mark is dropped now, and the warning names the
+  names that match nothing.
+- **`split` names its outputs in every script, and fits long labels**
+  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). Only ASCII
+  letters and digits were kept. `Zürich` became `Zrich.h5ad`, and `日本語`
+  became `NA.h5ad`, the store of the rows with no value. A label over the
+  255 bytes a file name holds failed the run after its plan. Letters and
+  digits of every script are kept now, and a label is cut to 200 bytes.
+  Labels that differ only in case, or in how a letter is composed, get
+  their own stores. `convert --split-feature-types` and `--all-samples` name
+  their outputs the same way.
+- **A float16 dataset converts to a float32 sparse matrix that anndata reads**
+  ([#142](https://github.com/cellgeni/adata-cli/issues/142)). `adata convert
+  m.hdf5 --key m` on a float16 dataset exited 0 having written a float16 CSR
+  X. scipy has no float16 sparse matrix, so anndata could not read the
+  store. It is now widened to float32, with a warning, as the 10x and loom
+  imports already did; so are a loom graph's float16 weights, and float16
+  stored big-endian, which those imports missed. `--dense` keeps float16,
+  which anndata reads. `--dense` also takes a dataset with no rows or no
+  columns, which it refused with h5py's "Chunk shape must not be greater
+  than data shape", though the same dataset converted without `--dense`.
+- **`--make-unique` no longer changes the names an export writes**
+  ([#142](https://github.com/cellgeni/adata-cli/issues/142)). With
+  `--var-names gene_symbols --make-unique`, a 10x `.h5` or MTX folder whose
+  names repeat was exported with the suffixed names (`TBCE-1`) as Cell
+  Ranger's feature names. The names as they were are now kept in
+  `var["gene_symbols"]`, after `gene_ids`. The 10x and MTX exports write
+  them, so a round trip gives back the source's `features/name`, and the
+  loom export writes them as `Gene`. var gains that column only when
+  `--make-unique` changes a name; otherwise it is laid out as scanpy lays it
+  out.
+- **Flex and targeted runs keep their target sets through a round trip**
+  ([#142](https://github.com/cellgeni/adata-cli/issues/142)).
+  `features/target_sets` was dropped on import. It is now kept in
+  `uns["cellranger"]["target_sets"]`, each set as the ids of its features,
+  so it stays right after var is subset. An export writes each set back as
+  Cell Ranger does, as sorted uint32 indices.
+- **Quoted names in an MTX folder are unquoted**
+  ([#142](https://github.com/cellgeni/adata-cli/issues/142)). A folder
+  written by R's `write.table`, which quotes every name by default,
+  converted with the quotes in obs and var names (`"AAAC-1"`). A field that
+  opens with a double quote is now unquoted, as pandas reads it, and a
+  quoted field that does not close on its line is refused before anything is
+  written, naming the file and line. scanpy 1.12.5 and later read these
+  files with quoting off
+  ([scverse/scanpy#4329](https://github.com/scverse/scanpy/pull/4329)) and
+  keep the quotes, as Seurat does for barcodes; earlier scanpy versions
+  unquote, as `convert` does. Since readers disagree, the MTX export still
+  refuses names that would need quoting, and now says why. It also refuses a
+  double quote anywhere in a feature's id, name or type: R's `read.delim`,
+  which Seurat may read `features.tsv` with, would start a quoted field
+  there and read on.
+- **A loom graph is checked before anything is written**
+  ([#142](https://github.com/cellgeni/adata-cli/issues/142)). A graph whose
+  `a`, `b` and `w` differ in length was refused only after the output store
+  had been created and obs, var and the attributes written. The plan now
+  refuses it, naming the lengths. It also refuses an `a`, `b` or `w` that is
+  not a 1-D array of numbers.
+- **The MTX export docs give the order entries are written in**
+  ([#142](https://github.com/cellgeni/adata-cli/issues/142)). They said
+  barcode order, but a CSC matrix is written gene by gene, the order it is
+  stored in. Every Matrix Market reader accepts either.
+
 ## 0.17.11
 
 The first wave of fixes from the December 2026 audit
