@@ -35,9 +35,9 @@ The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings
 (F165-F250) in 16 batches, #133-#148. Wave 0 is done: B0 (#133), Zarr
 codecs that ran code, in 0.17.9 with advisory GHSA-q5v7-469m-2xj2; and B0b
 (#134), a patched numcodecs, in 0.17.10. Wave 1 (B1-B6, #135-#140), on
-safety, is done in 0.17.11. Next is wave 2 (B7 and B8, #141 and #142, on
-fidelity) for 0.17.12. F251, which B3's review found, has no batch yet
-(below).
+safety, is done in 0.17.11, with advisory GHSA-44m4-cx93-4p4p for B3's
+image formats. Next is wave 2 (B7 and B8, #141 and #142, on fidelity) for
+0.17.12. F251, which B3's review found, has no batch yet (below).
 
 Repository settings: the workflow token, the publishing environments and
 the tag ruleset were applied on 2026-12-04, and the `quay` environment,
@@ -46,15 +46,19 @@ vulnerability reporting and CodeQL on 2026-12-06. The ruleset on `main`
 waits for B12 (#146) to rename two jobs; it, deleting merged branches and
 the housekeeping are in S (#148).
 
-Dependabot's first pull requests wait until 0.17.11 is out:
-- #159 (the lock) needs two tests in `test_write_safety.py` changed for
-  typer 0.29, which words the `--chunk` refusal differently and whose
-  options have no `.type`;
+Dependabot's first pull requests, held until 0.17.11 was out:
+- #159 (the lock: typer 0.29, rich 15, numpy 2.5 and six more) passes
+  once rebased onto `main`. Its only failures were the two `--chunk`
+  tests in `test_write_safety.py`, since typer 0.29 words the refusal
+  differently and its options have no `.type`. They now accept either
+  wording, and run each command rather than read the option.
 - #158 (the actions, most across a major version) makes F232's bumps,
-  which B12 (#146) owns. Either merge it, once each action's breaking
-  changes are read against the release workflows, and run a TestPyPI
-  dispatch from `main` before 0.17.12, leaving B12 the rest; or close it
-  for B12.
+  which B12 (#146) owns, and leaves no action on Node 20. Each action's
+  breaking changes were read against the workflows on 2026-12-09: none
+  touches an input or output they use. Next: a rebase for a fresh run,
+  the maintainer's merge, then a TestPyPI dispatch from `main` before
+  0.17.12. Quay's metadata and login steps and the benchmark's push job
+  first run at 0.17.12.
 
 The fixes from the October 2026 audit (epic #87, 164 findings in 16
 batches) finished with 0.17.6. The batch names B1 to B10 in the follow-ups
@@ -167,6 +171,13 @@ below are October's.
     on h5ad only, so it is not proven.
 
   The other tracemalloc guards weren't swept.
+- From Dependabot's lock update (#159): typer 0.29 imports Pydantic to
+  check parameters, which adds about 0.1 s to a command's start (80-110
+  ms over typer 0.21.1 for `concat --chunk 5` and `subset --help`), while
+  `--version` is unchanged. A fresh pip install has had it since typer
+  0.29.0 (2026-11-09), and the image gets it with #159. The benchmark's
+  startup case runs `--version`, so it cannot see this; a case that
+  parses an option would.
 - From the Lustre probe (0.17.8; docs/reference/cluster-storage.md), what
   could make `adata` faster, in order:
   - compress gzip HDF5 outputs on several cores (gzip h5ad, 10x `.h5` and
