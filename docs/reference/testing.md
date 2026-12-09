@@ -77,7 +77,7 @@ before PyPI has it.
 | `test_convert.py` | `convert` between every backend pair, read back by anndata; its refusals, staging, and the forwarding of recast's old flags |
 | `test_recast.py` | `recast` against scipy: casts, transposes, density changes and every refusal |
 | `test_recast_streaming.py` | `recast` on HDF5, Zarr v2 and Zarr v3 in blocks of a few rows and entries: every layout to every other, every dtype in every layout, matrices at any depth, index ranges with and without `--force`; against scipy and read back by anndata |
-| `test_concat_correctness.py` | `concat` against `anndata.concat`, on inputs whose encodings each test sets: plain strings, nullable columns, legacy categoricals, missing values, joins and merges |
+| `test_concat_correctness.py` | `concat` against `anndata.concat`, on inputs whose encodings each test sets: plain strings, nullable columns and their `na-value`, legacy categoricals, missing values, joins and merges, an outer join's padding of dense matrices and var columns, and `--label` |
 | `test_concat_scale.py` | `concat` on the paths that scale, against `anndata.concat`: CSC matrices rebuilt through buckets on disk, and more inputs than can be open at once |
 | `test_concat_versions.py` | `concat` outputs read back by the anndata release that wrote the inputs, 0.8 to 0.13 (`integration`) |
 | `test_subset_fan_out.py` | The streamed sparse writers of `subset`, `split` and `concat`: index dtypes and compression kept as the source has them, and `split` reading each matrix once for all groups; against anndata and scipy |
@@ -110,7 +110,7 @@ before PyPI has it.
 | `test_docs_are_accurate.py` | The docs against the code: every `adata ...` line in the README, the site and the `--help` examples uses real commands and options; each command has a section in the reference; links resolve; every page has its front matter; every test file is in this table |
 | `test_subset_oracle.py` | `subset` and `split` against anndata's `adata[obs, var]`, element by element: X, every layer layout, obsm and varm of any rank and as dataframes, obsp, varp, raw; on HDF5, Zarr v2 and Zarr v3 |
 | `test_block_layout.py` | Outputs keep their source's chunks and shards and are written a whole unit at a time, and still equal anndata's own subsetting, on HDF5, Zarr v2, Zarr v3 and anndata 0.13's sharded layout under zarr 3.1, at blocks small enough to cross every boundary |
-| `test_subset_selection.py`, `test_select.py`, `test_split_names.py` | Name lists that repeat a name, queries on every column layout against pandas, missing labels apart from empty ones, and output names that never share a file |
+| `test_subset_selection.py`, `test_select.py`, `test_split_names.py` | Name lists that repeat a name or start with a byte-order mark, queries on every column layout and of thousands of terms against pandas, missing labels apart from empty ones, and output names that never share a file, in every script and cut to fit |
 | `test_subset.py`, `test_export.py`, `test_import.py`, `test_info_read.py`, `test_zarr.py`, `test_query.py` | Per-feature unit tests |
 
 ## Writing a test

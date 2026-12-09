@@ -35,9 +35,12 @@ with `--var-query` keeps those cells and the genes that match.
 Rows keep the source's order, not the order of a name list.
 
 {: .note }
-Names the store does not have are skipped, and counted in a warning (`1 obs
-names not found in file`). Check it when a list came from another dataset. A query that matches no rows
-is refused, and nothing is written.
+Names the store does not have are skipped, and named in a warning (`1 of
+the 3 obs names in 'keep.txt' matches no obs row: 'c9'`). Check it when a list
+came from another dataset. A list saved by Excel or Windows Notepad starts
+with a byte-order mark, which is dropped, as pandas drops it; each line is
+one name as written, so `NA` is a name, not a missing value. A list or a
+query that matches no rows is refused, and nothing is written.
 
 ## What a subset keeps
 
@@ -65,7 +68,9 @@ adata split data.h5ad --by cluster -o out/ --min-size 50
 ```
 
 Each output is named after its value, made safe for a filename, with a
-numeric suffix where two would collide. `--dry-run` prints the plan without
+numeric suffix where two would collide. Letters of every script are kept
+(`Zürich.h5ad`, `日本語.h5ad`), and a value too long for a file name is cut
+short; the manifest gives each value in full. `--dry-run` prints the plan without
 writing. `--min-size` skips small groups. `<input>_manifest.csv` in the
 output folder lists each value, its file and its number of rows (columns `id`,
 `column`, `value`, `anndatas` and `n`); `--no-manifest` leaves it out.

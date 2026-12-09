@@ -544,7 +544,7 @@ is printed without the source file and line Python adds.
 
 | Warning | Meaning |
 |---|---|
-| `N obs names not found in file` | Names in a `--obs` list the store does not have were skipped |
+| `N of the M obs names in 'keep.txt' match no obs row: 'c9', ...` | Names in a `--obs` list the store does not have were skipped; the first ten are shown |
 | `2 null values were left out, as anndata leaves out None: uns/params/x, ...` | `import dict` wrote every key but those holding `null`, which anndata 0.8 to 0.11 cannot read |
 | `'uns/m' has 3 missing values, written as NaN, so the array is float64.` | `export array` of a nullable array: a `.npy` has no mask |
 | `5 NaN or infinite values are written as null, since JSON has no number for them.` | `export dict`: JSON has no `NaN` or `Infinity` |

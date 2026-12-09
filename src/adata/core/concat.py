@@ -29,7 +29,7 @@ import numpy as np
 from rich.console import Console
 
 from adata.core.info import axis_len
-from adata.core.subset import _open_output_limit, aligned_rows
+from adata.core.subset import _open_output_limit, _stored_size, aligned_rows
 from adata.core.select import read_names
 from adata.elements import spec
 from adata.elements.read import (
@@ -37,6 +37,7 @@ from adata.elements.read import (
     dataframe_columns,
     decode_str_array,
     read_str_all,
+    read_str_chunk,
     is_ordered,
     resolve_index,
 )
@@ -68,7 +69,7 @@ from adata.storage import (
     zarr_format_of,
 )
 from adata.util.markup import literal
-from adata.util.names import natural_sorted
+from adata.util.names import column_name_problem, natural_sorted, same_file_key
 from adata.util.staging import (
     SCRATCH_TAG,
     check_free_space,
@@ -80,6 +81,12 @@ from adata.util.staging import (
 MERGE_STRATEGIES = ("same", "unique", "first", "only")
 #: What the CLI accepts. "drop" is the default and maps to no merge at all.
 MERGE_CHOICES = ("drop",) + MERGE_STRATEGIES
+
+#: What an outer join puts in a dense matrix's cells that an input has no
+#: value for, as `anndata.concat` does: a gene the input did not measure is
+#: missing, not measured at zero. Sparse matrices leave them out, so they
+#: read as zeros, as in anndata.
+DEFAULT_FILL_VALUE = float("nan")
 
 #: How many inputs concat holds open at once: 64, or a quarter of the file
 #: descriptor limit if that is fewer, as split caps its open outputs. Beyond
@@ -595,9 +602,7 @@ def _concat_numbers(
     A nullable input makes the result nullable: int64 with Int64 is Int64,
     bool with boolean is boolean, and Int64 with boolean promotes to Int64,
     as numpy promotes bool to int. A column missing from some input needs a
-    way to say "absent": booleans become nullable-boolean, integers float
-    padded with NaN, as pandas pads them. Floats, which have no nullable
-    encoding, hold missing values as NaN.
+    way to say "absent", as `_write_numbers` gives it.
     """
     kinds = [
         (_column_kind(c), (c["values"] if _column_kind(c) == "masked" else c).dtype)
@@ -621,6 +626,20 @@ def _concat_numbers(
                 missing[offset : offset + length] = False
         offset += length
 
+    _write_numbers(parent, name, values, missing, nullable=nullable, gaps=gaps)
+
+
+def _write_numbers(
+    parent: Any, name: str, values: np.ndarray, missing: np.ndarray, *, nullable: bool, gaps: bool
+) -> None:
+    """Write a number column whose rows `missing` has no value for.
+
+    Without `gaps` (nothing missing, nothing nullable) as it is. Otherwise
+    as pandas pads a column: booleans become nullable-boolean; integers a
+    nullable integer if an input was one, else float with NaN; floats,
+    which have no nullable encoding, hold the missing values as NaN.
+    """
+    dtype = values.dtype
     if not gaps:
         write_dense(parent, name, values)
     elif dtype.kind == "b":
@@ -628,7 +647,7 @@ def _concat_numbers(
     elif dtype.kind in "iu" and nullable:
         write_masked(parent, name, values, missing, spec.NULLABLE_INTEGER)
     elif dtype.kind in "iufc":
-        values = values.astype(np.float64) if dtype.kind in "iu" else values
+        values = values.astype(np.float64) if dtype.kind in "iu" else values.copy()
         values[missing] = np.nan
         write_dense(parent, name, values)
     else:
@@ -666,21 +685,48 @@ def _concat_text(
     values = np.empty(total, dtype=object)
     values[:] = ""
     missing = np.ones(total, dtype=bool)
-    nullable = False
+    na_values: List[Optional[str]] = []
     offset = 0
     for (col, frame), length in zip(column, lengths):
         if col is not None:
             values[offset : offset + length], missing[offset : offset + length] = _text(col, frame)
-            nullable = nullable or (
-                _column_kind(col) == "masked"
-                and _masked_encoding(col) == spec.NULLABLE_STRING_ARRAY
-            )
+            if _is_nullable_text(col):
+                na_values.append(_na_value(col))
         offset += length
-    _write_text(parent, name, values, missing, nullable=nullable)
+    _write_text(parent, name, values, missing, nullable=bool(na_values),
+                na_value=_merged_na_value(na_values))
+
+
+def _is_nullable_text(col: Any) -> bool:
+    return _column_kind(col) == "masked" and _masked_encoding(col) == spec.NULLABLE_STRING_ARRAY
+
+
+def _na_value(col: Any) -> Optional[str]:
+    """A nullable-string-array's `na-value` attribute, or None if it has
+    none: "NaN" for pandas' `str` (NaN for a missing value), "NA" or none
+    for its `string` (pd.NA)."""
+    value = spec.decode_attr(col.attrs.get("na-value", None))
+    return None if value is None else str(value)
+
+
+def _merged_na_value(na_values: Sequence[Optional[str]]) -> Optional[str]:
+    """The `na-value` of nullable strings concatenated: theirs when they
+    agree; otherwise "NA", as pandas makes a `string` of `str` meeting
+    `string`. Plain strings and categoricals have no say: pandas keeps the
+    nullable strings' kind when they meet either."""
+    if len(set(na_values)) == 1:
+        return na_values[0]
+    return "NA" if na_values else None
 
 
 def _write_text(
-    parent: Any, name: str, values: np.ndarray, missing: np.ndarray, *, nullable: bool
+    parent: Any,
+    name: str,
+    values: np.ndarray,
+    missing: np.ndarray,
+    *,
+    nullable: bool,
+    na_value: Optional[str] = None,
 ) -> None:
     """Write a concatenated text column, choosing the encoding that holds it.
 
@@ -691,11 +737,17 @@ def _write_text(
     order. That is what anndata itself writes for a text column with missing
     values, and every release reads it, where 0.8, 0.9 and 0.10 cannot open
     a file holding a nullable-string-array at all.
+
+    A nullable-string-array keeps its inputs' `na-value` (`_merged_na_value`).
+    Written without it, anndata 0.13's pandas `str` column, whose missing
+    value is NaN, read back as `string`, whose missing value is pd.NA, where
+    anndata.concat keeps `str`; a comparison with a missing entry then gives
+    NA rather than False.
     """
     if nullable:
         values = values.copy()
         values[missing] = ""
-        write_masked(parent, name, values, missing, spec.NULLABLE_STRING_ARRAY)
+        write_masked(parent, name, values, missing, spec.NULLABLE_STRING_ARRAY, na_value=na_value)
     elif missing.any():
         # Coded through np.unique, so the Python work is per category, not
         # per row.
@@ -940,10 +992,12 @@ def _concat_dense(
     The output keeps the first input's chunking and compression; written
     with the defaults, gzip-compressed inputs came out contiguous and
     uncompressed, 34 times their size for a matrix of zeros. Cells an input
-    lacks (an outer join) get `fill_value`, and only then may the dtype
-    change: to float64, if the inputs' cannot hold it. Promoting whenever a
-    fill value was given made integer X float64 on an inner join, where
-    nothing is filled.
+    lacks (an outer join) get `fill_value`, NaN unless one is given, as
+    anndata pads a dense matrix; 0, the old default, read as a gene measured
+    at zero where it was not measured at all. Only then may the dtype
+    change: to float64, if the inputs' cannot hold the fill, as an integer
+    matrix cannot hold NaN. Promoting whenever a fill value was given made
+    integer X float64 on an inner join, where nothing is filled.
     """
     dtype = np.result_type(*[s.dtype for s in inputs.each(path)])
     if any(np.count_nonzero(m >= 0) < n_cols for m in col_maps):
@@ -1567,10 +1621,12 @@ def _write_varm(
 ) -> None:
     """varm entries the merge strategy keeps, on the target var.
 
-    As var's columns: an input lacking the entry, or some of the target's
-    genes (an outer join), counts as missing; `same` and `unique` compare
-    digests read once per input, `first` and `only` presence alone. Arrays
-    are read and written `chunk_rows` genes at a time.
+    An input lacking the entry, or some of the target's genes (an outer
+    join), counts as missing: var's columns are padded for the genes an
+    input lacks, as anndata pads them, but varm entries are not yet. `same`
+    and `unique` compare digests read once per input, `first` and `only`
+    presence alone. Arrays are read and written `chunk_rows` genes at a
+    time.
     """
     names = _index_union([inputs.keys(i, "varm") for i in range(len(inputs))])
     if not names:
@@ -1829,21 +1885,65 @@ def _scratch_size(inputs: _Inputs) -> int:
     return largest
 
 
-def _check_space(inputs: _Inputs, output: Path, check: bool) -> None:
+def _fill_growth(inputs: _Inputs, col_maps: List[np.ndarray], n_var: int, fill_value: float) -> float:
+    """Bytes an outer join's dense fill adds to the output, about.
+
+    Where an input lacks some of the genes, each dense X or layer grows by
+    the cells filled for them, and an integer one becomes float64 if it
+    cannot hold the fill, as it cannot hold the default NaN: eight bytes a
+    cell where it had as few as one, in every input's rows. Measured from
+    what the inputs store and their shapes, with no data read, and scaled
+    by how well the first input compresses, since the output takes its
+    layout (`_layout_like`): an uncompressed first input makes an
+    uncompressed output, however well the others compress.
+    """
+    if all(np.count_nonzero(m >= 0) == n_var for m in col_maps):
+        return 0.0
+    paths = ["X"] + [f"layers/{name}" for name in
+                     _index_union([inputs.keys(i, "layers") for i in range(len(inputs))])]
+    growth = 0.0
+    for path in paths:
+        stored = raw = cells = 0
+        ratios: List[float] = []
+        dtypes: List[np.dtype] = []
+        for source in inputs.each(path):
+            if source is None or _matrix_kind(source) != "dense" or source.ndim != 2:
+                break
+            size = _stored_size(source)
+            nbytes = int(np.prod(source.shape)) * source.dtype.itemsize
+            if nbytes:
+                ratios.append(size / nbytes)
+            stored += size
+            raw += nbytes
+            cells += int(source.shape[0]) * n_var
+            dtypes.append(source.dtype)
+        else:
+            dtype = _dtype_holding(np.result_type(*dtypes), fill_value)
+            # The first input's ratio, or the first with any cells.
+            ratio = ratios[0] if ratios else 1.0
+            growth += max(0.0, cells * dtype.itemsize * ratio - stored)
+    return growth
+
+
+def _check_space(
+    inputs: _Inputs, output: Path, check: bool, growth: Callable[[], float] = lambda: 0.0
+) -> None:
     """Refuse to start if the disk cannot hold the output and the scratch.
 
-    The output needs about the sum of the inputs (an inner join keeps less,
-    an outer join's dense fill can add some), and a CSC matrix's buckets go
-    in an HDF5 file beside it. A full disk part way through an HDF5 write
-    can abort inside the library with no cleanup, so the scratch is checked
-    whatever the output is; a Zarr output itself is not, nor its inputs
-    walked to size it, as `check_free_space` explains.
+    The output needs about the sum of the inputs (an inner join keeps less)
+    and what an outer join's dense fill adds (`growth`, `_fill_growth`), and
+    a CSC matrix's buckets go in an HDF5 file beside it. A full disk part
+    way through an HDF5 write can abort inside the library with no cleanup,
+    so the scratch is checked whatever the output is; a Zarr output itself
+    is not, nor its inputs walked to size it, as `check_free_space`
+    explains.
     """
     if not check:
         return
     if detect_backend(output) == "hdf5":
         check_free_space(
-            output, lambda: _scratch_size(inputs) + sum(disk_size(f) for f in inputs.files)
+            output,
+            lambda: _scratch_size(inputs) + sum(disk_size(f) for f in inputs.files) + growth(),
         )
         return
     scratch = _scratch_size(inputs)
@@ -1852,6 +1952,20 @@ def _check_space(inputs: _Inputs, output: Path, check: bool) -> None:
         # symlink points at, which may be on another disk than the link.
         target = Path(os.path.realpath(output))
         check_free_space(target.with_name(f"{target.name}{SCRATCH_TAG}*.h5"), scratch)
+
+
+def _check_label(label: str) -> None:
+    """Refuse a `--label` that cannot name an obs column, before anything
+    is opened (`names.column_name_problem`).
+
+    An empty one, as `--label "$SAMPLE"` gives when the variable is unset,
+    was taken for no label at all: exit 0, with no column and no word.
+    Others, such as `_index`, failed part way through the write with the
+    library's own error.
+    """
+    problem = column_name_problem(label)
+    if problem is not None:
+        raise ValueError(f"--label {label!r} cannot name an obs column: {problem}.")
 
 
 def _inputs_zarr_format(formats: Sequence[Optional[int]]) -> Optional[int]:
@@ -1876,7 +1990,7 @@ def concat_on_disk(
     index_unique: Optional[str] = None,
     merge: Optional[str] = None,
     uns_merge: Optional[str] = None,
-    fill_value: float = 0.0,
+    fill_value: float = DEFAULT_FILL_VALUE,
     chunk_rows: int = 1024,
     zarr_format: Optional[int] = None,
     space_check: bool = True,
@@ -1891,11 +2005,17 @@ def concat_on_disk(
     obsp is not concatenated -- a pairwise value has no meaningful value
     between cells that came from different inputs, and anndata's own
     implementation refuses it too.
+
+    Under an outer join, the cells of a dense matrix an input has no value
+    for get `fill_value`, NaN as in anndata unless it is given; a sparse
+    matrix leaves them out, as implicit zeros.
     """
     if len(files) < 2:
         raise ValueError("Concatenation needs at least two input stores.")
     if join not in ("inner", "outer"):
         raise ValueError("--join must be 'inner' or 'outer'.")
+    if label is not None:
+        _check_label(label)
     if output.exists():
         raise FileExistsError(f"'{output}' already exists.")
 
@@ -1937,7 +2057,8 @@ def concat_on_disk(
         # Validated before the output exists, so a mismatch cannot leave a
         # half-written store behind.
         check_matrix_encodings(inputs, console, obs_counts)
-        _check_space(inputs, output, space_check)
+        _check_space(inputs, output, space_check,
+                     lambda: _fill_growth(inputs, col_maps, n_var, fill_value))
 
         if zarr_format is None:
             zarr_format = _inputs_zarr_format(formats)
@@ -1951,7 +2072,7 @@ def concat_on_disk(
             _write_obs(
                 dst, inputs, target_obs, obs_counts, join, label, input_keys, console
             )
-            _write_var(dst, inputs, positions, target_var, merge, console)
+            _write_var(dst, inputs, positions, target_var, merge, console, chunk_rows)
             ensure_anndata_skeleton(dst)
 
             _write_matrices(
@@ -2015,11 +2136,22 @@ def _write_obs(
         if _concat_obs_column(obs_group, name, _Column(inputs, "obs", name), obs_counts, console):
             written.append(name)
 
-    if label:
+    if label is not None:
         if label in written:
             raise ValueError(
                 f"--label {label!r} collides with an existing obs column."
             )
+        if is_zarr_group(dst):
+            # A Zarr store holds each column as a folder, and on a disk that
+            # ignores case, as macOS's and Windows' do, `Batch` beside
+            # `batch` was one folder: the write failed part way.
+            alike = [c for c in written if same_file_key(c) == same_file_key(label)]
+            if alike:
+                raise ValueError(
+                    f"--label {label!r} would share a folder with the obs column "
+                    f"{alike[0]!r} in a Zarr store on a disk that ignores case or "
+                    "accents, as macOS's and Windows' do. Choose another label."
+                )
         codes = np.concatenate(
             [np.full(n, i, dtype=np.int64) for i, n in enumerate(obs_counts)]
         )
@@ -2036,8 +2168,16 @@ def _write_var(
     target_var: List[str],
     merge: Optional[str],
     console: Console,
+    chunk_rows: int = 1024,
 ) -> None:
-    """Write the aligned var frame, keeping columns the merge strategy allows."""
+    """Write the aligned var frame, keeping columns the merge strategy allows.
+
+    Each input's columns are taken on the output's genes first, as anndata
+    reindexes them: under an outer join, an input lacking some genes still
+    has its columns, missing for those genes (`where` is -1 there). It used
+    to count as lacking every column, so a column that every input had was
+    dropped under every strategy, `first` included.
+    """
     var_group = write_dataframe_header(dst, "var", target_var, [])
     if merge is None:
         return
@@ -2046,7 +2186,6 @@ def _write_var(
         dataframe_columns(g, resolve_index(g, "var")[1]) for g in inputs.each("var")
     ]
     candidates = _index_union(per_input_cols)
-    complete = _per_var_list(positions, lambda where: not (where < 0).any())
     written: List[str] = []
 
     # "first" and "only" decide on presence alone, so the column values are
@@ -2056,8 +2195,8 @@ def _write_var(
     for name in candidates:
 
         def aligned() -> Iterator[Any]:
-            for (column, group), where, whole in zip(_Column(inputs, "var", name), positions, complete):
-                if column is None or not whole:
+            for (column, group), where in zip(_Column(inputs, "var", name), positions):
+                if column is None:
                     yield _MISSING
                 elif not compares:
                     yield _PRESENT
@@ -2067,8 +2206,10 @@ def _write_var(
                     # re-read the whole column for every target variable,
                     # which is quadratic and turns a 36k-var merge into hours
                     # of pure CPU.
-                    values = read_str_all(column, parent_group=group)
-                    yield tuple(values[i] for i in where)
+                    lacking = where < 0
+                    kind, values = _comparable(column, group, padded=bool(lacking.any()),
+                                               chunk_rows=chunk_rows)
+                    yield kind, tuple(values[i] if i >= 0 else None for i in where.tolist())
 
         source = _merge_choice(aligned(), merge)
         if source is None:
@@ -2078,6 +2219,92 @@ def _write_var(
         written.append(name)
 
     set_column_order(var_group, written)
+
+
+def _comparable(
+    column: Any, frame: Any, *, padded: bool, chunk_rows: int
+) -> Tuple[Any, List[Optional[str]]]:
+    """A var column as the merge strategies compare it: `(dtype, values)`.
+
+    anndata reindexes each input's var to the output's genes, then compares
+    the columns with `Series.equals`, which asks for the same dtype as well
+    as the same values, NaN equal to NaN. So `dtype` is the one pandas holds
+    the column in by then: an integer column of an input that lacks some
+    genes (`padded`) is float64, and a boolean one nullable (as anndata
+    0.13.3 pads it, scverse/anndata#2609; 0.13.0 to 0.13.2 left it object);
+    text, plain or nullable with NaN for a missing value, is pandas' `str`;
+    a categorical is its categories, in order only when it is ordered.
+    `values` are the values as text, None where one is missing: a code of
+    -1, a set mask, NaN. Comparing the text alone, as an earlier version
+    did, kept columns anndata drops (float32 meeting float64, a categorical
+    meeting plain text), and dropped an integer column whose padding makes
+    it equal to another input's floats.
+
+    The dtype comes from the column's metadata, and the column is read once,
+    in bands of `chunk_rows` rows (`row_bands`): a second whole read for
+    the missing values made a column's comparison cost the column twice
+    over, whatever --chunk was.
+
+    Plain text counts as `str` whatever the backend, though anndata reads it
+    from Zarr as object, which never equals `str`: as for uns, the values
+    decide there, not how one backend hands them back.
+    """
+    kind = _column_kind(column)
+    values: List[Optional[str]] = []
+    if kind == "categorical":
+        categories = _categories(column, frame)
+        labels = [str(c) for c in categories.tolist()]
+        ordered = _ordered(column, frame)
+        dtype: Any = (
+            "category", ordered, "text" if categories.dtype == object else str(categories.dtype),
+            tuple(labels) if ordered else tuple(sorted(labels)),
+        )
+        codes = _codes(column)
+        for start, end in row_bands(codes, chunk_rows):
+            values.extend(
+                labels[code] if 0 <= code < len(labels) else None
+                for code in np.asarray(codes[start:end], dtype=np.int64).tolist()
+            )
+        return dtype, values
+
+    if kind == "masked":
+        enc = _masked_encoding(column)
+        if enc == spec.NULLABLE_STRING_ARRAY:
+            dtype = "str" if _na_value(column) == "NaN" else "string"
+        elif enc == spec.NULLABLE_BOOLEAN:
+            dtype = "boolean"
+        else:
+            number = column["values"].dtype
+            dtype = f"{'U' if number.kind == 'u' else ''}Int{8 * number.itemsize}"
+        for start, end in row_bands(column["values"], chunk_rows):
+            values.extend(read_str_chunk(column, start, end, na_repr=None))
+        return dtype, values
+
+    if kind != "numeric":
+        for start, end in row_bands(column, chunk_rows):
+            values.extend(read_str_chunk(column, start, end))
+        return "str", values
+
+    number = np.dtype(column.dtype)
+    dtype = str(number)
+    widened = padded and number.kind in "iu"
+    if widened:
+        dtype = "float64"
+    elif padded and number.kind == "b":
+        dtype = "boolean"
+    for start, end in row_bands(column, chunk_rows):
+        text = read_str_chunk(column, start, end)
+        if widened:
+            # As the float64 pandas makes of it, so 1 reads as another
+            # input's 1.0.
+            values.extend(str(float(int(value))) for value in text)
+        elif number.kind in "fc":
+            # A float renders as "nan" only when it is NaN, and a complex
+            # number holds "nan" only where a part is.
+            values.extend(None if "nan" in value else value for value in text)
+        else:
+            values.extend(text)
+    return dtype, values
 
 
 def _write_var_column(
@@ -2090,33 +2317,56 @@ def _write_var_column(
     empty strings and lost the numeric and boolean dtypes. A categorical keeps
     its categories' dtype, and one written by anndata 0.7 (a dataset of
     codes) is found through `frame`, the dataframe it belongs to.
+
+    Where `take` is -1, a gene the input lacks under an outer join, the
+    value is missing, as anndata pads it: code -1 in a categorical, a set
+    mask in a nullable column (its `na-value` kept), NaN in a float column.
+    Columns with no way to say "missing" change as pandas changes them:
+    integers become float64 with NaN, booleans nullable-boolean, and text a
+    categorical with code -1 (`_write_text`), as anndata writes text with
+    missing values.
     """
     kind = _column_kind(column)
+    lacking = take < 0
+    padded = bool(lacking.any())
+    rows = take[~lacking]
+
+    def on_target(values: np.ndarray, fill: Any) -> np.ndarray:
+        """`values` on the target var: `fill` for the genes the input lacks."""
+        if not padded:
+            return values[take]
+        out = np.empty(len(take), dtype=values.dtype)
+        out[~lacking] = values[rows]
+        out[lacking] = fill
+        return out
 
     if kind == "categorical":
         categories = _categories(column, frame)
-        codes = np.asarray(_codes(column)[...], dtype=np.int64)[take]
+        codes = on_target(np.asarray(_codes(column)[...], dtype=np.int64), -1)
         write_categorical(parent, name, codes, categories, ordered=_ordered(column, frame))
         return
 
     if kind == "numeric":
-        write_dense(parent, name, np.asarray(column[...])[take])
+        values = on_target(np.asarray(column[...]), 0)
+        _write_numbers(parent, name, values, lacking, nullable=False, gaps=padded)
         return
 
     if kind == "masked":
-        enc = spec.encoding_type(column) or spec.NULLABLE_STRING_ARRAY
-        mask = np.asarray(column["mask"][...], dtype=bool)[take]
+        enc = _masked_encoding(column)
+        mask = on_target(np.asarray(column["mask"][...], dtype=bool), True)
         raw_values = np.asarray(column["values"][...])
         if enc == spec.NULLABLE_STRING_ARRAY:
-            values = decode_str_array(raw_values)[take].tolist()
+            values = on_target(decode_str_array(raw_values).astype(object), "").tolist()
         else:
-            values = raw_values[take]
-        na_value = spec.decode_attr(column.attrs.get("na-value", None))
-        write_masked(parent, name, values, mask, enc, na_value=na_value)
+            values = on_target(raw_values, 0)
+        write_masked(parent, name, values, mask, enc, na_value=_na_value(column))
         return
 
-    values = read_str_all(column)
-    write_string_array(parent, name, [values[i] for i in take])
+    values = on_target(np.asarray(read_str_all(column), dtype=object), "")
+    if padded:
+        _write_text(parent, name, values, lacking, nullable=False)
+    else:
+        write_string_array(parent, name, values.tolist())
 
 
 def _write_matrices(

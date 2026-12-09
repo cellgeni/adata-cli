@@ -551,9 +551,11 @@ def concat(
         "(default: drop)",
     ),
     fill_value: float = typer.Option(
-        0.0, "--fill-value",
-        help="Value for dense cells introduced by an outer join; an integer "
-        "matrix that cannot hold it becomes float64",
+        float("nan"), "--fill-value",
+        help="Value for the cells of a dense matrix that an input lacks under "
+        "an outer join: NaN, as anndata pads them, unless given (0 is the old "
+        "fill). Sparse matrices leave them out, as zeros. An integer matrix "
+        "that cannot hold the value becomes float64",
     ),
     chunk_rows: int = _chunk_option(1024, "Row chunk size while streaming"),
     zarr_format: Optional[int] = typer.Option(

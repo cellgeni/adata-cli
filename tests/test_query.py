@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from adata.core.query import Column, QueryError, compile_query, referenced_columns
+from adata.core.query import MAX_NESTING, Column, QueryError, compile_query, referenced_columns
 
 pd = pytest.importorskip("pandas")
 
@@ -281,3 +281,46 @@ def test_a_keyword_is_a_value_where_a_value_belongs():
     for expr in ("state in (OR, WA, IN)", "state in OR,WA,IN", "state in (OR WA IN)"):
         assert compile_query(expr)(states).tolist() == wanted.tolist()
     assert compile_query("state == OR or state == IN")(states).tolist() == [True, False, False, True]
+
+
+# ---------------------------------------------------------------------------
+# F206: long and deep queries
+
+
+@pytest.mark.parametrize("terms", [2, 1_200, 5_000])
+def test_a_query_of_thousands_of_terms_selects_what_pandas_selects(terms):
+    """F206: each `or` and `and` wrapped the predicate so far in one more
+    function, so a generated query of about 1,000 terms failed with
+    "maximum recursion depth exceeded". The terms of a chain are now one
+    list, evaluated in a loop, and a run of `not` is counted, not nested."""
+    frame = pd.DataFrame({"k": np.arange(3 * terms), "t": np.arange(3 * terms) % 7})
+    wanted = list(range(0, 2 * terms, 2))
+    columns = {"k": frame["k"].to_numpy(), "t": frame["t"].to_numpy()}
+
+    either = " or ".join(f"k == {v}" for v in wanted)
+    assert compile_query(either)(columns).tolist() == frame["k"].isin(wanted).tolist()
+    neither = " and ".join(f"k != {v}" for v in wanted)
+    assert compile_query(neither)(columns).tolist() == (~frame["k"].isin(wanted)).tolist()
+    mixed = " or ".join(f"k == {v} and t != 3" for v in wanted)
+    assert compile_query(mixed)(columns).tolist() == (frame["k"].isin(wanted) & (frame["t"] != 3)).tolist()
+    for count in (terms, terms + 1):
+        negated = compile_query("not " * count + "k == 4")(columns)
+        expected = frame["k"] != 4 if count % 2 else frame["k"] == 4
+        assert negated.tolist() == expected.tolist()
+
+
+def test_parentheses_nested_too_deep_are_refused_as_a_query_error():
+    """F206: about 330 nested parentheses ran the parser out of Python's
+    stack, and the command printed "maximum recursion depth exceeded".
+    Nesting beyond MAX_NESTING is a QueryError that says what to do; up to
+    it, a query selects what pandas does."""
+    columns = {"k": np.arange(10)}
+    # MAX_NESTING levels in all, the innermost around `k > 7`.
+    nested = "(" * (MAX_NESTING - 1) + "k == 3 or (k > 7)" + ")" * (MAX_NESTING - 1)
+    assert compile_query(nested)(columns).tolist() == pd.Series(columns["k"]).isin([3, 8, 9]).tolist()
+    for depth in (MAX_NESTING + 1, 400, 5_000):
+        with pytest.raises(QueryError, match=f"nests parentheses more than {MAX_NESTING} deep"):
+            compile_query("(" * depth + "k == 3" + ")" * depth)
+    # `not` before each level counts too, without a frame of its own.
+    deep_not = "not (" * MAX_NESTING + "k == 3" + ")" * MAX_NESTING
+    assert compile_query(deep_not)(columns).tolist() == (pd.Series(columns["k"]) == 3).tolist()

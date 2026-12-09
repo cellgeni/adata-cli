@@ -150,7 +150,7 @@ def test_unknown_names_are_reported_and_ignored(source, temp_dir):
         app, ["subset", str(path), "-o", str(out), "--obs", str(names)]
     )
     assert result.exit_code == 0
-    assert "not found" in _out(result)
+    assert "matches no obs row: 'not-a-cell'" in _out(result)
     assert list(ad.read_h5ad(out).obs_names) == ["c0", "c1"]
 
 

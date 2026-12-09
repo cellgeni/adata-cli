@@ -350,6 +350,50 @@ def test_concat_reads_grow_linearly_in_var_count(tmp_path, merge):
     assert_grows_linearly(measure, what=f"concat --merge {merge}", axis="n_var")
 
 
+@pytest.mark.parametrize(
+    "kind, padded",
+    [("float", False), ("integer", True), ("categorical", False), ("nullable", True), ("text", False)],
+)
+def test_a_merge_comparison_reads_a_var_column_once_in_bands_of_chunk_rows(
+    tmp_path, monkeypatch, kind, padded
+):
+    """B7 review (#165): `--merge same` and `unique` read a numeric var
+    column as text, then whole again for its missing values: the column
+    twice over, and the second time whole, whatever --chunk was. The
+    comparison now takes the dtype from the column's metadata and reads the
+    column once, a band of --chunk rows at a time (`row_bands`, its read
+    target shrunk here so that --chunk decides)."""
+    from adata import storage
+    from adata.core.concat import _comparable
+    from adata.storage import open_store
+
+    monkeypatch.setattr(storage, "TARGET_READ_BYTES", 64)
+    n, chunk = 20_000, 500
+    values = {
+        "float": np.where(np.arange(n) % 7 == 0, np.nan, np.arange(n, dtype=np.float64)),
+        "integer": np.arange(n, dtype=np.int64),
+        "categorical": pd.Categorical([None if i % 5 == 0 else f"t{i % 3}" for i in range(n)]),
+        "nullable": pd.array([None if i % 4 == 0 else i for i in range(n)], dtype="Int64"),
+        "text": np.array([f"name-{i}" for i in range(n)], dtype=object),
+    }[kind]
+    path = tmp_path / "in.h5ad"
+    ad.AnnData(X=sparse.csr_matrix((1, n), dtype=np.float32),
+               var=pd.DataFrame({"col": values}, index=[f"g{i}" for i in range(n)])).write_h5ad(path)
+
+    with open_store(path, "r") as handle:
+        frame = handle.root["var"]
+        column = frame["col"]
+        stored = storage.is_group(column)
+        arrays = [column[key] for key in column.keys()] if stored else [column]
+        once = sum(int(np.prod(a.shape)) * (8 if a.dtype.kind in "OT" else a.dtype.itemsize)
+                   for a in arrays)
+        with count_io() as io:
+            _, got = _comparable(column, frame, padded=padded, chunk_rows=chunk)
+    assert len(got) == n
+    assert io.largest_read <= chunk * 8, f"a read of {io.largest_read:,} bytes, against bands of {chunk} rows"
+    assert io.read_bytes <= once * 1.05, f"read {io.read_bytes:,} bytes of a {once:,}-byte column"
+
+
 @pytest.mark.parametrize("merge", ["same", "unique", "first", "only"])
 def test_concat_varm_reads_grow_linearly_in_var_count(tmp_path, merge):
     """varm is merged as var's columns are: read once per input, not per gene."""

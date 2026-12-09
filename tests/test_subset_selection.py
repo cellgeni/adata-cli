@@ -79,7 +79,7 @@ def test_a_name_shared_by_several_rows_selects_every_one_of_them(tmp_path, backe
     assert "Selected 4 obs (of 6)" in text
     assert "1 of the names match more than one obs row" in text
     assert "1 of the names match more than one var row" in text
-    assert "1 obs names not found" in text
+    assert "1 of the 3 obs names in" in text and "matches no obs row: 'absent'" in text
 
 
 # ---------------------------------------------------------------------------
@@ -258,3 +258,96 @@ def test_split_outputs_drop_unused_obsm_categories_as_anndata_does(tmp_path, bac
         got = read_anndata(tmp_path / "parts" / f"{label}{src.suffix}")
         pd.testing.assert_frame_equal(got.obsm["df"], want.obsm["df"])
         pd.testing.assert_frame_equal(got.varm["df"], want.varm["df"])
+
+
+# ---------------------------------------------------------------------------
+# F206: a query of many terms, from the command line
+
+
+def test_a_generated_query_of_1200_terms_selects_what_anndata_selects(tmp_path, backend):
+    """F206: `--obs-query 'k == 0 or k == 2 or ...'` of 1,200 terms failed
+    with "Error: maximum recursion depth exceeded" and wrote nothing. It
+    now selects the rows anndata's own `isin` selects; a query nested too
+    deep to parse is refused, with the reason, before any output exists."""
+    n = 3_000
+    source = ad.AnnData(
+        np.arange(n * 2, dtype=np.float32).reshape(n, 2),
+        obs=pd.DataFrame({"k": np.arange(n)}, index=[f"c{i}" for i in range(n)]),
+    )
+    src = write_anndata(source, tmp_path, backend)
+    wanted = list(range(0, 2_400, 2))
+    out = backend_path(tmp_path, backend, "out")
+    ok("subset", src, "-o", out, "--obs-query", " or ".join(f"k == {v}" for v in wanted))
+    want = source[source.obs["k"].isin(wanted)]
+    got = read_anndata(out)
+    assert list(got.obs_names) == list(want.obs_names)
+    np.testing.assert_array_equal(got.X, want.X)
+
+    deep = backend_path(tmp_path, backend, "deep")
+    result = invoke("subset", src, "-o", deep, "--obs-query", "(" * 400 + "k == 1" + ")" * 400)
+    assert result.exit_code == 1
+    assert "Error:" in _out(result) and "nests parentheses more than" in _out(result)
+    assert "recursion" not in _out(result)
+    assert not deep.exists()
+
+
+# ---------------------------------------------------------------------------
+# F207: a names file with a byte-order mark
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r\n"])
+@pytest.mark.parametrize("axis", ["obs", "var"])
+def test_a_names_file_with_a_byte_order_mark_selects_its_first_name_too(tmp_path, backend, axis, ending):
+    """F207: a names file saved as "UTF-8" by Excel or Windows Notepad
+    starts with a byte-order mark, which stayed on the first name: it
+    matched nothing, and that row was left out with only a count in a
+    warning. The file is now read as pandas reads it, the mark dropped, and
+    the names that match nothing are named."""
+    source = ad.AnnData(
+        np.arange(20, dtype=np.float32).reshape(5, 4),
+        obs=pd.DataFrame(index=[f"c{i}" for i in range(5)]),
+        var=pd.DataFrame(index=[f"g{j}" for j in range(4)]),
+    )
+    src = write_anndata(source, tmp_path, backend)
+    first, second = ("c1", "c3") if axis == "obs" else ("g1", "g3")
+    keep = tmp_path / "keep.txt"
+    keep.write_bytes(("\ufeff" + ending.join([first, second, "nowhere"]) + ending).encode("utf-8"))
+    names = pd.read_csv(keep, header=None)[0].tolist()
+    assert names == [first, second, "nowhere"]
+
+    out = backend_path(tmp_path, backend, "out")
+    result = ok("subset", src, "-o", out, f"--{axis}", keep)
+    index = source.obs_names if axis == "obs" else source.var_names
+    want = source[index.isin(names)] if axis == "obs" else source[:, index.isin(names)]
+    got = read_anndata(out)
+    assert list(got.obs_names) == list(want.obs_names)
+    assert list(got.var_names) == list(want.var_names)
+    np.testing.assert_array_equal(got.X, want.X)
+    text = _out(result)
+    assert f"1 of the 3 {axis} names in" in text and f"matches no {axis} row: 'nowhere'" in text
+
+
+def test_names_that_match_nothing_are_named_and_an_empty_selection_still_refuses(tmp_path):
+    """F207: the warning gave only a count, "N obs names not found in file".
+    It now names the first ten that match no row, in sorted order, and
+    counts the rest; when none matches, the refusal still follows and
+    nothing is written."""
+    source = ad.AnnData(np.ones((3, 2), dtype=np.float32), obs=pd.DataFrame(index=["c0", "c1", "c2"]))
+    src = write_anndata(source, tmp_path, "h5ad")
+    absent = [f"x{i:02d}" for i in range(12)]
+    keep = _names(tmp_path / "keep.txt", ["c1", *absent[::-1]])
+    result = ok("subset", src, "-o", tmp_path / "out.h5ad", "--obs", keep)
+    text = _out(result)
+    shown = ", ".join(f"'{name}'" for name in sorted(absent)[:10])
+    assert "12 of the 13 obs names in" in text and f"match no obs row: {shown} and 2 more" in text
+    assert list(read_anndata(tmp_path / "out.h5ad").obs_names) == ["c1"]
+
+    nothing = _names(tmp_path / "nothing.txt", ["\ufeffc9", "[red]c8"])
+    out = tmp_path / "none.h5ad"
+    result = invoke("subset", src, "-o", out, "--obs", nothing)
+    assert result.exit_code == 1
+    text = _out(result)
+    # In sorted order, and printed as written: a name is not markup.
+    assert "match no obs row: '[red]c8', 'c9'" in text
+    assert "No obs selected" in text
+    assert not out.exists()

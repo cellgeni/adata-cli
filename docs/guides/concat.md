@@ -28,7 +28,7 @@ backend.
 | `--join` | var of the output | Cells' values for genes an input lacks |
 |---|---|---|
 | `inner` (default) | the genes every input has | none: those genes are dropped |
-| `outer` | every gene any input has | zero in a sparse matrix; `--fill-value` (default 0) in a dense one |
+| `outer` | every gene any input has | zero in a sparse matrix; NaN in a dense one, as in anndata, or `--fill-value` |
 
 ## Where each cell came from: labels and keys
 
@@ -68,9 +68,12 @@ merge strategy says what the output keeps:
 | `first` | always; takes the earliest input that has it |
 | `only` | exactly one input has it at all |
 
-`--merge` applies to var's columns and to varm, compared on the output's
-genes: in an outer join, an input lacking some of them counts as not having
-the entry. `--uns-merge` applies to uns.
+`--merge` applies to var's columns, varm and varp, compared on the output's
+genes; var's columns by dtype as well as by value, as anndata compares
+them. In an outer join, an input
+lacking some genes still has its var columns, missing for those genes, as
+anndata pads them; it counts as not having a varm or varp entry.
+`--uns-merge` applies to uns.
 
 ```bash
 adata concat a.h5ad b.h5ad -o m.h5ad --merge same --uns-merge first
@@ -78,11 +81,12 @@ adata concat a.h5ad b.h5ad -o m.h5ad --merge same --uns-merge first
 
 ## What is not carried over
 
-`obsp`, `varp` and `raw` are left out: a pairwise value has no meaning between
-cells of different inputs, and `raw` would need its own join. anndata's
+`obsp` and `raw` are left out: a pairwise value has no meaning between cells
+of different inputs, and `raw` would need its own join. anndata's
 `concat_on_disk` leaves them out too. Recompute neighbours on the merged
-store. A layer every input has is stacked like `X`, so counts kept in a layer
-come through.
+store. `varp` relates genes, not cells, so it follows `--merge`. A layer
+every input has is stacked like `X`, so counts kept in a layer come through;
+a layer only some inputs have is left out, with a note.
 
 ## Zarr inputs
 
