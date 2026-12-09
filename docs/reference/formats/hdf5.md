@@ -21,7 +21,7 @@ adata convert matrix.hdf5 -o matrix.h5ad --key counts --obs-names-key barcodes -
 
 | HDF5 file | AnnData |
 |---|---|
-| the dataset `--key` names (its rows are cells; genes with `--transpose`) | X, CSR (`--dense` keeps it dense), its dtype kept |
+| the dataset `--key` names (its rows are cells; genes with `--transpose`) | X, CSR (`--dense` keeps it dense), its dtype kept but for float16, which a CSR holds as float32 |
 | `row_names` and `col_names` at the root, naming the dataset's rows and columns | obs and var names |
 | the key and the names' datasets | `uns["hdf5"]` |
 
@@ -36,7 +36,11 @@ adata convert matrix.hdf5 -o matrix.h5ad --key counts --obs-names-key barcodes -
 A plain `.h5` is claimed by 10x Genomics files, so one that is no 10x
 matrix needs `--from hdf5`; `convert` says so. A `row_names` or `col_names`
 whose length does not fit is left out with a warning, and that axis is
-numbered. The dataset is read a slab of cells at a time, a whole number of
+numbered. Values keep their dtype, but for float16 in a sparse X: scipy has
+no float16 sparse matrix, so anndata could not read one back, and it is
+widened to float32, with a warning. `--dense` keeps float16, which anndata
+reads. A dataset with no rows or no columns gives the empty X anndata
+reads, CSR or dense. The dataset is read a slab of cells at a time, a whole number of
 its chunks along the cell axis (columns, with `--transpose`), as a
 [loom's matrix](loom.md) is, so each chunk is decompressed once and memory is set by the
 slab. When a chunk spans more cells than a slab holds, slabs as wide as

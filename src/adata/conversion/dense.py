@@ -16,7 +16,9 @@ on how many cells one of its chunks spans:
   (`core.csr_build`), as a transposed text matrix is.
 
 The matrix becomes CSR, or stays dense; one read of each slab or tile fills
-every place that holds it.
+every place that holds it. A float16 dataset becomes a float32 CSR
+(`sparse_dtype`): scipy has no float16 sparse matrix, so anndata could not
+read one back. Kept dense, it stays float16, which anndata reads.
 """
 
 from __future__ import annotations
@@ -38,6 +40,15 @@ MAX_REREADS = 4
 #: Bytes an entry takes while its bucket is sorted: its cell and gene as
 #: int64, its value, the sort's order and the sorted copies.
 ENTRY_BYTES = 64
+
+
+def sparse_dtype(dtype: Any) -> np.dtype:
+    """The dtype a sparse matrix's values are written as: float16, in either
+    byte order, widened to float32, since scipy has no float16 sparse
+    matrix, so neither anndata nor scanpy could read it back; any other
+    dtype as it is."""
+    dtype = np.dtype(dtype)
+    return np.dtype(np.float32) if dtype.kind == "f" and dtype.itemsize == 2 else dtype
 
 
 def slab_size(n_genes: int, itemsize: int, chunk: int, budget: int) -> int:
@@ -102,7 +113,9 @@ def write_dense_matrix(
         return
 
     appenders: List[CsrAppender] = [
-        CsrAppender(parent, name, shape=shape, data_dtype=dtype, compression=compression)
+        CsrAppender(
+            parent, name, shape=shape, data_dtype=sparse_dtype(dtype), compression=compression
+        )
         for parent, name in places
     ]
     for lo, block in slabs():
@@ -122,12 +135,17 @@ def _dense_targets(
     compression: Optional[str],
     zarr_format: Optional[int],
 ) -> List[Any]:
-    """A dense array at each place, chunked `rows` cells at a time."""
+    """A dense array at each place, chunked `rows` cells at a time.
+
+    An array with no cells or no genes is written unchunked and
+    uncompressed: h5py takes no chunk larger than the array, and no chunk
+    of length zero, nor compresses without a chunk.
+    """
     targets = []
     for parent, name in places:
         kw: Dict[str, Any] = {"chunks": (max(1, min(shape[0], rows)), max(shape[1], 1))}
-        if not shape[0]:
-            kw = {}  # h5py takes no chunk larger than the array, nor compresses without one
+        if 0 in shape:
+            kw = {}
         elif compression is not None:
             kw = with_compression(
                 kw, compression, shape=shape, dtype=dtype,
@@ -188,7 +206,10 @@ def _write_sorted(
         sinks = [_DenseRows(targets, shape, dtype, rows)]
     else:
         sinks = [
-            CsrAppender(parent, name, shape=shape, data_dtype=dtype, compression=compression)
+            CsrAppender(
+                parent, name, shape=shape, data_dtype=sparse_dtype(dtype),
+                compression=compression,
+            )
             for parent, name in places
         ]
     write_runs(

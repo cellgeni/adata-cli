@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import re
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -36,6 +36,7 @@ import numpy as np
 from rich.console import Console
 
 from adata.conversion.base import ConversionPlan, Converter, Options
+from adata.conversion.dense import sparse_dtype
 from adata.conversion.features import (
     STRING_STEP,
     ExportFeatures,
@@ -45,6 +46,7 @@ from adata.conversion.features import (
     describe_import,
     plan_matrix_source,
     plan_targets,
+    recorded_target_sets,
     resolve,
     write_obs_index,
     write_var,
@@ -67,6 +69,7 @@ from adata.elements.write import (
     write_scalar,
     write_string_array,
 )
+from adata.formats.validate import check_element_name
 from adata.storage import (
     GZIP_LEVEL,
     copy_dataset,
@@ -179,6 +182,11 @@ class _Matrix:
     #: The feature datasets read into var besides ids and types, tags or not.
     feature_keys: List[str]
     attrs: Dict[str, Any]
+    #: `features/target_sets` (Flex, targeted assays): each set's features
+    #: by id, None without the group; and the sets left out because they
+    #: hold no feature indices.
+    target_sets: Optional[Dict[str, np.ndarray]] = None
+    skipped_target_sets: List[str] = field(default_factory=list)
 
 
 def _read_matrix(handle: h5py.File, genome: Optional[str]) -> _Matrix:
@@ -222,6 +230,8 @@ def _read_matrix(handle: h5py.File, genome: Optional[str]) -> _Matrix:
     feature_types = None
     tag_keys: List[str] = []
     feature_keys: List[str] = []
+    target_sets: Optional[Dict[str, np.ndarray]] = None
+    skipped_sets: List[str] = []
     if version == 3:
         features = group["features"]
         if "_all_tag_keys" in features:
@@ -258,6 +268,7 @@ def _read_matrix(handle: h5py.File, genome: Optional[str]) -> _Matrix:
             values = np.asarray(item[...])
             columns[key] = values.astype(bool) if values.dtype.kind == "b" else decode_text(values)
             feature_keys.append(key)
+        target_sets, skipped_sets = _target_sets(features, ids, n_features)
     else:
         ids, names = _strings(group["genes"]), _strings(group["gene_names"])
         columns["gene_ids"] = ids
@@ -277,7 +288,47 @@ def _read_matrix(handle: h5py.File, genome: Optional[str]) -> _Matrix:
         tag_keys=tag_keys,
         feature_keys=feature_keys,
         attrs=attrs,
+        target_sets=target_sets,
+        skipped_target_sets=skipped_sets,
     )
+
+
+def _target_sets(
+    features: h5py.Group, ids: np.ndarray, n_features: int
+) -> Tuple[Optional[Dict[str, np.ndarray]], List[str]]:
+    """`features/target_sets`, which Flex and targeted assays write: each
+    set's features, by id (None without the group), and the names of the
+    sets left out.
+
+    Cell Ranger writes each set as the sorted indices of its features. They
+    are kept as ids, which follow var through a subset where indices would
+    point at other features; an export writes them back as indices
+    (`features.recorded_target_sets`). A set that is not a list of indices
+    into the features, or whose name no store can hold, is left out, with
+    a warning: scanpy ignores the sets, and the matrix reads without them.
+    Each set is read whole; it holds no more entries than there are
+    features, as each feature dataset does.
+    """
+    group = features.get("target_sets")
+    if not isinstance(group, h5py.Group):
+        return None, []
+    sets: Dict[str, np.ndarray] = {}
+    skipped: List[str] = []
+    for name, item in group.items():
+        usable = (
+            isinstance(item, h5py.Dataset) and item.ndim == 1
+            and item.dtype.kind in "iu" and item.shape[0] <= n_features
+        )
+        try:
+            check_element_name(name, "features/target_sets")
+        except ValueError:
+            usable = False
+        indices = np.asarray(item[...]) if usable else np.zeros(0, dtype=np.int64)
+        if not usable or (indices.size and (indices.min() < 0 or indices.max() >= n_features)):
+            skipped.append(name)
+            continue
+        sets[name] = ids[np.unique(indices.astype(np.int64))]
+    return sets, skipped
 
 
 def _indptr_problem(indptr: h5py.Dataset, nnz: int, step: int = 1 << 20) -> Optional[str]:
@@ -355,7 +406,7 @@ class _AsCsr:
     def __getitem__(self, key: str) -> Any:
         if key == "indices":
             return _CheckedIndices(self._group[key], self._n_features)
-        if key == "data" and self._group[key].dtype == np.float16:
+        if key == "data" and _data_dtype(self._group[key].dtype) != self._group[key].dtype:
             return _Widened(self._group[key].id)
         return self._group[key]
 
@@ -391,6 +442,12 @@ def plan_matrix_import(
         output, matrix.names, matrix.columns, matrix.feature_types, keep, options,
         noun="file", untyped="Cell Ranger 2's layout records no feature types",
     )
+    if matrix.skipped_target_sets:
+        warnings.append(
+            f"Not kept: features/target_sets {', '.join(matrix.skipped_target_sets)}. "
+            "A target set is a 1-D array of feature indices, each below "
+            f"{matrix.n_features:,}, under a name every store can hold."
+        )
     return matrix, outputs, targets, warnings
 
 
@@ -499,6 +556,14 @@ def _write_uns(root: Any, matrix: _Matrix) -> None:
         # So an export writes them back, tags or not (Flex's `filtered_probes`
         # is not a tag).
         write_string_array(meta, "feature_keys", matrix.feature_keys)
+    if matrix.target_sets is not None:
+        # By id, so a set still names its features after var is subset. An
+        # output that keeps some of the features (--genome, --feature-type)
+        # holds each set whole; an export writes the features of each that
+        # var still has.
+        sets = write_mapping(meta, "target_sets")
+        for name, ids in matrix.target_sets.items():
+            write_string_array(sets, name, ids)
     if matrix.attrs:
         attrs = write_mapping(meta, "attrs")
         for key, value in matrix.attrs.items():
@@ -564,6 +629,7 @@ class TenxExport(Converter):
             warnings.append(_ascii_warning(len(text), "feature ids and names", text[0]))
         with open_store(source, "r", require_anndata=False) as store:
             attrs = _run_attrs(store.root)
+            target_sets = recorded_target_sets(store.root, matrix.features.ids, warnings)
         path, n_obs, n_var = matrix.path, matrix.n_obs, matrix.n_var
 
         return ConversionPlan(
@@ -576,7 +642,10 @@ class TenxExport(Converter):
                 f"from {path}"
             ),
             warnings=warnings,
-            detail={"path": path, "features": matrix.features, "attrs": attrs},
+            detail={
+                "path": path, "features": matrix.features, "attrs": attrs,
+                "target_sets": target_sets,
+            },
         )
 
     def write(
@@ -616,6 +685,10 @@ class TenxExport(Converter):
                     _create(feats, key, len(values), np.dtype(bool))[...] = values
                 else:
                     _write_fixed_strings(feats, key, values)
+            if detail["target_sets"] is not None:
+                sets = feats.create_group("target_sets")
+                for name, indices in detail["target_sets"].items():
+                    _create(sets, name, indices.size, np.dtype(np.uint32))[...] = indices
             _write_fixed_strings(feats, "_all_tag_keys", features.tag_keys)
 
             for key, value in detail["attrs"].items():
@@ -638,10 +711,10 @@ def _run_attrs(root: Any) -> Dict[str, Any]:
 
 
 def _data_dtype(dtype: np.dtype) -> np.dtype:
-    """The dtype `data` is written as: float16 widened to float32, since
-    scipy has no float16 sparse matrix, so neither scanpy nor anndata could
-    read it back."""
-    return np.dtype(np.float32) if np.dtype(dtype) == np.float16 else np.dtype(dtype)
+    """The dtype `data` is written as: float16, in either byte order,
+    widened to float32, since scipy has no float16 sparse matrix, so neither
+    scanpy nor anndata could read it back (`dense.sparse_dtype`)."""
+    return sparse_dtype(dtype)
 
 
 def _write_matrix(matrix: Any, out: h5py.File) -> h5py.Group:

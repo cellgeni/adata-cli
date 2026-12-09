@@ -223,7 +223,11 @@ if it holds anything a pycisTopic object's pickle never does, or names a
 length its bytes do not hold (see
 [pycisTopic pickles](formats/cistopic.md#pickles-are-trusted-input)), or if
 a sample in its `path_to_fragments` holds `/` or is empty, which a store
-cannot hold as a key. Either way
+cannot hold as a key. A loom graph whose `a`, `b` and `w` are not 1-D
+arrays of numbers of one length is refused while the conversion is
+planned (see [loom](formats/loom.md)), and so is an MTX folder whose
+`barcodes.tsv` or `features.tsv` holds a quoted field that does not close
+on its line (see [MTX folders](formats/10x-mtx.md)). Either way
 the output is written beside its destination (`out.adata-tmp.zarr`) and
 moved into place only once complete, so a failed conversion leaves nothing
 behind. An existing output is
