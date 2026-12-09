@@ -476,8 +476,8 @@ def _r_quoted(value: str) -> str:
 def test_a_quoted_folder_imports_with_the_names_pandas_reads(tmp_path, counts, suffix):
     """F214: barcodes and features written by R's write.table, which quotes
     every name, kept their quotes in obs and var, where pandas -- as
-    scanpy's read_10x_mtx called it before 1.12.5 -- and R's read.delim
-    (Seurat's Read10X) unquote them."""
+    scanpy's read_10x_mtx called it before 1.12.5 -- unquotes them, as R's
+    read.delim does."""
     pd = pytest.importorskip("pandas")
     names = list(NAMES)
     names[3], names[4] = 'say "hi"', "tab\there"
@@ -778,7 +778,7 @@ def _store_named(tmp_path: Path, counts, *, barcodes=None, names=None, ids=None)
     "where,value,message",
     [
         ("barcode", '"AAAC-1', "A barcode starts with a double quote"),
-        ("name", '"quoted', "A feature name starts with a double quote"),
+        ("name", '"quoted', "A feature name contains a double quote"),
         ("barcode", "", "A barcode is empty"),
         ("barcode", "AAAC,1", "A barcode contains a comma"),
         ("id", "", "A feature id is empty"),
@@ -807,50 +807,66 @@ def test_names_pandas_and_r_would_misread_are_refused(tmp_path, counts, where, v
     assert _debris(tmp_path) == []
 
 
-@pytest.mark.parametrize("value", ['"quoted', "tab\there"], ids=["leading-quote", "tab"])
-def test_a_name_that_would_need_quotes_is_refused_not_quoted(tmp_path, counts, value):
+@pytest.mark.parametrize(
+    "where,value,message",
+    [
+        ("name", '"quoted', "A feature name contains a double quote"),
+        ("name", 'say "hi"', "A feature name contains a double quote"),
+        ("id", 'ENSG"1', "A feature id contains a double quote"),
+        ("name", "tab\there", "A feature name contains a tab or a line break"),
+        ("barcode", '"AAAC-1', "A barcode starts with a double quote"),
+    ],
+    ids=["name-leading", "name-inner", "id-inner", "name-tab", "barcode-leading"],
+)
+def test_a_name_that_would_need_quotes_is_refused_not_quoted(tmp_path, counts, where, value, message):
     """F214: the import now unquotes a field that opens with a quote, as
-    pandas and R read it, while scanpy 1.12.5 and later read the quotes as
-    part of the name. Readers disagree, and Cell Ranger never quotes, so
-    the export still refuses a name that would need quoting, and says why."""
-    names = list(NAMES)
-    names[3] = value
+    pandas reads it, while scanpy 1.12.5 and later read the quotes as part
+    of the name, and so does Seurat's Read10X in barcodes. Seurat may read
+    features.tsv with R's read.delim, which starts a quoted field at a quote
+    anywhere in a field. Readers disagree, and Cell Ranger never quotes, so
+    the export refuses a feature field holding a quote, or a barcode
+    starting with one, rather than quoting it, and says why."""
+    names, ids, barcodes = list(NAMES), list(IDS), _barcodes()
+    {"name": names, "id": ids, "barcode": barcodes}[where][3] = value
     out = tmp_path / "out"
-    result = _convert(_store_named(tmp_path, counts, names=names), "-o", out, "--to", "10x-mtx")
+    store = _store_named(tmp_path, counts, names=names, ids=ids, barcodes=barcodes)
+    result = _convert(store, "-o", out, "--to", "10x-mtx")
     assert result.exit_code == 1
-    assert "scanpy 1.12.5 and later read the quotes as part of the name" in _out(result)
+    assert message in _out(result)
+    assert "scanpy 1.12.5 and later, and Seurat for barcodes, read the quotes as part of the name" in _out(result)
     assert "Cell Ranger never writes them, so names are not quoted" in _out(result)
     assert not out.exists()
     assert _debris(tmp_path) == []
 
 
-def test_names_holding_quotes_round_trip_through_the_import(tmp_path, counts):
+def test_barcodes_holding_quotes_round_trip_through_the_import(tmp_path, counts):
     """F214: with the import unquoting a field that opens with a quote, a
-    name holding one anywhere else, which the export writes as it is, must
-    still come back as it was written."""
-    names = list(NAMES)
-    names[3], names[4] = 'say "hi"', 'x"'
+    barcode holding one anywhere else, which the export writes as it is,
+    must still come back as it was written, as pandas reads it too. (A
+    feature field may hold no quote at all: see the refusals above.)"""
+    pd = pytest.importorskip("pandas")
     barcodes = _barcodes()
-    barcodes[5] = 'AAAC"1'
-    store = _store_named(tmp_path, counts, names=names, barcodes=barcodes)
+    barcodes[5], barcodes[6] = 'AAAC"1', 'AAAG""2"'
+    store = _store_named(tmp_path, counts, barcodes=barcodes)
     folder, back = tmp_path / "out", tmp_path / "back.h5ad"
     _ok(store, "-o", folder, "--to", "10x-mtx")
     _ok(folder, "-o", back, "--var-names", "gene_symbols")
+    cells = pd.read_csv(folder / "barcodes.tsv.gz", header=None, sep="\t")
     source, got = ad.read_h5ad(store), _read(back)
-    assert list(got.obs_names) == list(source.obs_names) == barcodes
-    assert list(got.var_names) == list(source.var["gene_symbols"]) == names
+    assert list(got.obs_names) == list(source.obs_names) == list(cells[0]) == barcodes
+    assert list(got.var_names) == NAMES
 
 
-def test_a_quote_inside_a_name_reads_back_in_pandas(tmp_path, counts):
-    """Only a quote that starts a field is taken for quoting: one inside it
-    is exported, and reads back as written. An empty name is exported too:
-    pandas reads it as missing, as it reads a gap in the table it came from."""
+def test_an_empty_name_reads_back_in_pandas(tmp_path, counts):
+    """An empty name is exported: pandas reads it as missing, as it reads a
+    gap in the table it came from. (A quote inside a name used to be
+    exported too; F214 refuses it, since R's read.delim reads on from it.)"""
     pd = pytest.importorskip("pandas")
     names = list(NAMES)
-    names[3], names[4] = 'say "hi"', ""
+    names[4] = ""
     out = tmp_path / "out"
     _ok(_store_named(tmp_path, counts, names=names), "-o", out, "--to", "10x-mtx")
-    # As scanpy's read_10x_mtx reads it.
+    # As scanpy's read_10x_mtx read it up to 1.12.4.
     features = pd.read_csv(out / "features.tsv.gz", header=None, sep="\t")
     assert list(features[1].fillna("")) == names
 

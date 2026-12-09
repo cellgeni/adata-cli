@@ -155,11 +155,12 @@ def split_fields(line: bytes, limit: Optional[int] = None) -> List[bytes]:
     """The tab-separated fields of `line`, the first `limit` of them if given.
 
     A field that opens with a double quote is quoted, as pandas' `read_csv`
-    (and so scanpy's `read_10x_mtx` before 1.12.5) and R's `read.delim`
-    (Seurat's `Read10X`) read it: R's `write.table` quotes every name by
-    default. A quote anywhere else is part of the field. A quoted field may
-    not span lines: each line is read on its own, so one that does is
-    refused (`_Unclosed`) rather than misread.
+    reads it (and so scanpy's `read_10x_mtx` before 1.12.5): R's
+    `write.table` quotes every name by default. A quote anywhere else is
+    part of the field, as it is to pandas; R's `read.delim` would take it
+    for the start of a quoted field. A quoted field may not span lines:
+    each line is read on its own, so one that does is refused
+    (`_Unclosed`) rather than misread.
     """
     if b'"' not in line:
         return line.split(b"\t") if limit is None else line.split(b"\t", limit)[:limit]

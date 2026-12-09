@@ -102,8 +102,8 @@ ORACLES: Dict[str, str] = {
     "pyarrow": "pyarrow==26.0.0",
     "scanpy": "scanpy==1.12.5",
     # The last scanpy whose read_10x_mtx reads barcodes.tsv and features.tsv
-    # with pandas' default quoting, as R's read.delim does: 1.12.5 turned
-    # quoting off (scverse/scanpy#4329).
+    # with pandas' default quoting: 1.12.5 turned quoting off
+    # (scverse/scanpy#4329).
     "scanpy-quoting": "scanpy==1.12.4",
     "scipy": "scipy==1.18.1",
     "squidpy": "squidpy==1.8.4",

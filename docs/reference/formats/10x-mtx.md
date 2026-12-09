@@ -52,13 +52,18 @@ when a value needs it) where scanpy converts them to float32; a `real`
 matrix is read as float64. Duplicate entries are summed, as scipy does.
 
 A field of `barcodes.tsv` or `features.tsv` that opens with a double quote
-is read as pandas' `read_csv` and R's `read.delim` (Seurat's `Read10X`)
-read it: R's `write.table` quotes every name by default. The quotes are
-dropped, `""` inside the field is one quote, and the field may hold tabs;
-a quote anywhere else is part of the name. scanpy's `read_10x_mtx` read the
-files so up to 1.12.4; 1.12.5 reads them with quoting off, and keeps the
-quotes in the names. A quoted field that does not close on its line, which
-pandas would read on into the lines below, is refused with its line.
+is read as pandas' `read_csv` reads it, which is what R's `write.table`
+means by one: it quotes every name by default. The quotes are dropped,
+`""` inside the field is one quote, and the field may hold tabs; a quote
+anywhere else is part of the name, as it is to pandas. Other readers
+differ. scanpy's `read_10x_mtx` read the files so up to 1.12.4; 1.12.5
+reads them with quoting off, and keeps the quotes in the names. Seurat's
+`Read10X` reads a `barcodes.tsv` of one column line by line, quotes and
+all, and `features.tsv` with data.table's `fread` where it is installed,
+or else with R's `read.delim`, which unquotes too, but takes a quote
+anywhere in a field for the start of a quoted one. A quoted field that
+does not close on its line, which pandas would read on into the lines
+below, is refused with its line.
 
 The matrix is read in two streaming passes, so its size is not a limit: the
 first checks the whole folder -- barcode and feature counts against the
@@ -73,17 +78,22 @@ files) and three feature columns, from X or the matrix `--layer` names.
 Entries are written in the order the matrix stores them: barcode by
 barcode from a CSR or dense matrix, as Cell Ranger writes them, and gene by
 gene from a CSC one. Matrix Market readers take entries in any order
-(scipy's `mmread`, and so scanpy; R's `Matrix::readMM`, and so Seurat);
-`adata recast` with `--layout csr` first gives barcode order from CSC.
+(scipy's `mmread`, and so scanpy; R's `Matrix::readMM`; Seurat's
+`Read10X`, which reads the entries as triplets); `adata recast` with
+`--layout csr` first gives barcode order from CSC.
 Feature ids, names and types come from var as for
 the [HDF5 export](10x-h5.md), with the same `--force` placeholders; a
 probe-level (Flex) matrix writes its probe ids as the ids. Before the folder
 exists, names the TSV readers would not read back are refused: one holding a
-tab or a line break, which would break the file; one starting with a double
-quote, which pandas, R and the import above take for a quoted field, and
-scanpy 1.12.5 and later for part of the name; an empty id, type or barcode,
-which pandas reads as missing (and an empty barcode's blank line, which
-pandas and R skip); and a barcode holding a comma, since scanpy up to
-1.12.4 reads `barcodes.tsv` as comma-separated. Names are never quoted to
-get around this: readers disagree about quotes, and Cell Ranger never
-writes them. An empty name is written, and read by pandas as missing.
+tab or a line break, which would break the file; a feature id, name or type
+holding a double quote anywhere, where R's `read.delim`, which Seurat may
+read `features.tsv` with, would start a quoted field and read on; a barcode
+starting with a double quote, which pandas and the import above take for a
+quoted field, and scanpy 1.12.5 and later and Seurat for part of the
+barcode; an empty id, type or barcode, which pandas reads as missing (and
+an empty barcode's blank line, which pandas and R skip); and a barcode
+holding a comma, since scanpy up to 1.12.4 reads `barcodes.tsv` as
+comma-separated. Names are never quoted to get around this: readers
+disagree about quotes, and Cell Ranger never writes them. A quote inside a
+barcode, not at its start, is written as it is: pandas, scanpy and Seurat
+all read it so. An empty name is written, and read by pandas as missing.

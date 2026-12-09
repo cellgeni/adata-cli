@@ -448,8 +448,8 @@ def _pandas_rows(path: Path, width: int) -> list:
 @pytest.mark.parametrize("line", QUOTED_LINES)
 def test_quoted_fields_read_as_pandas_reads_them(tmp_path, line):
     """F214: fields were split on tabs and kept their quotes, where pandas
-    (as scanpy's read_10x_mtx called it before 1.12.5) and R's read.delim
-    (Seurat's Read10X) unquote them: a folder written by R's write.table,
+    (as scanpy's read_10x_mtx called it before 1.12.5) unquotes them, as
+    R's read.delim does: a folder written by R's write.table,
     which quotes every name, came in with every name in quotes."""
     from adata.formats.textio import read_tsv
 

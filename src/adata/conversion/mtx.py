@@ -26,8 +26,9 @@ Export writes a Cell Ranger 3 folder: gzipped files, three feature columns,
 and the entries in the order the matrix stores them: barcode by barcode
 from a CSR or dense matrix, as Cell Ranger writes them, and gene by gene
 from a CSC one. Matrix Market readers (scipy's, and so scanpy's; R's
-`Matrix::readMM`, and so Seurat's) take entries in any order, so a CSC
-matrix is not transposed on disk for the sake of the order.
+`Matrix::readMM`; Seurat's `Read10X`, which reads triplets) take entries
+in any order, so a CSC matrix is not transposed on disk for the sake of
+the order.
 """
 
 from __future__ import annotations
@@ -521,9 +522,10 @@ def _write_uns(root: Any, folder: _Folder, metadata: Dict[str, Any]) -> None:
 
 #: Why a name that would need quoting is refused rather than quoted.
 _NO_QUOTES = (
-    "Readers disagree about quotes -- pandas, R and adata's import unquote a "
-    "quoted field, scanpy 1.12.5 and later read the quotes as part of the "
-    "name -- and Cell Ranger never writes them, so names are not quoted."
+    "Readers disagree about quotes -- pandas, R's read.delim and adata's "
+    "import unquote a quoted field, while scanpy 1.12.5 and later, and "
+    "Seurat for barcodes, read the quotes as part of the name -- and Cell "
+    "Ranger never writes them, so names are not quoted."
 )
 
 
@@ -531,13 +533,19 @@ def _check_text(values: Sequence[str], what: str) -> None:
     """Refuse what the TSV readers would not read back as written.
 
     A tab or a line break splits the field. A field that starts with a
-    double quote is a quoted one to pandas and R, which read on to the
-    closing quote across tabs and lines, and to `convert`'s import, which
-    reads to it within the line (`textio.split_fields`); scanpy 1.12.5 and
-    later read it as written, quotes and all (scverse/scanpy#4329). Quoting
-    would not settle either, so both are refused (`_NO_QUOTES`). pandas
-    reads an empty field as missing, and pandas and R skip the blank line
-    an empty barcode makes. scanpy up to 1.12.4 reads barcodes.tsv as
+    double quote is a quoted one to pandas, which reads on to the closing
+    quote across tabs and lines, and to `convert`'s import, which reads to
+    it within the line (`textio.split_fields`). scanpy 1.12.5 and later
+    read it as written, quotes and all (scverse/scanpy#4329), and so does
+    Seurat's `Read10X` for a barcodes file of one column, which it reads
+    line by line. Seurat reads features.tsv with data.table's `fread` where
+    it is installed, and otherwise with R's `read.delim`, which takes a
+    double quote anywhere in a field for the start of a quoted one (R's
+    scan.c) and reads on from it: so a feature's id, name or type may hold
+    no double quote at all, and a barcode may not start with one. Quoting
+    would settle none of this (`_NO_QUOTES`). pandas reads an empty field
+    as missing, and pandas and R's `read.table` skip the blank line an
+    empty barcode makes. scanpy up to 1.12.4 reads barcodes.tsv as
     comma-separated, so a comma cuts a barcode short. A name may be empty:
     pandas reads it as missing, as it would read the gap in the table it
     came from.
@@ -548,10 +556,16 @@ def _check_text(values: Sequence[str], what: str) -> None:
                 f"A {what} contains a tab or a line break, which would break "
                 f"the TSV file: {value!r}. {_NO_QUOTES}"
             )
+        if what != "barcode" and '"' in value:
+            raise ValueError(
+                f"A {what} contains a double quote, where R's read.delim, which "
+                f"Seurat's Read10X may read features.tsv with, starts a quoted "
+                f"field and reads on: {value!r}. {_NO_QUOTES}"
+            )
         if value.startswith('"'):
             raise ValueError(
-                f"A {what} starts with a double quote, which pandas and R read "
-                f"as the start of a quoted field: {value!r}. {_NO_QUOTES}"
+                f"A {what} starts with a double quote, which pandas reads as the "
+                f"start of a quoted field: {value!r}. {_NO_QUOTES}"
             )
         if not value and what != "feature name":
             raise ValueError(
