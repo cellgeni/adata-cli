@@ -29,7 +29,7 @@ import numpy as np
 from rich.console import Console
 
 from adata.core.info import axis_len
-from adata.core.subset import _open_output_limit, aligned_rows
+from adata.core.subset import _open_output_limit, _stored_size, aligned_rows
 from adata.core.select import read_names
 from adata.elements import spec
 from adata.elements.read import (
@@ -68,7 +68,7 @@ from adata.storage import (
     zarr_format_of,
 )
 from adata.util.markup import literal
-from adata.util.names import natural_sorted
+from adata.util.names import column_name_problem, natural_sorted
 from adata.util.staging import (
     SCRATCH_TAG,
     check_free_space,
@@ -1884,21 +1884,57 @@ def _scratch_size(inputs: _Inputs) -> int:
     return largest
 
 
-def _check_space(inputs: _Inputs, output: Path, check: bool) -> None:
+def _fill_growth(inputs: _Inputs, col_maps: List[np.ndarray], n_var: int, fill_value: float) -> float:
+    """Bytes an outer join's dense fill adds to the output, about.
+
+    Where an input lacks some of the genes, each dense X or layer grows by
+    the cells filled for them, and an integer one becomes float64 if it
+    cannot hold the fill, as it cannot hold the default NaN: eight bytes a
+    cell where it had as few as one, in every input's rows. Measured from
+    what the inputs store and their shapes, with no data read, and scaled
+    by how well the inputs compress, since the output keeps their layout.
+    """
+    if all(np.count_nonzero(m >= 0) == n_var for m in col_maps):
+        return 0.0
+    paths = ["X"] + [f"layers/{name}" for name in
+                     _index_union([inputs.keys(i, "layers") for i in range(len(inputs))])]
+    growth = 0.0
+    for path in paths:
+        stored = raw = cells = 0
+        dtypes: List[np.dtype] = []
+        for source in inputs.each(path):
+            if source is None or _matrix_kind(source) != "dense" or source.ndim != 2:
+                break
+            stored += _stored_size(source)
+            raw += int(np.prod(source.shape)) * source.dtype.itemsize
+            cells += int(source.shape[0]) * n_var
+            dtypes.append(source.dtype)
+        else:
+            dtype = _dtype_holding(np.result_type(*dtypes), fill_value)
+            ratio = stored / raw if raw else 1.0
+            growth += max(0.0, cells * dtype.itemsize * ratio - stored)
+    return growth
+
+
+def _check_space(
+    inputs: _Inputs, output: Path, check: bool, growth: Callable[[], float] = lambda: 0.0
+) -> None:
     """Refuse to start if the disk cannot hold the output and the scratch.
 
-    The output needs about the sum of the inputs (an inner join keeps less,
-    an outer join's dense fill can add some), and a CSC matrix's buckets go
-    in an HDF5 file beside it. A full disk part way through an HDF5 write
-    can abort inside the library with no cleanup, so the scratch is checked
-    whatever the output is; a Zarr output itself is not, nor its inputs
-    walked to size it, as `check_free_space` explains.
+    The output needs about the sum of the inputs (an inner join keeps less)
+    and what an outer join's dense fill adds (`growth`, `_fill_growth`), and
+    a CSC matrix's buckets go in an HDF5 file beside it. A full disk part
+    way through an HDF5 write can abort inside the library with no cleanup,
+    so the scratch is checked whatever the output is; a Zarr output itself
+    is not, nor its inputs walked to size it, as `check_free_space`
+    explains.
     """
     if not check:
         return
     if detect_backend(output) == "hdf5":
         check_free_space(
-            output, lambda: _scratch_size(inputs) + sum(disk_size(f) for f in inputs.files)
+            output,
+            lambda: _scratch_size(inputs) + sum(disk_size(f) for f in inputs.files) + growth(),
         )
         return
     scratch = _scratch_size(inputs)
@@ -1909,25 +1945,18 @@ def _check_space(inputs: _Inputs, output: Path, check: bool) -> None:
         check_free_space(target.with_name(f"{target.name}{SCRATCH_TAG}*.h5"), scratch)
 
 
-#: The names Zarr keeps a group's or an array's metadata in; a column of one
-#: of these names would overwrite them. `formats.validate` refuses them in
-#: an import's names for the same reason.
-_ZARR_METADATA = frozenset({".zarray", ".zattrs", ".zgroup", ".zmetadata", "zarr.json"})
-
-
 def _check_label(label: str) -> None:
     """Refuse a `--label` that cannot name an obs column, before anything
-    is opened.
+    is opened (`names.column_name_problem`).
 
     An empty one, as `--label "$SAMPLE"` gives when the variable is unset,
     was taken for no label at all: exit 0, with no column and no word.
+    Others, such as `_index`, failed part way through the write with the
+    library's own error.
     """
-    if label in ("", ".", "..") or "/" in label or label in _ZARR_METADATA:
-        raise ValueError(
-            f"--label {label!r} cannot name an obs column: a column's name may "
-            "not be empty, '.' or '..', hold '/', or be one of Zarr's metadata "
-            f"files ({', '.join(sorted(_ZARR_METADATA))})."
-        )
+    problem = column_name_problem(label)
+    if problem is not None:
+        raise ValueError(f"--label {label!r} cannot name an obs column: {problem}.")
 
 
 def _inputs_zarr_format(formats: Sequence[Optional[int]]) -> Optional[int]:
@@ -2019,7 +2048,8 @@ def concat_on_disk(
         # Validated before the output exists, so a mismatch cannot leave a
         # half-written store behind.
         check_matrix_encodings(inputs, console, obs_counts)
-        _check_space(inputs, output, space_check)
+        _check_space(inputs, output, space_check,
+                     lambda: _fill_growth(inputs, col_maps, n_var, fill_value))
 
         if zarr_format is None:
             zarr_format = _inputs_zarr_format(formats)
@@ -2155,8 +2185,9 @@ def _write_var(
                     # re-read the whole column for every target variable,
                     # which is quadratic and turns a 36k-var merge into hours
                     # of pure CPU.
-                    values = _comparable_values(column, group)
-                    yield tuple(values[i] if i >= 0 else None for i in where.tolist())
+                    lacking = where < 0
+                    kind, values = _comparable(column, group, padded=bool(lacking.any()))
+                    yield kind, tuple(values[i] if i >= 0 else None for i in where.tolist())
 
         source = _merge_choice(aligned(), merge)
         if source is None:
@@ -2168,24 +2199,61 @@ def _write_var(
     set_column_order(var_group, written)
 
 
-def _comparable_values(column: Any, frame: Any) -> List[Optional[str]]:
-    """A var column as the merge strategies compare it: each value as text,
-    and None where it is missing (a code of -1, a set mask, NaN). So a
-    missing value equals another input's missing value, and a gene an input
-    lacks, as NaN equals NaN in anndata's comparison, but not an empty
-    string, which rendering it as "" made it equal."""
+def _comparable(column: Any, frame: Any, *, padded: bool) -> Tuple[Any, List[Optional[str]]]:
+    """A var column as the merge strategies compare it: `(dtype, values)`.
+
+    anndata reindexes each input's var to the output's genes, then compares
+    the columns with `Series.equals`, which asks for the same dtype as well
+    as the same values, NaN equal to NaN. So `dtype` is the one pandas holds
+    the column in by then: an integer column of an input that lacks some
+    genes (`padded`) is float64, and a boolean one nullable; text, plain or
+    nullable with NaN for a missing value, is pandas' `str`; a categorical
+    is its categories, in order only when it is ordered. `values` are the
+    values as text, None where one is missing: a code of -1, a set mask,
+    NaN. Comparing the text alone, as an earlier version did, kept columns
+    anndata drops (float32 meeting float64, a categorical meeting plain
+    text), and dropped an integer column whose padding makes it equal to
+    another input's floats.
+
+    Plain text counts as `str` whatever the backend, though anndata reads it
+    from Zarr as object, which never equals `str`: as for uns, the values
+    decide there, not how one backend hands them back.
+    """
     values = read_str_all(column, parent_group=frame)
     kind = _column_kind(column)
     if kind == "categorical":
+        categories = _categories(column, frame)
+        labels = [str(c) for c in categories.tolist()]
+        ordered = _ordered(column, frame)
+        dtype: Any = (
+            "category", ordered, "text" if categories.dtype == object else str(categories.dtype),
+            tuple(labels) if ordered else tuple(sorted(labels)),
+        )
         codes = np.asarray(_codes(column)[...], dtype=np.int64)
-        missing = (codes < 0) | (codes >= int(categories_dataset(column, frame).shape[0]))
+        missing = (codes < 0) | (codes >= len(labels))
     elif kind == "masked":
+        enc = _masked_encoding(column)
+        if enc == spec.NULLABLE_STRING_ARRAY:
+            dtype = "str" if _na_value(column) == "NaN" else "string"
+        elif enc == spec.NULLABLE_BOOLEAN:
+            dtype = "boolean"
+        else:
+            number = column["values"].dtype
+            dtype = f"{'U' if number.kind == 'u' else ''}Int{8 * number.itemsize}"
         missing = np.asarray(column["mask"][...], dtype=bool)
-    elif kind == "numeric" and column.dtype.kind in "fc":
-        missing = np.isnan(np.asarray(column[...]))
+    elif kind == "numeric":
+        array = np.asarray(column[...])
+        dtype = str(array.dtype)
+        if padded and array.dtype.kind in "iu":
+            # As the float64 pandas makes of it, so 1 reads as another
+            # input's 1.0.
+            dtype, values = "float64", [str(v) for v in array.astype(np.float64).tolist()]
+        elif padded and array.dtype.kind == "b":
+            dtype = "boolean"
+        missing = np.isnan(array) if array.dtype.kind in "fc" else np.zeros(len(array), dtype=bool)
     else:
-        return values
-    return [None if gap else value for value, gap in zip(values, missing.tolist())]
+        return "str", values
+    return dtype, [None if gap else value for value, gap in zip(values, missing.tolist())]
 
 
 def _write_var_column(

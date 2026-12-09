@@ -231,3 +231,17 @@ def test_stems_that_name_one_file_on_some_filesystem_are_told_apart():
                      "STRASSE": "STRASSE_1"}
     keys = [same_file_key(stem) for stem in stems.values()]
     assert len(set(keys)) == len(keys)
+
+
+def test_stems_are_distinct_files_on_this_filesystem(tmp_path):
+    """F210, with the filesystem as the oracle: every stem unique_names gives
+    is a file of its own here. On macOS, whose disks ignore case and how a
+    letter is composed, stems compared by case alone would share a file."""
+    labels = ["Zürich", unicodedata.normalize("NFD", "Zürich"), "ZÜRICH", "zürich_1", "Ä", "ä",
+              "e\u0301", "\u00e9", "Straße", "x" * 300, "x" * 250 + "y", "T", "t", "CD4+", "CD4"]
+    stems = unique_names(labels)
+    for label, stem in stems.items():
+        (tmp_path / f"{stem}.h5ad").write_text(str(label), encoding="utf-8")
+    assert len(list(tmp_path.iterdir())) == len(labels)
+    for label, stem in stems.items():
+        assert (tmp_path / f"{stem}.h5ad").read_text(encoding="utf-8") == str(label)

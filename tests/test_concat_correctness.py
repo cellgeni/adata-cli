@@ -1093,18 +1093,21 @@ def test_an_outer_join_pads_matrices_as_anndata_does_by_default(tmp_path, backen
 def test_the_cli_pads_with_nan_unless_given_a_fill_value(tmp_path):
     """F204 from the command line, whose --fill-value defaulted to 0 on its
     own: an outer join of dense inputs now pads them with NaN, as
-    anndata.concat does, and `--fill-value 0` gives the old padding, as
-    anndata given fill_value=0 does. An inner join fills nothing either way."""
+    anndata.concat does, the integer matrix becoming float64. `--fill-value
+    0` gives the old padding, with the values anndata gives for
+    fill_value=0; the matrix stays int32 there, where anndata's becomes
+    int64. An inner join fills nothing either way."""
     x = np.arange(1, 5, dtype=np.int32).reshape(2, 2)
     a = _store(tmp_path / "a.h5ad", ["a0", "a1"], ["g1", "g2"], X=x)
     b = _store(tmp_path / "b.h5ad", ["b0", "b1"], ["g2", "g3"], X=x + 10)
-    for args, kw in (([], {}), (["--fill-value", "0"], {"fill_value": 0})):
+    for args, kw, dtype in (([], {}, np.float64), (["--fill-value", "0"], {"fill_value": 0}, np.int32)):
         out = tmp_path / f"out{len(args)}.h5ad"
         result = runner.invoke(app, ["concat", str(a), str(b), "-o", str(out), "--join", "outer", *args])
         assert result.exit_code == 0, _out(result)
         got, ref = _read(out), _reference([a, b], join="outer", **kw)
         assert np.array_equal(got.X, ref.X, equal_nan=True)
-        assert np.isnan(got.X).sum() == (0 if args else 4)
+        assert got.X.dtype == dtype
+        assert np.isnan(got.X.astype(np.float64)).sum() == (0 if args else 4)
     inner = tmp_path / "inner.h5ad"
     assert runner.invoke(app, ["concat", str(a), str(b), "-o", str(inner)]).exit_code == 0
     assert _read(inner).X.dtype == _reference([a, b]).X.dtype == np.int32
@@ -1158,18 +1161,88 @@ def test_an_outer_join_pads_var_columns_before_merging_them_as_anndata_does(tmp_
             assert got.var[column].dtype == ref.var[column].dtype, column
 
 
+@pytest.mark.parametrize("merge", ["same", "unique"])
+@pytest.mark.parametrize(
+    "join, a, b",
+    [
+        ("outer", dense(1, 2, dtype=np.int64), dense(1.0, 2.0, np.nan)),
+        ("outer", dense(1, 2, dtype=np.int64), masked(spec.NULLABLE_INTEGER, [1, 2, 0], [False, False, True])),
+        ("outer", dense(True, False), masked(spec.NULLABLE_BOOLEAN, [True, False, False], [False, False, True])),
+        ("outer", categorical(["x", "y"], [0, 1]), categorical(["y", "x"], [1, 0, -1])),
+        ("inner", dense(1.0, 2.0, 3.0, dtype=np.float32), dense(1.0, 2.0, 3.0)),
+        ("inner", categorical(["x", "y", "z"], [0, 1, 2]), strings("x", "y", "z")),
+        ("inner", strings("x", "y", "z"), nullable_text("x", "y", "z", na_value="NaN")),
+        ("inner", nullable_text("x", "y", "z", na_value="NaN"), nullable_text("x", "y", "z", na_value="NA")),
+    ],
+    ids=["int-padded-meets-float", "int-padded-meets-Int64", "bool-padded-meets-boolean",
+         "categories-reordered", "float32-meets-float64", "categorical-meets-text", "text-meets-str",
+         "str-meets-string"],
+)
+def test_same_and_unique_compare_var_columns_by_dtype_as_anndata_does(tmp_path, merge, join, a, b):
+    """F205, found in review: with the padding in, var columns compared as
+    text alone kept or dropped what anndata does not. anndata compares the
+    reindexed columns with `Series.equals`, dtype and all: an int64 column
+    padded is float64 and equals another input's floats, which concat
+    dropped where 0.17.11 kept it; it is not an Int64 column, which concat
+    kept. Without padding, float32 never equals float64, nor a categorical
+    plain text, though their text is the same."""
+    genes_a = ["g1", "g2"] if join == "outer" else ["g1", "g2", "g3"]
+    first = _store(tmp_path / "a.h5ad", ["a0"], genes_a, var={"n": a})
+    second = _store(tmp_path / "b.h5ad", ["b0"], ["g1", "g2", "g3"], var={"n": b})
+    got = _concat([first, second], tmp_path / "out.h5ad", join=join, merge=merge)
+    ref = _reference([first, second], join=join, merge=merge)
+    assert list(got.var.columns) == list(ref.var.columns)
+    if "n" in ref.var:
+        assert _cells(got.var["n"]) == _cells(ref.var["n"])
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize("fill", [None, 0])
+def test_the_free_space_check_counts_what_an_outer_joins_fill_adds(tmp_path, monkeypatch, compressed, fill):
+    """F204, found in review: an outer join's NaN fill makes an integer matrix
+    float64, twice what int32 inputs hold, but the free-space check asked
+    for the inputs' size alone, so an HDF5 output could fill the disk part
+    way. It now counts the filled cells and the wider dtype, scaled by how
+    well the inputs compress."""
+    import adata.core.concat as concat_mod
+    from adata.util.staging import disk_size
+
+    asked = []
+    monkeypatch.setattr(concat_mod, "check_free_space",
+                        lambda output, needed, check=True: asked.append(needed() if callable(needed) else needed))
+    rng = np.random.default_rng(0)
+    paths = []
+    for stem, genes in (("a", [f"g{j}" for j in range(200)]), ("b", [f"g{j}" for j in range(20, 220)])):
+        x = rng.integers(0, 50, (600, 200)).astype(np.int32)
+        X = chunked(x, (100, 50)) if compressed else x
+        paths.append(_store(tmp_path / f"{stem}.h5ad", [f"{stem}{i}" for i in range(600)], genes,
+                            X=X, layers={"counts": matrix(x)}))
+    out = tmp_path / "out.h5ad"
+    kw = {} if fill is None else {"fill_value": fill}
+    got = _concat(paths, out, join="outer", **kw)
+    ref = _reference(paths, join="outer", **kw)
+    assert np.array_equal(got.X, ref.X, equal_nan=True)
+    assert got.X.dtype == (np.float64 if fill is None else np.int32)
+    assert asked and asked[-1] >= disk_size(out)
+
+
 # ---------------------------------------------------------------------------
 # F208: --label ''
 
 
-@pytest.mark.parametrize("label", ["", ".", "..", "a/b", ".zattrs"])
+@pytest.mark.parametrize(
+    "label", ["", ".", "..", "a/b", ".zattrs", ".ZATTRS", "ZARR.JSON", "_index", "__categories", "x" * 256],
+)
 def test_a_label_that_cannot_name_a_column_is_refused_before_anything_is_written(tmp_path, label):
     """F208: `--label ''`, as `--label "$SAMPLE"` gives with the variable
     unset, was taken for no label at all: exit 0, no label column and no
     word, where anndata.concat(label='') adds a column named ''. A column
     cannot be named that in a store, nor '.', '..', a name holding '/' or
-    one of Zarr's metadata files, so each is refused before the output
-    exists; a label that can name a column is written as anndata writes it."""
+    one of Zarr's metadata files (in any case, on a filesystem that ignores
+    it), and `_index`, which anndata refuses to write, and a name longer
+    than a file name failed part way through the write. Each is refused
+    before the output exists; a label that can name a column is written as
+    anndata writes it."""
     a = _store(tmp_path / "a.h5ad", ["a0", "a1"], ["g"])
     b = _store(tmp_path / "b.h5ad", ["b0"], ["g"])
     assert label in _reference([a, b], label=label).obs.columns

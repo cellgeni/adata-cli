@@ -311,7 +311,7 @@ def test_a_names_file_with_a_byte_order_mark_selects_its_first_name_too(tmp_path
     src = write_anndata(source, tmp_path, backend)
     first, second = ("c1", "c3") if axis == "obs" else ("g1", "g3")
     keep = tmp_path / "keep.txt"
-    keep.write_bytes(("﻿" + ending.join([first, second, "nowhere"]) + ending).encode("utf-8"))
+    keep.write_bytes(("\ufeff" + ending.join([first, second, "nowhere"]) + ending).encode("utf-8"))
     names = pd.read_csv(keep, header=None)[0].tolist()
     assert names == [first, second, "nowhere"]
 
@@ -342,7 +342,7 @@ def test_names_that_match_nothing_are_named_and_an_empty_selection_still_refuses
     assert "12 of the 13 obs names in" in text and f"match no obs row: {shown} and 2 more" in text
     assert list(read_anndata(tmp_path / "out.h5ad").obs_names) == ["c1"]
 
-    nothing = _names(tmp_path / "nothing.txt", ["﻿c9", "[red]c8"])
+    nothing = _names(tmp_path / "nothing.txt", ["\ufeffc9", "[red]c8"])
     out = tmp_path / "none.h5ad"
     result = invoke("subset", src, "-o", out, "--obs", nothing)
     assert result.exit_code == 1

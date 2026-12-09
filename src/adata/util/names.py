@@ -98,15 +98,53 @@ def unique_names(labels: Sequence[Optional[str]]) -> Dict[Optional[str], str]:
     claim_own(lambda label: label is None)
     claim_own(lambda label: stems[label] == label)
     claim_own(lambda label: True)
+    # Each stem's search starts where its last one ended: every number below
+    # that is taken, and stays taken. Starting from 1 each time made 4,000
+    # labels that the cut makes alike cost 8 million probes.
+    next_count: Dict[str, int] = {}
     for label in labels:
         if label in mapping:
             continue
-        stem, count = stems[label], 1
+        stem = stems[label]
+        count = next_count.get(stem, 1)
         while same_file_key(f"{stem}_{count}") in taken:
             count += 1
         taken.add(same_file_key(f"{stem}_{count}"))
         mapping[label] = f"{stem}_{count}"
+        next_count[stem] = count + 1
     return mapping
+
+
+#: The files Zarr keeps a group's or an array's metadata in. A member of one
+#: of these names overwrites them, in any case on a filesystem that ignores
+#: case, as macOS's and Windows' do.
+ZARR_METADATA_NAMES = frozenset({".zarray", ".zattrs", ".zgroup", ".zmetadata", "zarr.json"})
+
+#: The most bytes a file name holds on most filesystems. A Zarr store holds
+#: each member as a file or a folder, so a member's name can be no longer.
+NAME_MAX = 255
+
+
+def column_name_problem(name: str) -> Optional[str]:
+    """Why `name` cannot name a dataframe column in every backend, or None.
+
+    "", "." and ".." name no member, and "/" nests groups. `_index` is the
+    name the frame's own index is stored under, which anndata reserves, and
+    `__categories` held anndata 0.7's categories. Zarr's metadata files
+    would be overwritten, and a name longer than a file name holds fails in
+    a Zarr store part way through the write.
+    """
+    if name in ("", ".", ".."):
+        return "it names no member of a store"
+    if "/" in name:
+        return "'/' separates a store's groups"
+    if name in ("_index", "__categories"):
+        return "anndata keeps it for a frame's own index and categories"
+    if name.casefold() in ZARR_METADATA_NAMES:
+        return "Zarr keeps its metadata in a file of that name"
+    if len(name.encode("utf-8", "surrogatepass")) > NAME_MAX:
+        return f"it is longer than the {NAME_MAX} bytes a file name holds, as Zarr needs"
+    return None
 
 
 def storable(name: str) -> str:

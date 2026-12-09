@@ -339,8 +339,10 @@ that sanitise alike, labels the cut makes alike, and labels that differ only
 in case (`B`, `b_1`) or in how a letter is composed (`ü` as one character
 or as `u` and a combining mark), which would be one file on macOS and
 Windows: `CD4`, `CD4_1` and `CD4+` give `CD4`, `CD4_1` and `CD4_2`.
-`convert --split-feature-types` and `--all-samples` name their outputs the
-same way.
+`convert --split-feature-types` and `--all-samples` make their stems the
+same way, and put the output's own name before them (`out.Gene_Expression.h5ad`),
+which the 200 bytes do not allow for: a long output name and a label near
+200 bytes can still make a name too long.
 Rows whose value is missing (NaN too) go to a store of their own, `NA`, apart
 from rows labelled `NA` or with an empty string (`NA_1`, ...). The manifest
 lists a missing value as empty, as it lists an empty label; their stores
@@ -369,7 +371,7 @@ adata concat a.h5ad b.h5ad -o m.h5ad --keys a,b --index-unique - --uns-merge sam
 |---|---|
 | `--output`, `-o` | Output path (required) |
 | `--join`, `-j` | `inner` (shared vars only) or `outer` (their union) |
-| `--label` | Add an obs column recording each cell's source; a name no column can have (empty, `.`, `..`, holding `/`, or one of Zarr's metadata files) is refused |
+| `--label` | Add an obs column recording each cell's source; a name no column can have is refused: empty, `.`, `..`, holding `/`, `_index`, `__categories`, one of Zarr's metadata files in any case, or longer than 255 bytes |
 | `--keys` | Names for the inputs; defaults to their filenames |
 | `--index-unique` | Delimiter for suffixing obs names with their key |
 | `--merge` / `--uns-merge` | `drop` (default), `same`, `unique`, `first`, `only` |
@@ -425,7 +427,9 @@ their columns following `--join`. Like X, an entry must be stored the same
 way in every input (CSR, CSC or dense); concat refuses a mix before writing,
 and `adata recast` can convert one to match. var's columns, varm (a SCope
 import's `Regulons`, pycisTopic's `topic_region`) and varp follow `--merge`,
-compared on the output's genes. Under an outer join, an input lacking some
+compared on the output's genes. `same` and `unique` compare var's columns
+as anndata does, by dtype as well as values: float32 never equals float64,
+nor a categorical plain text. Under an outer join, an input lacking some
 of those genes still has its var columns, missing for the genes it lacks,
 as anndata reindexes them, so `first` keeps the first input's column: a
 categorical's code is -1 there, a nullable column's mask is set, and a float

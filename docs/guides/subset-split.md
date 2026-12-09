@@ -37,9 +37,10 @@ Rows keep the source's order, not the order of a name list.
 {: .note }
 Names the store does not have are skipped, and named in a warning (`1 of
 the 3 obs names in 'keep.txt' matches no obs row: 'c9'`). Check it when a list
-came from another dataset. A list saved by Excel or Windows Notepad, with a
-byte-order mark before its first name, is read as pandas reads it. A list or
-a query that matches no rows is refused, and nothing is written.
+came from another dataset. A list saved by Excel or Windows Notepad starts
+with a byte-order mark, which is dropped, as pandas drops it; each line is
+one name as written, so `NA` is a name, not a missing value. A list or a
+query that matches no rows is refused, and nothing is written.
 
 ## What a subset keeps
 
