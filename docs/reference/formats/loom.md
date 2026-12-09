@@ -81,12 +81,16 @@ Writing produces a spec 3.0.0 loom that loompy reads and validates: X (or
 the matrix `--layer` names) as `/matrix`, every layer, obs and var as
 attributes (`CellID`; `Gene` for symbols and `Accession` for ids), 2-D obsm
 and varm, obsp and varp as graphs, and uns scalars as global attributes.
-`Gene` and `Accession` come from var's `gene_symbols` and `gene_ids`
-columns where it has them, and from the var names otherwise. So a store
-converted with `--make-unique` writes the names as they were, which it keeps
-in those columns, not the suffixed var names: `Gene` repeats as the
-source's symbols do, and `anndata.read_loom`, which names genes by `Gene`,
-reads the repeats back.
+`Gene` comes from var's `gene_symbols` column (or `Gene`, `gene_name` or
+`gene_names`) where it has one, else from the var names; `Accession` from
+`gene_ids` (or `Accession`) where it has one, else from the var names when
+`Gene` came from a column, and is left out otherwise. A
+store imported from a 10x matrix (HDF5 or MTX, and the formats built on
+them) or a Parse run with `--make-unique` keeps the names as they were in
+those columns, so its `Gene` holds them, not the suffixed var names: it
+repeats as the source's symbols do, and `anndata.read_loom`, which names
+genes by `Gene`, reads the repeats back. A loom, HDF5 or text import keeps
+no such column, so its suffixed names are written.
 anndata 0.7's categoricals are written as their labels, as current ones are.
 Strings are written as loompy writes them, ASCII with XML references. A
 loom's matrices are dense by definition: the summary gives their size before

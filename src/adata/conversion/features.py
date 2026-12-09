@@ -577,8 +577,9 @@ def recorded_target_sets(
             "each set there is a list of feature ids."
         )
     if shared:
+        entries = "entry names" if shared == 1 else "entries name"
         warnings.append(
-            f"{shared:,} target-set entries name a feature id that several "
+            f"{shared:,} target-set {entries} a feature id that several "
             "exported features share; each set holds every feature with the id."
         )
     return sets

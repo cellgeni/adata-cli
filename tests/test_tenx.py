@@ -1041,7 +1041,7 @@ def test_target_sets_of_repeated_ids_warn(tmp_path):
     obj.var["gene_ids"] = [IDS[0], IDS[0], *IDS[2:]]
     obj.write_h5ad(h5ad)
     result = _ok(h5ad, "-o", back)
-    assert "1 target-set entries name a feature id that several exported features share" in _out(result)
+    assert "1 target-set entry names a feature id that several exported features share" in _out(result)
     with h5py.File(back) as f:
         assert list(f["matrix/features/target_sets/Panel"][...]) == [0, 1, 2]
 

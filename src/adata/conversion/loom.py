@@ -730,6 +730,10 @@ def _write_graph(graph: h5py.Group, root: Any, key: str, name: str, n: int) -> N
     a, b, w = graph["a"], graph["b"], graph["w"]
     m = a.shape[0]
     step = 1 << 20
+    # float16 weights as float32, read so, before duplicate edges are
+    # summed: an obsp of float16 is a CSR anndata cannot read, and then it
+    # reads none of the store; summed in float16, two weights can overflow.
+    weight = sparse_dtype(w.dtype)
 
     def coordinates(ds: h5py.Dataset, lo: int) -> np.ndarray:
         values = np.asarray(ds[lo : lo + step])
@@ -743,7 +747,7 @@ def _write_graph(graph: h5py.Group, root: Any, key: str, name: str, n: int) -> N
             rows, cols = coordinates(a, lo), coordinates(b, lo)
             if rows.size and (rows.min() < 0 or rows.max() >= n or cols.min() < 0 or cols.max() >= n):
                 raise ValueError(f"Graph {name!r} has an edge outside 0..{n - 1}.")
-            yield rows, cols, np.asarray(w[lo : lo + step])
+            yield rows, cols, np.asarray(w[lo : lo + step]).astype(weight, copy=False)
 
     counts = np.zeros(n, dtype=np.int64)
     grouped, last = True, -1
@@ -752,12 +756,10 @@ def _write_graph(graph: h5py.Group, root: Any, key: str, name: str, n: int) -> N
         if rows.size:
             grouped = grouped and rows[0] >= last and bool((np.diff(rows) >= 0).all())
             last = int(rows[-1])
-    # float16 weights as float32: an obsp of float16 is a CSR anndata
-    # cannot read, and then it reads none of the store.
-    appender = CsrAppender(root[key], name, shape=(n, n), data_dtype=sparse_dtype(w.dtype))
+    appender = CsrAppender(root[key], name, shape=(n, n), data_dtype=weight)
     write_runs(
         blocks(), n_rows=n, n_targets=1, destinations=[[appender]], scratch_parent=root,
-        grouped=grouped, canonical=False, counts=counts, value_dtype=w.dtype, chunk=step,
+        grouped=grouped, canonical=False, counts=counts, value_dtype=weight, chunk=step,
     )
     appender.finish()
 

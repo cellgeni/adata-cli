@@ -691,21 +691,29 @@ def test_a_vertex_out_of_range_is_refused_as_the_graph_is_read(tmp_path):
 def test_float16_graph_weights_become_float32(tmp_path, dtype):
     """F211, found in review: a graph's float16 weights became a float16
     obsp, a CSR anndata cannot read, so it read none of the store: the
-    graph went through the writer F211 fixed for matrices, but not its fix."""
+    graph went through the writer F211 fixed for matrices, but not its fix.
+    Then duplicate edges were summed in float16 before the cast, so two
+    weights of 40,000 gave inf where scipy, in float32, gives 80,000."""
     truth = write_loom(tmp_path / "in.loom")
     with h5py.File(truth.path, "a") as f:
         graph = f["col_graphs/knn"]
         a, b, w = graph["a"][...], graph["b"][...], graph["w"][...]
-        del graph["w"]
-        graph["w"] = w.astype(dtype)
+        # One edge twice, with weights whose sum float16 cannot hold.
+        a, b = np.append(a, [a[0], a[0]]), np.append(b, [b[0], b[0]])
+        w = np.append(w, [40000.0, 40000.0]).astype(dtype)
+        for key, values in (("a", a), ("b", b), ("w", w)):
+            del graph[key]
+            graph[key] = values
     out = tmp_path / "out.h5ad"
     result = _ok(truth.path, "-o", out)
     assert "float16 graph weights become float32: col_graphs/knn" in _out(result)
     got = _read(out).obsp["knn"]
     assert got.dtype == np.float32
     n = len(truth.cell_ids)
-    expected = sparse.coo_matrix((w.astype(dtype).astype(np.float32), (a, b)), shape=(n, n))
-    assert np.array_equal(got.toarray(), expected.toarray())
+    expected = sparse.coo_matrix((w.astype(np.float32), (a, b)), shape=(n, n))
+    assert np.isfinite(got.toarray()).all()
+    # Summed in float32, in an order of its own: equal up to float32's rounding.
+    np.testing.assert_allclose(got.toarray(), expected.toarray(), rtol=1e-6)
 
 
 def test_baysor_names_genes_by_name(tmp_path):
