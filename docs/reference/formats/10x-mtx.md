@@ -72,6 +72,21 @@ second writes X. Files in barcode order, as Cell Ranger and STARsolo write
 them, are written straight through; others are sorted through scratch space
 beside the output.
 
+What the files claim is checked before it costs memory. A line of the
+matrix, features or barcodes file longer than 16 MiB (16,777,216 bytes) is
+refused by its number; gzip can inflate one that long from a few
+kilobytes. The features file is measured a block at a time before it is
+read, so one listing more features than the matrix has rows is refused
+unread, as is one that would hold more than 64 MiB once read (each
+field's cost in Python counted) and also more than 64 times its size on
+disk, as a [10x HDF5 file](10x-h5.md)'s features would be. The barcodes
+are written a block at a time, of at most 262,144 barcodes and 16 MiB. Of
+the matrix's comments only Cell Ranger's `%metadata_json` is
+kept, into `uns["cellranger"]["attrs"]`, and only up to 64 KiB; a longer one
+is left out, with a warning. The matrix's size line may claim no more
+entries than its bytes can hold (four an entry at least, and gzip inflates
+a byte 1,032 times at most), nor a size below 0.
+
 Exporting needs `--to 10x-mtx`, since a folder has no extension to say so,
 and writes a Cell Ranger 3 folder: gzipped (`--compression none` for plain
 files) and three feature columns, from X or the matrix `--layer` names.

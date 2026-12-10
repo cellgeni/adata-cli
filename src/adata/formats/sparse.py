@@ -9,17 +9,19 @@ from __future__ import annotations
 import sys
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict
 
 from rich.console import Console
 
 from adata.core.csr_build import CsrAppender
+from adata.core.info import axis_len
 from adata.core.recast import describe
 from adata.elements.write import write_mapping
 from adata.formats.common import _get_encoding_type, _resolve, stdout_reader_may_stop
 from adata.formats.mtx import (
     EXPORT_BLOCK_ENTRIES,
     EntryMap,
+    check_rows,
     check_sparse,
     iter_matrix_entries,
     mtx_field,
@@ -104,6 +106,20 @@ def export_mtx(
         write_entries(fh, entries, limit=nnz)
 
 
+def store_axes(root: Any) -> Dict[str, int]:
+    """The lengths of the axes a store has, by name: obs, var, and raw's
+    own var, which may be longer than var. A matrix imported where no axis
+    is checked is bounded by them (`mtx.check_rows`)."""
+    axes: Dict[str, int] = {}
+    for name in ("obs", "var", "raw/var"):
+        parent, _, axis = name.rpartition("/")
+        try:
+            axes[name] = axis_len(root[parent] if parent else root, axis)
+        except (KeyError, TypeError, ValueError):  # no such axis, or no usable index
+            continue
+    return axes
+
+
 def import_mtx(
     root: Any,
     obj: str,
@@ -120,6 +136,7 @@ def import_mtx(
     header = read_header(input_file)
     shape = (header.n_rows, header.n_cols)
     validate_dimensions(root, obj, shape, console)
+    check_rows(header, store_axes(root))
 
     emap = EntryMap(n_rows=header.n_rows, n_cols=header.n_cols)
     with console.status(f"[magenta]Checking {literal(input_file.name)}...[/]"):

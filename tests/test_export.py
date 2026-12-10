@@ -5,6 +5,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+import pytest
 from typer.testing import CliRunner
 
 from adata.cli import app
@@ -295,3 +296,26 @@ class TestExportImage:
         image = Image.open(io.BytesIO(result.stdout_bytes))
         assert image.format == "PNG"
         assert np.array_equal(np.asarray(image), pixels)
+
+
+@pytest.mark.perf
+def test_export_array_reads_text_stored_at_a_fixed_width_a_byte_budget_at_a_time(tmp_path):
+    """F220: `export array` read text `--chunk` elements a block (100,000 by
+    default) whatever its stored width, so 1,000 values stored 100,000 bytes
+    wide were read in one block of 100 MB, and a column of 100,000 such in
+    blocks of 10 GB. A block holds no more than `TEXT_BYTES` at the stored
+    width; the .npy holds what h5py reads from the store."""
+    from adata.elements.read import TEXT_BYTES
+    from tests.perf_counters import count_io
+
+    path = tmp_path / "wide.h5ad"
+    stored = np.array([f"v{i}".encode() for i in range(1000)], dtype="S100000")
+    with h5py.File(path, "w") as f:
+        f.create_group("uns").create_dataset("wide", data=stored, chunks=(8,), compression="gzip")
+    out = tmp_path / "wide.npy"
+    with count_io() as io:
+        result = runner.invoke(app, ["export", "array", str(path), "uns/wide", "-o", str(out)])
+    assert result.exit_code == 0, result.output
+    assert 0 < io.largest_by_name["/uns/wide"] <= TEXT_BYTES
+    with h5py.File(path, "r") as f:
+        assert np.array_equal(np.load(out), f["uns/wide"][...])

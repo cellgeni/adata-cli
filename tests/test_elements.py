@@ -437,6 +437,93 @@ def test_decode_str_array_replaces_undecodable_bytes():
     assert "�" in decode_str_array(np.array([b"\xff\xfe"]))[0]
 
 
+@pytest.mark.perf
+def test_a_block_of_text_costs_its_values_not_its_longest_one(tmp_path):
+    """F220, as the audit measured it: every block of text was decoded into
+    a numpy `<U` array, as wide as its longest value in every row, so one
+    100,000-character value in an obs column of 20,000 made `export
+    dataframe --chunk 2000` of a 2 MB file add 802 MB."""
+    ad = pytest.importorskip("anndata")
+    pd = pytest.importorskip("pandas")
+    from tests.perf_counters import peak_rss
+
+    n = 20_000
+    note = [f"n{i}" for i in range(n)]
+    note[5] = "y" * 100_000
+    path = tmp_path / "long.h5ad"
+    ad.AnnData(obs=pd.DataFrame({"note": note}, index=[f"c{i}" for i in range(n)])).write_h5ad(path)
+    assert path.stat().st_size < 4e6
+    out = tmp_path / "obs.csv"
+
+    rss = peak_rss(["export", "dataframe", str(path), "obs", "-o", str(out), "--chunk", "2000"])
+
+    # A block holds 2,000 values of a few characters, and the long one once:
+    # padded, it took 2,000 x 400 KB.
+    assert rss.added < 64e6, f"export dataframe added {rss.added / 1e6:.0f} MB"
+    written = pd.read_csv(out, index_col=0, keep_default_na=False)
+    expected = ad.read_h5ad(path).obs
+    assert written.index.tolist() == expected.index.tolist()
+    assert written["note"].tolist() == expected["note"].tolist()
+
+
+@pytest.mark.perf
+def test_text_stored_in_chunks_past_the_budget_is_refused_unread(new_store, monkeypatch):
+    """F218, F219, found in review: a read unpacks whole chunks, whose
+    shape the file chooses and can make larger than the dataset itself,
+    so reading three rows of text chunked 5,000 to a chunk at 100,000 bytes
+    a value took 544 MB however few rows were asked for. Text stored in
+    chunks holding more than `TEXT_BYTES` is refused before it is read."""
+    from adata.elements import read as er
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 4096)
+    stored = np.array([b"a", b"b", b"c"], dtype="S100")
+    path, opener = new_store()
+    with opener("a") as root:
+        uns = root["uns"]
+        if hasattr(uns, "create_array"):
+            uns.create_array("fixed", shape=(3,), dtype="S100", chunks=(1000,))[:] = stored
+        else:
+            uns.create_dataset("fixed", data=stored, chunks=(1000,), maxshape=(None,), compression="gzip")
+    with opener("r") as root, count_io() as io:
+        with pytest.raises(ValueError, match=r"uns/fixed in \S+ is stored in chunks of 100,000 bytes, more than the 4,096 bytes"):
+            read_str_chunk(root["uns"]["fixed"], 0, 1)
+    assert not io.read_bytes, "refused before it was read"
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("dtype", ["S100", "U25"])
+def test_fixed_width_text_is_read_a_byte_budget_at_a_time(new_store, monkeypatch, dtype):
+    """F218, F219, in the store reader they share with every command: text
+    stored at a fixed width costs that width for every row read, however
+    short its values, so a block of `--chunk` rows of a compressed `S100000`
+    column took 100 KB a row. Such text is read as many rows at a time as
+    `TEXT_BYTES` holds, and comes back as the backend itself decodes it."""
+    from adata.elements import read as er
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 4096)
+    stored = np.array([f"v{i}" for i in range(1000)]).astype(dtype)
+    path, opener = new_store()
+    with opener("a") as root:
+        uns = root["uns"]
+        if hasattr(uns, "create_array"):  # zarr; adata's own writers write text variable-length
+            uns.create_array("fixed", shape=stored.shape, dtype=stored.dtype, chunks=(20,))[:] = stored
+        elif dtype[0] == "U":
+            pytest.skip("HDF5 has no fixed-width unicode")
+        else:
+            uns.create_dataset("fixed", data=stored)
+    with opener("r") as root:
+        item = root["uns"]["fixed"]
+        with count_io() as io:
+            text = read_str_chunk(item, 0, 1000)
+        as_read = np.asarray(item[...])
+    expected = [v.decode() if isinstance(v, bytes) else str(v) for v in as_read.tolist()]
+    assert text == expected
+    assert io.largest_read <= 4096, f"a read of {io.largest_read:,} bytes, past the 4,096 budget"
+    assert io.read_bytes >= stored.nbytes  # every row was read, in blocks
+
+
 # ---------------------------------------------------------------------------
 # rendering numbers, and dtypes h5py calls object
 
