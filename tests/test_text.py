@@ -423,3 +423,52 @@ def test_nan_with_parentheses_is_refused_as_anndata_refuses_it(tmp_path):
     result = _convert(path, "-o", tmp_path / "out.h5ad")
     assert result.exit_code == 1
     assert "line 2, column 2: 'nan(1)' is not a number" in _out(result)
+
+
+def _written_units(array) -> int:
+    """Bytes of every unit of `array` (its shards, else its chunks) once."""
+    unit = tuple(getattr(array, "shards", None) or array.chunks)
+    units = 1
+    for extent, size in zip(array.shape, unit):
+        units *= -(-int(extent) // int(size))
+    return units * int(np.prod(unit)) * array.dtype.itemsize
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
+def test_dense_x_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt):
+    """F224: `--dense` wrote each block of text straight into X, whose
+    chunks held up to 64 MiB of rows, so every chunk was encoded once a
+    block: five times X for a 3,000-square CSV, to Zarr and to h5ad alike
+    (a gzip chunk larger than HDF5's chunk cache is encoded again for each
+    write to part of it). X is written through `RowWriter` now, in chunks
+    of whole rows cut to what it holds, each encoded once."""
+    import h5py
+    import zarr
+
+    import adata.storage as storage
+    from adata.conversion import text
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(text, "BLOCK_BYTES", 64 << 10)  # about 27 rows a block
+    monkeypatch.setattr(storage, "WRITE_UNIT_BYTES", 512 << 10)  # 218 rows a chunk
+    counts = np.random.default_rng(0).integers(0, 10, size=(600, 600))
+    truth = write_text_matrix(tmp_path / "m.csv", counts)
+    out = tmp_path / ("out.h5ad" if fmt == "h5ad" else "out.zarr")
+    extra = [] if fmt == "h5ad" else ["--zarr-format", fmt[-1]]
+    with count_io() as io:
+        _ok(truth.path, "-o", out, "--dense", *extra)
+
+    if fmt == "h5ad":
+        with h5py.File(out) as f:
+            stored, chunks = _written_units(f["X"]), f["X"].chunks
+    else:
+        x = zarr.open_group(str(out), mode="r")["X"]
+        stored, chunks = _written_units(x), x.chunks
+    name = next(k for k in io.encoded_by_name if k.strip("/") == "X")
+    assert io.encoded_by_name[name] == stored, (
+        f"X's chunks were encoded {io.encoded_by_name[name] / stored:.1f} times over"
+    )
+    assert chunks == (218, 600), "chunks of whole rows, cut to what RowWriter holds"
+    got = _read(out)
+    assert isinstance(got.X, np.ndarray) and np.array_equal(got.X, counts)
