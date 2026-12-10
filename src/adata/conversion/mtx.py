@@ -97,6 +97,7 @@ from adata.formats.textio import (
 )
 from adata.storage import COMPRESSIONS, GZIP_LEVEL, is_dataset, open_store
 from adata.util.markup import literal
+from adata.util import workers
 from adata.util.path import is_zarr_path
 
 #: The velocyto matrices STARsolo writes, in the order they become layers.
@@ -699,7 +700,8 @@ class MtxExport(Converter):
             check_sparse(matrix)
             with console.status(f"[cyan]Counting the entries of {literal(source.path)}...[/]"):
                 nnz = count_entries(matrix)
-            with create_binary(folder / f"matrix.mtx{ext}", gzipped=gzipped, level=GZIP_LEVEL) as fh:
+            with create_binary(folder / f"matrix.mtx{ext}", gzipped=gzipped, level=GZIP_LEVEL,
+                               members=workers.count() > 1) as fh:
                 write_header(
                     fh,
                     field=mtx_field(matrix.dtype),

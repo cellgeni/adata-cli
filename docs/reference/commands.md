@@ -782,6 +782,15 @@ text, and partial chunk overwrites use HDF5's ordinary writer. One worker
 keeps that ordinary writer for all datasets. Copying compressed chunks
 without re-encoding them (HDF5's object-copy path) does not need workers.
 
+Matrix Market imports parse bounded pieces of each text block on the
+workers; gzip input still inflates on the caller. The two input passes,
+numeric checks and error order are retained. Exports format pieces of each
+matrix block on workers and, for gzip output, compress each piece into a
+complete gzip member. Members are written in order; decompressed text is
+identical to the one-worker output, including fractional values and large
+integers. Fractional formatting still spends time in Python and is not
+expected to scale like integer formatting. CSV formatting remains serial.
+
 ## Writing outputs
 
 What every command that writes a store or file checks, and how it writes.
