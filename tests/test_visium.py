@@ -765,3 +765,34 @@ def test_a_null_scale_factor_is_left_out_so_older_anndata_can_read_the_store(tmp
         nulls = []
         f.visititems(lambda name, obj: nulls.append(name) if obj.attrs.get("encoding-type") == "null" else None)
     assert nulls == []
+
+
+@pytest.mark.perf
+def test_barcodes_are_read_a_byte_budget_at_a_time(tmp_path, monkeypatch):
+    """F219, in Space Ranger's converter, which reads a 10x matrix's
+    barcodes itself (the spots' or bins' obs index, and segmented cells'
+    ids): it read them 262,144 a block whatever their stored width. It reads
+    them through the 10x reader's `barcode_blocks`, as many as `TEXT_BYTES`
+    holds, and writes the names h5py reads from the file."""
+    from adata.conversion import visium
+    from adata.elements import read as er
+    from adata.storage import open_store
+    from tests.conftest import write_10x_h5
+    from tests.perf_counters import count_io
+
+    n = 300
+    barcodes = [f"cellid_{i:09d}-1" for i in range(n)]
+    path = write_10x_h5(
+        tmp_path / "m.h5", np.ones((n, 2), dtype=np.int32), barcodes=barcodes,
+        ids=["a", "b"], names=["A", "B"], types=["Gene Expression"] * 2,
+    )
+    monkeypatch.setattr(er, "TEXT_BYTES", 256)
+    with h5py.File(path, "r") as f, open_store(tmp_path / "out.h5ad", "w") as store:
+        as_stored = [v.decode() for v in f["matrix/barcodes"][...]]
+        with count_io() as io:
+            ids = visium._cell_ids(f["matrix/barcodes"], path)
+            visium._write_index(store.root, f["matrix"])
+    assert 0 < io.largest_by_name["/matrix/barcodes"] <= 256
+    assert ids.tolist() == list(range(n))
+    with h5py.File(tmp_path / "out.h5ad", "r") as f:
+        assert [v.decode() for v in f["obs/_index"][...]] == as_stored

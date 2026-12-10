@@ -445,3 +445,33 @@ def test_from_xenium_names_the_matrix_not_another_file(tmp_path):
     truth = write_xenium_bundle(tmp_path / "xenium")
     message = _refused(truth.bundle / "cells.csv.gz", "-o", tmp_path / "out.h5ad", "--from", "xenium")
     assert "give its folder, or its cell_feature_matrix.h5" in message
+
+
+@pytest.mark.perf
+def test_barcodes_are_read_a_byte_budget_at_a_time(tmp_path, monkeypatch):
+    """F219, in the Xenium converter, which reads a 10x matrix's barcodes
+    itself for its obs index: it read them 262,144 a block whatever their
+    stored width. It reads them through the 10x reader's `barcode_blocks`,
+    as many as `TEXT_BYTES` holds, and writes the names h5py reads."""
+    import h5py
+
+    from adata.conversion import xenium
+    from adata.elements import read as er
+    from adata.storage import open_store
+    from tests.conftest import write_10x_h5
+    from tests.perf_counters import count_io
+
+    n = 300
+    barcodes = [f"aaaa{i:06d}-1" for i in range(n)]
+    path = write_10x_h5(
+        tmp_path / "cell_feature_matrix.h5", np.ones((n, 2), dtype=np.int32),
+        barcodes=barcodes, ids=["a", "b"], names=["A", "B"], types=["Gene Expression"] * 2,
+    )
+    monkeypatch.setattr(er, "TEXT_BYTES", 256)
+    with h5py.File(path, "r") as f, open_store(tmp_path / "out.h5ad", "w") as store:
+        as_stored = [v.decode() for v in f["matrix/barcodes"][...]]
+        with count_io() as io:
+            xenium._write_obs_index(store.root, f["matrix"])
+    assert 0 < io.largest_by_name["/matrix/barcodes"] <= 256
+    with h5py.File(tmp_path / "out.h5ad", "r") as f:
+        assert [v.decode() for v in f["obs/_index"][...]] == as_stored

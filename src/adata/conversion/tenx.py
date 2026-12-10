@@ -29,7 +29,7 @@ import re
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import h5py
 import numpy as np
@@ -547,16 +547,25 @@ class TenxImport(Converter):
                 )
 
 
+def barcode_blocks(barcodes: h5py.Dataset) -> Iterator[Tuple[int, np.ndarray]]:
+    """A 10x matrix's barcodes as stored, a block at a time, each with the
+    row it starts at: `STRING_STEP` of them, or fewer where so many, at the
+    width they are stored at, would hold more than `TEXT_BYTES`. The budget
+    caps a block and never grows one. Read 262,144 a block whatever their
+    width, fixed-width barcodes cost that width for every one."""
+    n = barcodes.shape[0]
+    step = text_rows(barcodes, STRING_STEP)
+    for lo in range(0, n, step):
+        yield lo, np.asarray(barcodes[lo : lo + step])
+
+
 def _write_obs(group: h5py.Group, root: Any, filtered_barcodes: bool) -> None:
     """obs: the barcodes, streamed, and Space Ranger's `filtered_barcodes`."""
     barcodes = group["barcodes"]
-    n = barcodes.shape[0]
-    # As many as `TEXT_BYTES` holds at the barcodes' stored width.
-    step = text_rows(barcodes, STRING_STEP)
     obs = write_obs_index(
         root,
-        n,
-        (_strings_slice(barcodes, lo, min(lo + step, n)) for lo in range(0, n, step)),
+        barcodes.shape[0],
+        ([str(v) for v in decode_text(block)] for _, block in barcode_blocks(barcodes)),
     )
 
     columns = []
@@ -564,10 +573,6 @@ def _write_obs(group: h5py.Group, root: Any, filtered_barcodes: bool) -> None:
         write_dense(obs, "filtered_barcodes", np.asarray(group["filtered_barcodes"][...]).astype(bool))
         columns.append("filtered_barcodes")
     set_column_order(obs, columns)
-
-
-def _strings_slice(dataset: Any, lo: int, hi: int) -> List[str]:
-    return [str(v) for v in decode_text(np.asarray(dataset[lo:hi]))]
 
 
 def _write_uns(root: Any, matrix: _Matrix) -> None:

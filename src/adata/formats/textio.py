@@ -22,7 +22,8 @@ import numpy as np
 
 GZIP_MAGIC = b"\x1f\x8b"
 
-#: Bytes of text handled at once: about a million MTX lines.
+#: Bytes of a text file handled at once: about a million MTX lines. Not
+#: `elements.read.TEXT_BYTES`, the 64 MiB a read of text in a store holds.
 TEXT_BLOCK_BYTES = 1 << 24
 
 #: The longest line the readers of Matrix Market folders take, its newline

@@ -23,13 +23,19 @@ import numpy as np
 from adata.elements import spec
 from adata.storage import is_dataset, is_group, is_hdf5_dataset, refuse_outside_data
 
-#: Bytes of text a read holds at once: the one budget every text read is
-#: sized by. Text stored at a fixed width costs that width for every row
-#: read, however short its values, and a compressed dataset reads back as
-#: wide as it says, so such a dataset is read as many rows at a time as this
-#: holds (`text_rows`), and one whose single row is wider is refused. Text a
-#: converter holds whole (a loom's global attributes, its var attributes, a
-#: 10x matrix's features) may hold no more than this once read.
+#: Bytes of text a read of a store's array holds at once: the one budget
+#: every such read is sized by. Text stored at a fixed width costs that
+#: width for every row read, however short its values, and a compressed
+#: dataset reads back as wide as it says, so such a dataset is read as many
+#: rows at a time as this holds (`text_rows`, which caps a block and never
+#: grows one), and one whose single row is wider is refused. Text a
+#: converter holds whole (a loom's global attributes, which
+#: `conversion.scope.MAX_METADATA_BYTES` is this, and its gene attributes;
+#: a 10x matrix's features) may hold no more than this once read.
+#:
+#: Not `formats.textio.TEXT_BLOCK_BYTES`: that is the 16 MiB block raw text
+#: files (MTX, TSV, CSV) are read in, and the longest line their Matrix
+#: Market readers take (`MAX_LINE_BYTES`).
 TEXT_BYTES = 64 << 20
 
 #: The dtype kinds that hold text: bytes and unicode at a fixed width, and
