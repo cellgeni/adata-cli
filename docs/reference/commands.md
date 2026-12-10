@@ -822,10 +822,11 @@ whole one at a time:
 - `convert` and `import` write what they build a block at a time the same
   way: the obs index and columns of every format, `import dataframe`'s
   columns, Visium's and Xenium's tables, MuData's arrays, and `--dense` X
-  from a text matrix. A new Zarr array takes zarr's own chunks, cut the
-  same way, text reckoned at 64 bytes a value; a text matrix's dense X
-  takes chunks of whole rows, 8 MiB at most. An h5ad's columns are written
-  contiguous, as anndata writes them uncompressed.
+  from a text matrix. An array they make takes zarr's own chunks, cut the
+  same way (text reckoned at 64 bytes a value), and one they take from a
+  source, such as a MuData's, keeps the source's, cut the same way; a text
+  matrix's dense X takes chunks of whole rows, 8 MiB at most. An h5ad's
+  columns are written contiguous, as anndata writes them uncompressed.
 - Zarr v2 has no shards: written from a sharded store, a shard becomes the
   chunk. An HDF5 output of a sharded store lets HDF5 choose its chunks,
   rather than taking the shard's inner chunk.

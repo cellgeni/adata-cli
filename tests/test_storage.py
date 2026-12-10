@@ -304,7 +304,7 @@ def test_text_from_zarr_is_compressed_in_h5ad_as_anndata_compresses_it(temp_dir,
     and `--compression gzip` skipped it too. HDF5 keeps a 16-byte pointer
     into the file's heap for each value, so the obs index of 200,000
     barcodes took 3.2 MB where anndata's `write_h5ad(compression="gzip")`
-    took 0.46, and the whole store was a third larger than anndata's.
+    took 0.46, and the whole store was 32 to 44% larger than anndata's.
     Text is now compressed as anndata compresses it, to about its size;
     an h5ad copied without `--compression` keeps its text as it is."""
     import h5py

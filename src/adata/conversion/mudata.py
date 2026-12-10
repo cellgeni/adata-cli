@@ -621,8 +621,8 @@ def _take_sparse(
 
     The source is read a block of entries at a time, as subset reads one
     (`_entry_budget`): whole majors while they fit, a major holding more in
-    parts. Blocks of `ROW_BLOCK` majors, whatever their entries, read a
-    CSC matrix 16,384 genes across every cell at once (F223)."""
+    parts. Blocks of `ROW_BLOCK` majors, whatever their entries, read
+    16,384 columns of a CSC graph at once, each across every cell (F223)."""
     enc = spec.encoding_type(obj)
     n_rows, n_cols = _sparse_shape(obj)
     out_rows = len(axis.rows)
@@ -640,8 +640,8 @@ def _take_sparse(
             minor = np.asarray(indices[a:b], dtype=np.int64)
             values = np.asarray(data[a:b])
             # A major read in parts holds only this part's entries here.
-            counts = np.diff(np.clip(indptr[first:stop + 1], a, b))
-            major = np.repeat(np.arange(first, stop, dtype=np.int64), counts)
+            lengths = np.diff(np.clip(indptr[first:stop + 1], a, b))
+            major = np.repeat(np.arange(first, stop, dtype=np.int64), lengths)
             if major_pos is not None:
                 major = major_pos[major]
             if minor_pos is not None:

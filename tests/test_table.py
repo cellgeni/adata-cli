@@ -443,3 +443,31 @@ def test_a_text_column_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch,
     )
     got = read_elem(root["attr"])
     assert list(np.asarray(got, dtype=object)) == values
+
+
+@pytest.mark.parametrize("change,message", [
+    ("grow", r"t.csv changed while it was read: more than 4 rows."),
+    ("shrink", r"t.csv changed while it was read: 3 rows, not 4."),
+])
+def test_a_table_that_changed_after_its_scan_is_refused(tmp_path, change, message):
+    """A file that grew after its scan was written past the end of its
+    arrays, and failed with h5py's or zarr's own error; it is refused with
+    the file's name, as one that shrank already was."""
+    path = _write(tmp_path, CSV)
+    scan = scan_table(path, index="id")
+    lines = CSV.splitlines()
+    path.write_text("\n".join(lines + ["c5,7,1,True,a,x five,5,"] if change == "grow" else lines[:-1]) + "\n")
+    with h5py.File(tmp_path / "t.h5", "w") as f, pytest.raises(ValueError, match=message):
+        write_table(f, "obs", scan)
+
+
+@pytest.mark.parametrize("given,message", [
+    (5, r"Column 'attr' has more than 4 values."),
+    (3, r"Column 'attr' has 3 values, not 4."),
+])
+def test_a_text_column_of_another_length_is_refused(tmp_path, given, message):
+    from adata.formats.table import write_text_column
+
+    values = [f"v{i}" for i in range(given)]
+    with h5py.File(tmp_path / "t.h5", "w") as f, pytest.raises(ValueError, match=message):
+        write_text_column(f, "attr", 4, lambda: (values[lo : lo + 2] for lo in range(0, given, 2)))
