@@ -630,11 +630,11 @@ class _SparseOutput:
 
         # `indptr` is written as the blocks arrive, a unit at a time. Each
         # output kept a count for every one of its majors until the end: of
-        # a `split --axis var` of a CSR X, n_obs int64 for every group, 2.3
-        # GB at a million cells and 300 groups (F230), where every other
-        # thing an output holds is set by --chunk and its share. A major
-        # read in parts stays open until a later major's block, or the end,
-        # closes it. Its unit is cut to half the share, as each of `data`
+        # a `split --axis var` of a CSR X, n_obs int64 for every group, 1 GB
+        # at a million cells and a pass's 128 groups (F230), where every
+        # other thing an output holds is set by --chunk and its share. A
+        # major read in parts stays open until a later major's block, or the
+        # end, closes it. Its unit is cut to half the share, as each of `data`
         # and `indices` is about: a lone output keeps the 4 MiB unit
         # `_sparse_dataset` gives by default, and up to 16 outputs the
         # source's unit as before. A pass then holds at most one and a half

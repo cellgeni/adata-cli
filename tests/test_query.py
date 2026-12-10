@@ -347,7 +347,7 @@ class _Counted(np.ndarray):
 def test_a_list_of_numbers_compares_the_column_once_not_once_a_value(monkeypatch):
     """F231: `x in (...)` on a number column compared the whole column with
     each value of the list in turn, parsing the value again for every
-    chunk: 10,000 values over 2,000,000 rows took 6.4 s, 644 times
+    chunk: 10,000 values over 2,000,000 rows took 3.2 s, 546 times
     `np.isin`. The list is parsed once, however many chunks it meets, and
     matched in one pass, so a list 100 times longer makes no more
     comparisons of the column. pandas' `isin` checks the rows."""

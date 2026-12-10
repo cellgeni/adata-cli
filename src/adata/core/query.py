@@ -423,7 +423,7 @@ def _membership(column: str, options: Sequence[str], negate: bool) -> Predicate:
     once (`np.isin`), the list parsed once for each dtype it meets.
 
     A number or boolean column was compared once for every value of the
-    list (`_equal`): 10,000 values over 2,000,000 rows took 6.4 s, 644 times
+    list (`_equal`): 10,000 values over 2,000,000 rows took 3.2 s, 546 times
     `np.isin` (F231). The list now meets the column as `_equal` meets each
     value (`_listed`), so the rows it keeps are the same.
     """
