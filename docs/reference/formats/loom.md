@@ -69,6 +69,26 @@ of the three is no graph, and is left out. An edge whose vertex lies
 outside the cells (or genes) can only be seen in the data, so it is
 refused as the graph is copied, and the output is not kept.
 
+Text attributes may be stored at a fixed width (as loompy before spec 3
+wrote them), which every value read costs however short it is or well
+the file compressed it. A cell's attribute is read as many values at a time
+as 64 MiB holds at its width, and one stored wider than 64 MiB a value is
+refused. (A column that repeats a value becomes a categorical, whose
+distinct values, up to 65,536 of them, are held while it is written.)
+
+var holds the genes' attributes whole. Their text is refused, before
+anything is written and naming `row_attrs`, when it would hold more than
+64 MiB once read (its width times the genes, each value's cost in Python
+counted) and also more than 64 times what the file stores of it. Text
+compresses a few times, so an honest attribute of any size reads; only a
+crafted file inflates that far.
+A 2-D attribute (obsm, varm) is copied as many rows at a time as 64 MiB
+holds, and a compound one as many records. One wider than 64 MiB a row
+(a record's text fields are stored at a fixed width too), or any
+attribute stored in chunks holding more, is refused, since a read unpacks
+whole chunks; a global attribute in such chunks is not read, with a
+warning, as one holding more is not.
+
 The matrix is read a slab of cells at a time, a whole number of the file's
 chunks along the cells (loompy writes 64 x 64 chunks), so each chunk is
 decompressed once and memory is set by the slab, not the file. A loom

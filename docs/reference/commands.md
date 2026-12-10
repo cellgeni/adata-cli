@@ -24,6 +24,20 @@ as escapes such as `\n` and `\x1b`: a name cannot break a line, or reach the
 terminal as a command. A warning is one line on stderr starting `Warning:`,
 Python's own warnings included.
 
+Text is read a block at a time, as everything else is, and each value costs
+its own length, not that of the longest value in its block. Text a file
+stores at a fixed width (bytes of one declared length, as Cell Ranger writes
+it) costs that width for every value read, however short the value or well
+the file compressed it. `export dataframe`, `export array`, `concat`, the
+queries and labels of `subset` and `split`, and `convert` read such text as
+many rows at a time as 64 MiB (67,108,864 bytes) holds at that width, and
+refuse a dataset stored wider than that a row, or in chunks holding more (a
+read unpacks a whole chunk, whose shape the file chooses), naming it and its
+file. Two reads still go by rows alone: `subset` and `split` copying such a
+column into their outputs read `--chunk` rows of it at a time, and `export
+dict` reads each array whole, up to `--max-elements`. anndata writes text
+at variable length, which none of this concerns.
+
 Run `adata <command> --help` for the authoritative flag list. Each format
 `convert` reads or writes has its own page under [Formats](formats/index.md).
 
@@ -698,7 +712,16 @@ whole file before the element is written. `integer` values stay integers
 Only `coordinate general` files are read: `symmetric`, `skew-symmetric`,
 `hermitian` and `complex` files, and dense `array` ones, are refused. An
 input whose entries are not in row order is sorted through scratch space
-beside the store.
+beside the store. A line longer than 16 MiB (16,777,216 bytes), a comment
+included, is refused by its number; comments are read a line at a time and
+not kept. The size line is checked before anything is sized by it: a size
+below 0 or past int64 is refused, and so are more entries than the file's
+bytes can hold (four bytes an entry at least, and gzip inflates a byte
+1,032 times at most). Under a path with no axis to match, such as
+`uns/links`, a matrix may have no more rows than its entries or one of the
+store's axes (obs, var, raw's var): the import keeps a count per row, and a
+file of a few bytes could otherwise claim millions. Both are refused before
+the store is copied.
 
 For `dataframe`: the CSV is read in two streaming passes, and each column is
 typed as `pandas.read_csv` types it: integers, floats (a missing value makes
