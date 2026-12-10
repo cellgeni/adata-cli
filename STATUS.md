@@ -45,9 +45,12 @@ fan-in accounts for long values. One column writes at a time through `RowWriter`
 - [x] Preserve numeric precision, categorical order, source layout and masks;
   introduce typed missing values for unmatched left rows. Nullable strings
   require anndata 0.11 or newer; nullable integers/bools read from 0.8.
-- [ ] Verify pandas/anndata oracles, cross-backend writes, pinned readers,
-  failure cleanup, bounded memory and one read/write per stored unit.
-- [ ] Wire frame/clash planning and the CSV reader after B9; extract the
+- [x] Verify pandas/anndata oracles, cross-backend writes and failure cleanup:
+  283 focused checks passed. All 280 cost guards passed (1 skipped), including
+  bounded memory, sequential scratch reads and one write per output unit.
+  Twelve pinned-reader checks passed; anndata 0.7 was skipped as read-only.
+- [x] Integrate B9's completed audit merge (`52c2edd`).
+- [ ] Wire frame/clash planning and the CSV reader; extract the
   inner-join subset writer after B11. No merge CLI is exposed by this change.
 
 ### 0.18 bounded keys (#169 and set-index)

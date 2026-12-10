@@ -88,8 +88,8 @@ element faithfully).
   join gaps. Idle column spools hold no files or buffers. Their callers own
   reader bounds, frame planning and the staged transaction. Integer/bool gaps
   use nullable masks; string gaps use `nullable-string-array`, which requires
-  anndata 0.11 or newer. The merge command integration waits for B9's final
-  reader interfaces; inner joins also wait for B11.
+  anndata 0.11 or newer. The merge command will use B9's merged reader
+  interfaces; inner joins wait for B11.
 - **`elements/spec.py`** is the single source of truth for `encoding-type` and
   `encoding-version`. `read.py` accepts every layout from anndata 0.7 on;
   `write.py` always writes the current one; `strings.py` reconciles how HDF5
