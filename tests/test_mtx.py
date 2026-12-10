@@ -367,6 +367,54 @@ def test_features_are_counted_before_they_are_held(tmp_path, counts):
     assert peak[0] < 160e6, f"held {peak[0] / 1e6:.0f} MB"
 
 
+def test_features_holding_more_than_the_budget_once_read_are_refused(tmp_path, counts, monkeypatch):
+    """F221, found in review: each line of features.tsv was capped, but not
+    their sum, so a features.tsv.gz of 523 KB, its 32 lines inflating to
+    16 MiB each and matching the matrix's 32 rows, made convert hold
+    1.25 GB. var holds the features whole, so they are bounded as a 10x
+    matrix's are: by `TEXT_BYTES` once read, and `STORED_RATIO` times what
+    the file stores."""
+    from adata.elements import read as er
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 1 << 20)
+    names = [n + "x" * 200_000 for n in NAMES]
+    folder = write_10x_mtx(tmp_path / "in", counts, barcodes=_barcodes(), ids=IDS, names=names, types=TYPES)
+    out = tmp_path / "out.h5ad"
+    result = _convert(folder, "-o", out)
+    assert result.exit_code == 1
+    assert "features.tsv.gz would hold 1,60" in _out(result)
+    assert "more than the 1,048,576 bytes of text adata reads whole, and than 64 times" in _out(result)
+    assert not out.exists()
+
+    # Stored as it reads, the same features are no inflation, and import.
+    plain = write_10x_mtx(tmp_path / "plain", counts, barcodes=_barcodes(), ids=IDS,
+                          names=names, types=TYPES, layout="starsolo")
+    _ok(plain, "-o", tmp_path / "plain.h5ad")
+    assert list(_read(tmp_path / "plain.h5ad").var["gene_symbols"]) == names
+
+
+@pytest.mark.parametrize("name", ["barcodes.tsv.gz", "features.tsv.gz"])
+def test_a_line_past_the_cap_in_a_folder_is_refused_before_anything_is_written(tmp_path, counts, name):
+    """F221: through the converter, a barcodes or features line longer than
+    `MAX_LINE_BYTES` (which gzip inflates from a few kilobytes) is refused
+    by its number while planning, having held at most that."""
+    from adata.formats.textio import MAX_LINE_BYTES
+
+    folder = write_10x_mtx(tmp_path / "in", counts, barcodes=_barcodes(), ids=IDS, names=NAMES, types=TYPES)
+    with gzip.open(folder / name, "wb", compresslevel=1) as fh:
+        chunk = b"a" * (1 << 20)
+        for _ in range((MAX_LINE_BYTES >> 20) + 1):
+            fh.write(chunk)
+        fh.write(b"\n")
+    out = tmp_path / "out.h5ad"
+    result = _convert(folder, "-o", out)
+    assert result.exit_code == 1
+    assert f"{name}, line 1: longer than the {MAX_LINE_BYTES:,} bytes adata reads of one line" in _out(result)
+    assert not out.exists()
+
+
+# ---------------------------------------------------------------------------
+# refusals: nothing may be left behind
 # ---------------------------------------------------------------------------
 # refusals: nothing may be left behind
 

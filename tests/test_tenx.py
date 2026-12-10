@@ -494,6 +494,37 @@ def test_barcodes_stored_in_chunks_past_the_budget_are_refused(tmp_path):
     assert not out.exists()
 
 
+def test_features_never_written_are_refused_however_narrow(tmp_path):
+    """F219, found in review: only fixed-width text was measured, so
+    features held as variable-length text and never written (5,000,000
+    rows each, a 17 KB file) made convert take 606 MB: a value costs its
+    Python str whatever its width. The features together may hold no more
+    than `TEXT_BYTES` once read, each value's cost counted, and
+    `STORED_RATIO` times what the file stores of them."""
+    from tests.perf_counters import count_io
+
+    n = 5_000_000
+    path = tmp_path / "vlen.h5"
+    with h5py.File(path, "w") as f:
+        m = f.create_group("matrix")
+        m["data"] = np.array([1], dtype=np.int32)
+        m["indices"] = np.array([0], dtype=np.int64)
+        m["indptr"] = np.array([0, 1, 1, 1], dtype=np.int64)
+        m["shape"] = np.array([n, 3], dtype=np.int64)
+        m["barcodes"] = np.array([b"A", b"B", b"C"])
+        features = m.create_group("features")
+        for key in ("id", "name", "feature_type"):
+            features.create_dataset(key, shape=(n,), dtype=h5py.string_dtype(), chunks=(1 << 16,), compression="gzip")
+    assert path.stat().st_size < 1e6
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        result = _convert(path, "-o", out)
+    assert result.exit_code == 1
+    assert "matrix/features in vlen.h5 would hold 1,080,000,000 bytes of text once read, from 0 bytes stored" in _out(result)
+    assert not [name for name in io.largest_by_name if name.startswith("/matrix/features")]
+    assert not out.exists()
+
+
 def test_a_feature_type_absent_from_the_genome_is_refused(tmp_path):
     """F101: --genome G with --feature-type T, where T exists but not in G,
     wrote an output of no features at all."""

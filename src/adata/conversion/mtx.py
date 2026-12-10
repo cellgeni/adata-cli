@@ -58,7 +58,14 @@ from adata.conversion.features import (
 )
 from adata.core.csr_build import CsrAppender
 from adata.core.recast import describe
-from adata.elements.read import element_len, read_str_all, read_str_chunk, resolve_index
+from adata.elements.read import (
+    VALUE_BYTES,
+    check_held,
+    element_len,
+    read_str_all,
+    read_str_chunk,
+    resolve_index,
+)
 from adata.elements.write import (
     ensure_anndata_skeleton,
     set_column_order,
@@ -85,6 +92,7 @@ from adata.formats.textio import (
     count_lines,
     create_binary,
     iter_first_column,
+    measure_lines,
     read_tsv,
 )
 from adata.storage import COMPRESSIONS, GZIP_LEVEL, is_dataset, open_store
@@ -329,14 +337,21 @@ class MtxImport(Converter):
             )
         (n_features, n_barcodes), = shapes
 
-        # Counted a block at a time before any of it is held: read whole
+        # Measured a block at a time before any of it is held: read whole
         # first, a features.tsv.gz inflating to gigabytes was held whole.
-        listed = count_lines(folder.features)
-        if listed != n_features:
+        # var holds it whole, so it is bounded as a 10x matrix's features
+        # are: by `TEXT_BYTES`, and by what the file stores of it.
+        measured = measure_lines(folder.features)
+        if measured.lines != n_features:
             raise ValueError(
-                f"{folder.features.name} lists {listed:,} features, but the "
+                f"{folder.features.name} lists {measured.lines:,} features, but the "
                 f"matrix has {n_features:,} rows."
             )
+        check_held(
+            folder.features.name,
+            held=measured.bytes + (measured.lines + measured.fields) * VALUE_BYTES,
+            raw=measured.bytes, stored=folder.features.stat().st_size,
+        )
         rows = read_tsv(folder.features, max_rows=n_features)
         widths = {len(row) for row in rows}
         if not rows or min(widths) < 2 or len(widths) > 1:

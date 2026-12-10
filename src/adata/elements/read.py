@@ -16,7 +16,7 @@ a dataset fails outright on any recent file.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -37,6 +37,16 @@ from adata.storage import is_dataset, is_group, is_hdf5_dataset, refuse_outside_
 #: files (MTX, TSV, CSV) are read in, and the longest line their Matrix
 #: Market readers take (`MAX_LINE_BYTES`).
 TEXT_BYTES = 64 << 20
+
+#: What a value of text costs once read beyond its own bytes: its Python
+#: str's header and its slot in an object array. Text held whole costs it
+#: for every value, however short, or never written, the values are.
+VALUE_BYTES = 64
+
+#: How many times what a file stores of text held whole that text may
+#: hold once read, past `TEXT_BYTES`. Text compresses a few times, some ten
+#: at most in what Cell Ranger and loompy write; a crafted file a thousand.
+STORED_RATIO = 64
 
 #: The dtype kinds that hold text: bytes and unicode at a fixed width, and
 #: variable-length text, as Python objects or numpy's StringDType ("T"),
@@ -168,6 +178,50 @@ def check_text_width(obj: Any, *, rows: Optional[int] = None) -> int:
             f"{TEXT_BYTES:,} bytes of text adata reads whole."
         )
     return width
+
+
+def stored_bytes(obj: Any) -> int:
+    """Bytes a file stores of a dataset, compressed as it is: HDF5's
+    allocated storage, 0 for one never written. Where that cannot be told,
+    the dataset as read, which then bounds nothing."""
+    get = getattr(getattr(obj, "id", None), "get_storage_size", None)
+    if get is not None:
+        return int(get())
+    shape = tuple(getattr(obj, "shape", ()) or ())
+    return np.dtype(obj.dtype).itemsize * int(np.prod(shape, dtype=np.int64))
+
+
+def check_held(where: str, *, held: int, raw: int, stored: int) -> None:
+    """Refuse text held whole that would hold `held` bytes once read, each
+    value's cost included, from `raw` bytes as read and `stored` bytes in
+    the file: more than `TEXT_BYTES`, and more than `STORED_RATIO` times
+    what the file stores, which only a crafted file inflates to."""
+    if held > TEXT_BYTES and raw > STORED_RATIO * stored:
+        raise ValueError(
+            f"{where} would hold {held:,} bytes of text once read, from {stored:,} "
+            f"bytes stored: more than the {TEXT_BYTES:,} bytes of text adata reads "
+            f"whole, and than {STORED_RATIO} times what the file stores."
+        )
+
+
+def check_held_whole(datasets: Sequence[Any], where: str) -> None:
+    """Refuse text a converter holds whole together, as var holds a loom's
+    gene attributes or a 10x matrix's features, by `check_held`.
+
+    `check_text_width(rows=...)` bounds each dataset; their sum it does
+    not, so 16 gene attributes, each under it, took 1.2 GB from a 985 KB
+    loom. A value costs its str's header too (`VALUE_BYTES`), so text of
+    short values, or of none (variable-length text never written), costs
+    memory no width shows: 5,000,000 unwritten names took 606 MB from a
+    17 KB file. Only text is counted: `datasets` may hold numbers too.
+    """
+    texts = [ds for ds in datasets if np.dtype(ds.dtype).kind in TEXT_KINDS]
+    values = [int(np.prod(tuple(ds.shape or ()), dtype=np.int64)) for ds in texts]
+    raw = sum(n * np.dtype(ds.dtype).itemsize for n, ds in zip(values, texts))
+    check_held(
+        where, held=raw + sum(values) * VALUE_BYTES, raw=raw,
+        stored=sum(stored_bytes(ds) for ds in texts),
+    )
 
 
 def text_rows(obj: Any, rows: int) -> int:

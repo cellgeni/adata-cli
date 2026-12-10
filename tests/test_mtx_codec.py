@@ -418,7 +418,20 @@ def test_count_lines_and_first_column(tmp_path):
     ]
 
 
-#: Lines as R's `write.table` and others quote them, and the corner cases
+def test_a_block_of_barcodes_holds_fewer_rows_where_they_would_pass_its_bytes(tmp_path):
+    """F221, found in review: a block of the first column held as many rows
+    as asked for whatever their length, so 262,144 barcodes of 16 MiB each
+    could be held at once. A block ends once its values pass `block_bytes`;
+    the column reads as pandas reads it."""
+    lines = [f"BC{i:03d}-{'x' * (i % 40)}" for i in range(300)]
+    path = tmp_path / "barcodes.tsv"
+    path.write_text("\n".join(lines) + "\n")
+    blocks = list(iter_first_column(path, 1000, block_bytes=256))
+    assert max(sum(map(len, block)) for block in blocks) < 256 + 50
+    assert [value for block in blocks for value in block] == [row[0] for row in _pandas_rows(path, 1)]
+
+
+#: Lines as R's `write.table` and others quote them, and the corner cases#: Lines as R's `write.table` and others quote them, and the corner cases
 #: of pandas' rules: only a field that opens with a quote is quoted, `""`
 #: inside it is a quote, it may hold tabs, and what follows its closing
 #: quote is kept.

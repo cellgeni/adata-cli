@@ -72,12 +72,14 @@ from adata.core.recast import Matrix, describe, transpose_sparse_streaming
 from adata.elements import spec
 from adata.elements.read import (
     check_chunks,
+    check_held_whole,
     check_row_width,
     check_text_width,
     chunk_bytes,
     dataframe_columns,
     element_len,
     read_str_chunk,
+    location,
     resolve_index,
     text_rows,
 )
@@ -200,9 +202,11 @@ def _axis(group: Any, n: int, what: str, *, whole: bool = False) -> _Axis:
     Text is stored at a fixed width, and costs that width for every value
     read, however short the value or compressed the dataset: a column wider
     than `TEXT_BYTES` a value is refused, and with `whole` (the genes', which
-    var holds whole) one holding more than `TEXT_BYTES` once read. So is a
-    record or matrix wider than that a row, or any attribute stored in
-    chunks that hold more, since a read unpacks whole chunks.
+    var holds whole) one holding more than `TEXT_BYTES` once read, or all of
+    them together more than that and than `STORED_RATIO` times what the
+    file stores of them (`check_held_whole`). So is a record or matrix
+    wider than `TEXT_BYTES` a row, or any attribute stored in chunks that
+    hold more, since a read unpacks whole chunks.
     """
     axis = _Axis(n)
     for name, ds in group.items():
@@ -235,6 +239,8 @@ def _axis(group: Any, n: int, what: str, *, whole: bool = False) -> _Axis:
             axis.matrices.append(name)
         else:
             axis.skipped.append(name)
+    if whole:
+        check_held_whole([group[name] for name in axis.columns], location(group))
     return axis
 
 

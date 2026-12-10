@@ -16,7 +16,7 @@ from __future__ import annotations
 import gzip
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Iterator, List, Optional, Sequence, Tuple
+from typing import BinaryIO, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -128,6 +128,17 @@ def _lines(block: bytes) -> List[bytes]:
     return [line[:-1] if line.endswith(b"\r") else line for line in lines]
 
 
+class TextSize(NamedTuple):
+    """What `measure_lines` found of a file."""
+
+    #: Lines, not counting blank ones at its end.
+    lines: int
+    #: Bytes, as read: inflated, for a gzipped file.
+    bytes: int
+    #: Tab-separated fields, about: a line's first, and one a tab.
+    fields: int
+
+
 def count_lines(
     path: Path,
     block_bytes: int = TEXT_BLOCK_BYTES,
@@ -135,9 +146,20 @@ def count_lines(
     first_field: bool = False,
     max_line: int = MAX_LINE_BYTES,
 ) -> int:
-    """Lines in a file, not counting blank ones at its end, a block at a
-    time: a file is counted before it is held, and a line longer than
-    `max_line` bytes is refused.
+    """Lines in a file, not counting blank ones at its end (`measure_lines`)."""
+    return measure_lines(path, block_bytes, first_field=first_field, max_line=max_line).lines
+
+
+def measure_lines(
+    path: Path,
+    block_bytes: int = TEXT_BLOCK_BYTES,
+    *,
+    first_field: bool = False,
+    max_line: int = MAX_LINE_BYTES,
+) -> TextSize:
+    """A file's lines, not counting blank ones at its end, and its bytes and
+    fields, a block at a time: a file is measured before it is held, and a
+    line longer than `max_line` bytes is refused.
 
     With `first_field`, each line's first field is checked as
     `iter_first_column` will read it: one that opens with a double quote
@@ -147,9 +169,13 @@ def count_lines(
     total = 0
     trailing_blank = 0
     number = 0
+    size = 0
+    tabs = 0
     with open_binary(path) as fh:
         try:
             for block in iter_line_blocks(fh, block_bytes, max_line):
+                size += len(block)
+                tabs += block.count(b"\t")
                 if not (first_field and b'"' in block):
                     # Counted without a Python object per line, which cost
                     # ten times the block for a file of short lines. A
@@ -180,7 +206,7 @@ def count_lines(
                         trailing_blank += 1
         except LineTooLong as error:
             raise line_too_long(path, number + 1, error.limit) from None
-    return total
+    return TextSize(total, size, total + tabs)
 
 
 class _Unclosed(Exception):
@@ -260,9 +286,12 @@ def iter_first_column(
     A barcodes file has one column, but some tools add more; only the first
     is the barcode. Blank lines at the end are ignored, as `count_lines` does.
     A quoted field is unquoted (`split_fields`). A line longer than
-    `max_line` bytes is refused.
+    `max_line` bytes is refused, and a block holds fewer rows where they
+    would pass `block_bytes`: `rows_per_block` barcodes of a few megabytes
+    each were held at once.
     """
     pending: List[str] = []
+    held = 0
     blank = 0
     number = 0
     with open_binary(path) as fh:
@@ -291,9 +320,11 @@ def iter_first_column(
                 else:
                     first = line.split(b"\t", 1)[0]
                 pending.append(first.decode("utf-8"))
-                if len(pending) >= rows_per_block:
+                held += len(first)
+                if len(pending) >= rows_per_block or held >= block_bytes:
                     yield pending[:rows_per_block]
                     pending = pending[rows_per_block:]
+                    held = sum(map(len, pending))
     if pending:
         yield pending
 

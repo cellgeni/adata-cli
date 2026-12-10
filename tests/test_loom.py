@@ -877,6 +877,30 @@ def test_records_and_chunks_past_the_budget_are_refused_or_left_out(tmp_path):
     assert not (tmp_path / "refused.h5ad").exists()
 
 
+def test_gene_attributes_holding_more_than_the_budget_together_are_refused(tmp_path):
+    """F218, found in review: each text attribute of genes was bounded on
+    its own, so 16 of them, each 60 MB once read and so under the bound,
+    took 1.2 GB from a 985 KB loom: var holds them all at once. Together
+    they may hold no more than `TEXT_BYTES` once read and `STORED_RATIO`
+    times what the file stores of them; past both, the loom is refused
+    before any of them is read."""
+    from adata.elements.read import STORED_RATIO, TEXT_BYTES
+    from tests.perf_counters import count_io
+
+    path = _wide_loom(tmp_path / "in.loom", where="row_attrs", n=20, width=8)
+    with h5py.File(path, "a") as f:
+        for i in range(16):
+            f["row_attrs"].create_dataset(f"note{i}", shape=(20,), dtype="S3000000", compression="gzip")
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        result = _convert(path, "-o", out)
+    assert result.exit_code == 1
+    assert "row_attrs in in.loom would hold 960," in _out(result)
+    assert f"more than the {TEXT_BYTES:,} bytes of text adata reads whole, and than {STORED_RATIO} times" in _out(result)
+    assert not [name for name in io.largest_by_name if name.startswith("/row_attrs/note")]
+    assert not out.exists()
+
+
 def test_the_loom_page_lists_every_attribute_names_are_looked_for_in():
     """F153: the page's flag table left out some of the attributes a loom's
     cells and genes are named from, so a file named by `barcodes` or

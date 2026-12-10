@@ -786,6 +786,10 @@ def test_barcodes_are_read_a_byte_budget_at_a_time(tmp_path, monkeypatch):
         tmp_path / "m.h5", np.ones((n, 2), dtype=np.int32), barcodes=barcodes,
         ids=["a", "b"], names=["A", "B"], types=["Gene Expression"] * 2,
     )
+    with h5py.File(path, "a") as f:  # in chunks the budget holds, as Cell Ranger's are
+        values = f["matrix/barcodes"][...]
+        del f["matrix/barcodes"]
+        f["matrix"].create_dataset("barcodes", data=values, chunks=(8,), compression="gzip")
     monkeypatch.setattr(er, "TEXT_BYTES", 256)
     with h5py.File(path, "r") as f, open_store(tmp_path / "out.h5ad", "w") as store:
         as_stored = [v.decode() for v in f["matrix/barcodes"][...]]

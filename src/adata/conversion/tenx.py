@@ -55,11 +55,13 @@ from adata.core.recast import describe, sparsify, transpose_sparse_streaming
 from adata.core.subset import fan_out_sparse_matrix
 from adata.elements import spec
 from adata.elements.read import (
+    check_held_whole,
     check_text_width,
     decode_str_array,
     element_len,
     read_str_all,
     read_str_chunk,
+    location,
     read_whole,
     resolve_index,
     text_rows,
@@ -179,16 +181,21 @@ def _check_widths(group: h5py.Group, version: int) -> None:
     names stored 2,000,000 bytes wide took 491 MB from a 90 KB file. The
     features are held whole, as var, so each feature dataset may hold no
     more than `TEXT_BYTES` once read, as a loom's global attributes may
-    not; the barcodes are read a block at a time, so one may be no wider.
+    not, and all of them together no more than that and `STORED_RATIO`
+    times what the file stores of them (`check_held_whole`); the barcodes
+    are read a block at a time, so one may be no wider.
     """
     check_text_width(group["barcodes"])
     if version == 3:
-        features = [item for item in group["features"].values() if isinstance(item, h5py.Dataset)]
+        holder = group["features"]
+        features = [item for item in holder.values() if isinstance(item, h5py.Dataset)]
     else:
-        features = [group["genes"], group["gene_names"]]
+        holder = group
+        features = [item for item in (group["genes"], group["gene_names"]) if isinstance(item, h5py.Dataset)]
     for item in features:
         shape = getattr(item, "shape", None) or ()
         check_text_width(item, rows=shape[0] if shape else 1)
+    check_held_whole(features, location(holder))
 
 
 @dataclass
