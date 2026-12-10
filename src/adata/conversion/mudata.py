@@ -60,6 +60,7 @@ from adata.storage import (
     COMPRESSIONS,
     VLEN_ELEMENT_BYTES,
     RowWriter,
+    backend_chunks,
     copy_attrs,
     copy_tree,
     create_dataset,
@@ -92,8 +93,10 @@ MAGIC = b"MuData"
 #: muon's names for 10x feature types; any other type is named after itself.
 MODALITY_NAMES = {"Gene Expression": "rna", "Peaks": "atac", "Antibody Capture": "prot"}
 
-#: The most rows of a matrix read at once; fewer where they hold more than
-#: a block's bytes (`block_rows`, `sparse_rows`).
+#: The most rows of a matrix read at once, by the export and by the
+#: import's dense arrays; fewer where they hold more than a block's bytes
+#: (`block_rows`, `sparse_rows`). The import's sparse matrices are read a
+#: block of entries at a time (`_entry_budget`).
 ROW_BLOCK = 1 << 14
 
 #: Bytes of a dense matrix read at a time: wide rows (a graph's span the
@@ -512,7 +515,10 @@ def _layout(
 ) -> dict:
     """Creation kwargs for a dataset taken from `src`: its chunks and codecs,
     or `--compression` when given, fitted to `shape`. One `streamed` a
-    block of rows at a time has its unit cut to what `RowWriter` holds."""
+    block of rows at a time has its unit cut to what `RowWriter` holds:
+    the source's chunks, or zarr's own where it has none (anndata writes
+    an h5mu's dense arrays contiguous), which a dense graph of 3,000 cells
+    already holds more than."""
     backend = "zarr" if is_zarr_group(parent) else "hdf5"
     kw = dataset_create_kwargs(src, target_backend=backend, dst_parent=parent)
     if compression is not None:
@@ -521,7 +527,10 @@ def _layout(
     itemsize = None
     if streamed:
         dtype = np.dtype(dtype)
-        itemsize = VLEN_ELEMENT_BYTES if dtype.kind in "OT" else dtype.itemsize
+        text = dtype.kind in "OT"
+        itemsize = VLEN_ELEMENT_BYTES if text else dtype.itemsize
+        if not text:
+            kw = backend_chunks(parent, kw, shape, dtype)
     return fit_chunks(kw, shape, backend=backend, itemsize=itemsize)
 
 

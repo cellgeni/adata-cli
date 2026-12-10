@@ -199,10 +199,13 @@ def test_other_layouts_of_global_parts_are_taken_too(tmp_path):
 
 def test_small_blocks_read_the_same(tmp_path, monkeypatch):
     from adata.conversion import mudata
+    from adata.core import subset
 
     truth = _mudata(tmp_path)
     _ok(truth.path, "-o", tmp_path / "big.h5ad", "--mod", "atac")
     monkeypatch.setattr(mudata, "ROW_BLOCK", 3)
+    # A sparse matrix's blocks are entries now: one row's, on average.
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", 8)
     _ok(truth.path, "-o", tmp_path / "small.h5ad", "--mod", "atac")
     big, small = _read(tmp_path / "big.h5ad"), _read(tmp_path / "small.h5ad")
     assert np.allclose(big.obsm["X_wnn_umap"], small.obsm["X_wnn_umap"])
@@ -728,15 +731,20 @@ def test_a_global_sparse_matrix_is_taken_a_block_of_bounded_bytes_at_a_time(tmp_
 
 @pytest.mark.perf
 @pytest.mark.parametrize("fmt", ["zarr2", "zarr3"])
-def test_a_global_dense_array_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt):
+@pytest.mark.parametrize("layout", ["chunked", "contiguous"])
+def test_a_global_dense_array_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt, layout):
     """Found beside F223: a global dense array or graph taken onto a
     modality's cells was written a block of rows at a time straight into
     the chunks it carried from the source, which the blocks did not line
     up with, so each chunk two blocks shared was encoded twice. Both are
-    written through `RowWriter` now, each chunk once."""
+    written through `RowWriter` now, each chunk once. A contiguous source,
+    as anndata writes an h5mu's dense arrays, left zarr its own chunks,
+    larger than `RowWriter` holds for a graph past 3,000 cells: they are
+    cut to fit it now."""
     import zarr
     from anndata.io import write_elem
 
+    import adata.storage as storage
     from adata.conversion import mudata
     from tests.perf_counters import count_io, encoded_once
 
@@ -744,21 +752,25 @@ def test_a_global_dense_array_is_written_a_whole_chunk_at_a_time(tmp_path, monke
     n = len(truth.obs)
     rng = np.random.default_rng(5)
     values, graph = rng.normal(size=(n, 6)), rng.random((n, n))
+    chunked = layout == "chunked"
     with h5py.File(truth.path, "a") as f:
-        write_elem(f["obsm"], "X_chunked", values, dataset_kwargs={"chunks": (32, 6)})
-        write_elem(f["obsp"], "dense", graph, dataset_kwargs={"chunks": (32, 32)})
+        write_elem(f["obsm"], "X_dense", values, dataset_kwargs={"chunks": (32, 6)} if chunked else {})
+        write_elem(f["obsp"], "dense", graph, dataset_kwargs={"chunks": (32, 32)} if chunked else {})
     monkeypatch.setattr(mudata, "ROW_BLOCK", 50)  # blocks of 50 rows into chunks of 32
+    if not chunked:
+        # Smaller than zarr's own chunk of the graph, as 8 MiB is past 3,000 cells.
+        monkeypatch.setattr(storage, "WRITE_UNIT_BYTES", 16 << 10)
     out = tmp_path / "out.zarr"
     with count_io() as io:
         _ok(truth.path, "-o", out, "--mod", "atac", "--zarr-format", fmt[-1])
 
     root = zarr.open_group(str(out), mode="r")
-    for key in ("obsm/X_chunked", "obsp/dense"):
+    for key in ("obsm/X_dense", "obsp/dense"):
         name = next(k for k in io.encoded_by_name if k.strip("/") == key)
         once = encoded_once(root[key])
         assert io.encoded_by_name[name] == once, (
             f"{key} encoded {io.encoded_by_name[name] / once:.1f} times its units"
         )
     got, rows = _read(out), truth.rows("atac")
-    assert np.allclose(got.obsm["X_chunked"], values[rows])
+    assert np.allclose(got.obsm["X_dense"], values[rows])
     assert np.allclose(got.obsp["dense"], graph[rows][:, rows])
