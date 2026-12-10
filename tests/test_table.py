@@ -350,15 +350,6 @@ def _open_store(path: Path, fmt: str, mode: str = "w"):
 
     return open_store(path, mode, zarr_format=None if fmt == "h5ad" else int(fmt[-1]))
 
-def _arrays(group, prefix: str = ""):
-    """Every array under `group`, by path."""
-    for key in group.keys():
-        node = group[key]
-        if hasattr(node, "shape"):
-            yield prefix + key, node
-        else:
-            yield from _arrays(node, f"{prefix}{key}/")
-
 
 @pytest.mark.perf
 @pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
@@ -373,7 +364,7 @@ def test_a_table_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt, 
     chunks cut to what it holds, each chunk encoded once a pass. An h5ad's
     columns stay contiguous, as anndata writes them."""
     import adata.storage as storage
-    from tests.perf_counters import count_io, encoded_once
+    from tests.perf_counters import arrays_in, count_io, encoded_once
 
     # Units of a few hundred rows, blocks of about ten: many blocks a unit.
     monkeypatch.setattr(storage, "WRITE_UNIT_BYTES", 4 << 10)
@@ -390,7 +381,7 @@ def test_a_table_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt, 
 
     with _open_store(store, fmt, "r") as out:
         group = out.root
-        written = dict(_arrays(group["obs"]))
+        written = dict(arrays_in(group["obs"]))
         for key, array in written.items():
             if key.endswith("categories"):
                 continue  # written whole, not a block at a time
@@ -413,7 +404,6 @@ def test_a_table_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt, 
                 {c: object for c in expected.columns if isinstance(expected[c].dtype, pd.StringDtype)}
             )
         _same(read_elem(group["obs"]), expected)
-
 
 
 @pytest.mark.perf

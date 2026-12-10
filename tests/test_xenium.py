@@ -447,16 +447,6 @@ def test_from_xenium_names_the_matrix_not_another_file(tmp_path):
     assert "give its folder, or its cell_feature_matrix.h5" in message
 
 
-def _arrays(group, prefix: str = ""):
-    """Every array under `group`, by path."""
-    for key in group.keys():
-        node = group[key]
-        if hasattr(node, "shape"):
-            yield prefix + key, node
-        else:
-            yield from _arrays(node, f"{prefix}{key}/")
-
-
 @pytest.mark.perf
 @pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
 @pytest.mark.parametrize("shuffled", [False, True], ids=["in-order", "shuffled"])
@@ -472,7 +462,7 @@ def test_the_cell_table_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch
 
     from adata.conversion import spatial
     from adata.storage import open_store
-    from tests.perf_counters import count_io, encoded_once
+    from tests.perf_counters import arrays_in, count_io, encoded_once
 
     # A table read about 40 rows at a time, and scattered 500 at a time,
     # into arrays of a chunk or two each.
@@ -490,7 +480,7 @@ def test_the_cell_table_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch
     with open_store(out, "r") as store:
         checked = 0
         for group in ("obs", "obsm"):
-            for key, array in _arrays(store.root[group]):
+            for key, array in arrays_in(store.root[group]):
                 if key.endswith("categories"):
                     continue  # written whole
                 once = encoded_once(array)

@@ -425,7 +425,6 @@ def test_nan_with_parentheses_is_refused_as_anndata_refuses_it(tmp_path):
     assert "line 2, column 2: 'nan(1)' is not a number" in _out(result)
 
 
-
 @pytest.mark.perf
 @pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
 def test_dense_x_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt):

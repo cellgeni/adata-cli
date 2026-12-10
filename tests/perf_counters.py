@@ -264,6 +264,17 @@ def encoded_once(array: Any) -> Any:
     return units * _unit_bytes(array, grid)
 
 
+def arrays_in(group: Any, prefix: str = "") -> Iterator[tuple]:
+    """Every array under `group`, as (path, array), for checking each
+    against `encoded_once`."""
+    for key in group.keys():
+        node = group[key]
+        if hasattr(node, "shape"):
+            yield prefix + key, node
+        else:
+            yield from arrays_in(node, f"{prefix}{key}/")
+
+
 def _axis_indices(key: Any, extent: int, size: int) -> np.ndarray:
     """The chunk indices along one axis a key touches, sorted."""
     if isinstance(key, (int, np.integer)):
