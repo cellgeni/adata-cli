@@ -47,14 +47,17 @@ metadata alone after the staged copy. MuData waits for explicit map support.
 ### 0.18 sample identity (#168)
 
 Implemented on `codex/0.18-sample`, based on the worker foundation. The API
-uses `--sample-key` because `convert --key` already selects a plain HDF5
-dataset. All AnnData importers declare their output obs namespaces so name
+uses `--key` for samples and `--dataset-key` for a plain HDF5 matrix.
+Legacy HDF5 `--key` commands without sample operations retain their meaning
+with a deprecation warning until 1.0.0. All AnnData importers declare their output obs namespaces so name
 clashes are refused before conversion. The staged transform preserves original
 names, writes the sample categorical and updates aligned dataframe indexes
 without another matrix copy.
 
 - [x] Implement options, converter preflight and streamed frame transforms.
-- [x] Full unit suite: 4,925 passed, 9 skipped; coverage 96.50% on
+- [x] Revise the interface to `--key` / `--dataset-key` with legacy HDF5
+  compatibility; 774 conversion, docs and relevant cost checks passed.
+- [x] Before the key-option revision, full unit suite: 4,925 passed, 9 skipped; coverage 96.50% on
   Python 3.12.13. All 253 cost guards passed, including the sample-name
   matrix-read and bounded categorical lookup guards.
 - [ ] Reconcile text bounds with B9 when that audit branch lands.

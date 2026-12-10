@@ -228,7 +228,7 @@ def detect_format(path: Path) -> str:
     if path.is_file() and h5py.is_hdf5(path):
         raise ValueError(
             f"'{path.name}' is HDF5, but no format this reads: pass --from hdf5 "
-            "with --key to read one of its datasets as X."
+            "with --dataset-key to read one of its datasets as X."
         )
     raise ValueError(
         f"Cannot tell what format '{path}' is. Pass --from, one of: {_names()}."

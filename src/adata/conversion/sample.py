@@ -3,12 +3,12 @@
 from adata.conversion.base import ConversionPlan, Converter, Options
 
 
-FLAGS = frozenset({"--sample-key", "--index-unique", "--label", "--keep-obs-names"})
+FLAGS = frozenset({"--key", "--index-unique", "--label", "--keep-obs-names"})
 
 
 def requested(options: Options) -> bool:
     return any(value is not None for value in (
-        options.sample_key, options.index_unique, options.label, options.keep_obs_names,
+        options.key, options.index_unique, options.label, options.keep_obs_names,
     ))
 
 
@@ -17,11 +17,11 @@ def check_options(options: Options, dst_format: str) -> None:
         return
     if dst_format not in ("h5ad", "zarr"):
         raise ValueError("Sample identity options require an AnnData output (.h5ad or .zarr).")
-    if (options.index_unique is not None or options.label is not None) and options.sample_key is None:
-        raise ValueError("--index-unique and --label require --sample-key.")
-    if options.sample_key is not None and options.index_unique is None and options.label is None:
-        raise ValueError("--sample-key needs --index-unique or --label.")
-    for option, value in (("--sample-key", options.sample_key), ("--index-unique", options.index_unique),
+    if (options.index_unique is not None or options.label is not None) and options.key is None:
+        raise ValueError("--index-unique and --label require --key.")
+    if options.key is not None and options.index_unique is None and options.label is None:
+        raise ValueError("--key needs --index-unique or --label.")
+    for option, value in (("--key", options.key), ("--index-unique", options.index_unique),
                           ("--label", options.label), ("--keep-obs-names", options.keep_obs_names)):
         if value is not None:
             value.encode("utf-8")

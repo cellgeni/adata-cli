@@ -25,7 +25,7 @@ class Options:
     overwrite: bool = False
 
     # Sample identity on every AnnData output.
-    sample_key: Optional[str] = None
+    key: Optional[str] = None
     index_unique: Optional[str] = None
     label: Optional[str] = None
     keep_obs_names: Optional[str] = None
@@ -69,7 +69,7 @@ class Options:
     first_column_names: Optional[bool] = None
 
     # Reading a plain HDF5 matrix.
-    key: Optional[str] = None
+    dataset_key: Optional[str] = None
     obs_names_key: Optional[str] = None
     var_names_key: Optional[str] = None
 

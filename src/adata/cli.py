@@ -659,7 +659,7 @@ _CONVERT_FLAGS = {
     "compression": "--compression",
     "force": "--force",
     "overwrite": "--overwrite",
-    "sample_key": "--sample-key",
+    "key": "--key",
     "index_unique": "--index-unique",
     "label": "--label",
     "keep_obs_names": "--keep-obs-names",
@@ -687,7 +687,7 @@ _CONVERT_FLAGS = {
     "delimiter": "--delimiter",
     "transpose": "--transpose",
     "first_column_names": "--first-column-names",
-    "key": "--key",
+    "dataset_key": "--dataset-key",
     "obs_names_key": "--obs-names-key",
     "var_names_key": "--var-names-key",
     "scope": "--scope",
@@ -777,14 +777,14 @@ def convert(
         "--overwrite",
         help="Replace an existing output",
     ),
-    sample_key: Optional[str] = typer.Option(
-        None, "--sample-key", help="Sample name for --index-unique and --label",
+    key: Optional[str] = typer.Option(
+        None, "--key", help="Sample name for --index-unique and --label",
     ),
     index_unique: Optional[str] = typer.Option(
-        None, "--index-unique", help="Append this delimiter and --sample-key to obs names",
+        None, "--index-unique", help="Append this delimiter and --key to obs names",
     ),
     label: Optional[str] = typer.Option(
-        None, "--label", help="Add this obs column holding --sample-key as a categorical",
+        None, "--label", help="Add this obs column holding --key as a categorical",
     ),
     keep_obs_names: Optional[str] = typer.Option(
         None, "--keep-obs-names", help="Save the original obs names under this column",
@@ -926,9 +926,9 @@ def convert(
         help="text input: whether the first column names the rows (default: "
         "detected, as anndata detects it)",
     ),
-    key: Optional[str] = typer.Option(
+    dataset_key: Optional[str] = typer.Option(
         None,
-        "--key",
+        "--dataset-key",
         help="HDF5 input: the 2-D dataset that becomes X (without it, the "
         "candidates are listed)",
     ),
@@ -1009,7 +1009,7 @@ def convert(
     with its cell table, centroids and Xenium's own clusters, UMAP and PCA;
     Parse split-pipe output; text tables (.csv, .tsv, .txt, gzipped too), as
     anndata's read_csv and read_text read them; one dataset of a plain HDF5
-    file, as read_hdf reads it (--key names it); and a pycisTopic pickle,
+    file, as read_hdf reads it (--dataset-key names it); and a pycisTopic pickle,
     without pycisTopic (needs pyadata-cli\\[pickle]).
 
     The input and the options are checked before anything is written; what
@@ -1044,7 +1044,7 @@ def convert(
         adata convert counts.h5ad -o counts.loom
         adata convert scenic.h5ad -o scenic.loom --scope --clusterings leiden
         adata convert GSE123_counts.txt.gz -o counts.h5ad --transpose
-        adata convert matrix.hdf5 -o matrix.h5ad --key data/counts
+        adata convert matrix.hdf5 -o matrix.h5ad --dataset-key data/counts
         adata convert cistopic_obj.pkl -o atac.h5ad
         adata convert multiome.h5mu -o multiome.h5ad
         adata convert scenicplus.h5mu -o rna.h5ad --mod scRNA_counts
@@ -1122,7 +1122,7 @@ def convert(
                 compression=compression,
                 force=force,
                 overwrite=overwrite,
-                sample_key=sample_key,
+                key=key,
                 index_unique=index_unique,
                 label=label,
                 keep_obs_names=keep_obs_names,
@@ -1150,7 +1150,7 @@ def convert(
                 delimiter=delimiter,
                 transpose=transpose,
                 first_column_names=first_column_names,
-                key=key,
+                dataset_key=dataset_key,
                 obs_names_key=obs_names_key,
                 var_names_key=var_names_key,
                 scope=scope,
