@@ -364,6 +364,37 @@ def test_raw_adds_the_cell_ranger_counts_of_the_same_barcodes(
     assert got.layers["cellranger"].has_sorted_indices
 
 
+@pytest.mark.perf
+def test_barcodes_are_read_a_byte_budget_at_a_time(tmp_path, monkeypatch):
+    """F219: CellBender's converter reads a 10x matrix's barcodes itself,
+    the output's and with --raw the raw file's, and read them 262,144 a
+    block whatever their stored width: 400 barcodes stored 1,000,000 bytes
+    wide made convert take 504 MB. They are read through the 10x reader's
+    `barcode_blocks`, as many as `TEXT_BYTES` holds, the two files in
+    blocks of one size, which they are compared in; obs and the raw counts
+    come back as the fixtures were built."""
+    from adata.elements import read as er
+    from tests.perf_counters import count_io
+
+    truth = _cellbender(tmp_path)
+    raw = _raw_file(tmp_path)
+    for path, width in ((truth.path, 1000), (raw, 600)):
+        with h5py.File(path, "a") as f:  # wide, in chunks the budget holds
+            values = f["matrix/barcodes"][...]
+            del f["matrix/barcodes"]
+            f["matrix"].create_dataset(
+                "barcodes", data=values.astype(f"S{width}"), chunks=(4,), compression="gzip"
+            )
+    monkeypatch.setattr(er, "TEXT_BYTES", 8192)
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        _ok(truth.path, "-o", out, "--raw", raw)
+    assert 0 < io.largest_by_name["/matrix/barcodes"] <= 8192
+    got = _read(out)
+    assert list(got.obs_names) == [_barcodes()[i] for i in truth.rows]
+    assert np.array_equal(got.layers["cellranger"].toarray(), _raw_counts()[truth.rows])
+
+
 def test_raw_follows_feature_filters_and_splits(tmp_path):
     truth = _cellbender(tmp_path, filtered=True)
     raw = _raw_file(tmp_path)

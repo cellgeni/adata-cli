@@ -129,3 +129,36 @@ def test_a_missing_label_and_an_empty_label_are_different_groups(tmp_path, backe
         }
         assert {k: v.tolist() for k, v in groups.items()} == want
         assert order == labels == [None, "", "x"]
+
+
+@pytest.mark.perf
+def test_an_in_query_of_many_terms_sorts_its_text_rather_than_scanning_per_term(
+    tmp_path, backend, monkeypatch
+):
+    """F220, found in review: once text came to the query as object arrays,
+    numpy's `isin` compared each block with every term in turn, so `subset
+    --obs-query "a in (...)"` of 1,000 terms over 2M cells took 13.5 s, not
+    2.0 s. A block that fits the text budget is `<U` again, which `isin`
+    sorts once: its per-term loop no longer runs. The rows kept are pandas'
+    `isin`'s, and a block past the budget still reads as object text."""
+    import numpy.lib._arraysetops_impl as sets
+
+    from adata.core import select
+    from tests.perf_counters import count_lines
+
+    n, terms = 2000, 500
+    labels = [f"label_{i % 700}" for i in range(n)]
+    obs = pd.DataFrame({"plain": labels}, index=[f"c{i}" for i in range(n)])
+    path = write_anndata(ad.AnnData(np.ones((n, 1), np.float32), obs=obs), tmp_path, backend)
+    wanted = [f"label_{i}" for i in range(0, 2 * terms, 2)]
+    expr = f"plain in ({', '.join(wanted)})"
+    expected = np.flatnonzero(obs["plain"].isin(wanted).to_numpy()).tolist()
+    with open_store(path, "r") as store:
+        with count_lines(sets.__file__) as lines:
+            got = select_indices(store.root, "obs", expr, chunk_size=n)
+        assert got.tolist() == expected
+        assert lines[0] < terms, f"isin ran {lines[0]} lines for {terms} terms"
+
+        # Padded to its longest value, a block would pass this budget.
+        monkeypatch.setattr(select, "TEXT_BYTES", 64)
+        assert select_indices(store.root, "obs", expr, chunk_size=n).tolist() == expected
