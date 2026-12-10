@@ -445,3 +445,65 @@ def test_from_xenium_names_the_matrix_not_another_file(tmp_path):
     truth = write_xenium_bundle(tmp_path / "xenium")
     message = _refused(truth.bundle / "cells.csv.gz", "-o", tmp_path / "out.h5ad", "--from", "xenium")
     assert "give its folder, or its cell_feature_matrix.h5" in message
+
+
+def _arrays(group, prefix: str = ""):
+    """Every array under `group`, by path."""
+    for key in group.keys():
+        node = group[key]
+        if hasattr(node, "shape"):
+            yield prefix + key, node
+        else:
+            yield from _arrays(node, f"{prefix}{key}/")
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
+@pytest.mark.parametrize("shuffled", [False, True], ids=["in-order", "shuffled"])
+def test_the_cell_table_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt, shuffled):
+    """F228: `write_rows` assigned each block of the cell table straight
+    to `obsm/spatial` and the obs columns, so each block decoded and
+    encoded the chunk it landed in again: `obsm/spatial` of 120,000 cells
+    converted to Zarr v3 was encoded 3.2 times over. A table in another
+    order went through `RowScatter`, whose output blocks were written
+    the same way. Both are written through `RowWriter` now, each chunk
+    once; an h5ad's columns stay contiguous."""
+    import functools
+
+    from adata.conversion import spatial
+    from adata.storage import open_store
+    from tests.perf_counters import count_io, encoded_once
+
+    # A table read about 40 rows at a time, and scattered 500 at a time,
+    # into arrays of a chunk or two each.
+    blocks = spatial.iter_table_blocks
+    monkeypatch.setattr(spatial, "iter_table_blocks", lambda scan: blocks(scan, block_bytes=4 << 10))
+    monkeypatch.setattr(spatial, "RowScatter", functools.partial(spatial.RowScatter, row_step=500))
+    truth = write_xenium_bundle(
+        tmp_path / "xenium", n_cells=2_000, shuffled=shuffled, missing_in_analysis=7
+    )
+    out = tmp_path / ("out.h5ad" if fmt == "h5ad" else "out.zarr")
+    extra = [] if fmt == "h5ad" else ["--zarr-format", fmt[-1]]
+    with count_io() as io:
+        _ok(truth.bundle, "-o", out, *extra)
+
+    with open_store(out, "r") as store:
+        checked = 0
+        for group in ("obs", "obsm"):
+            for key, array in _arrays(store.root[group]):
+                if key.endswith("categories"):
+                    continue  # written whole
+                once = encoded_once(array)
+                if fmt == "h5ad":
+                    assert once is None, f"{group}/{key} is chunked: an h5ad's stays contiguous"
+                    continue
+                name = next(k for k in io.encoded_by_name if k.strip("/") == f"{group}/{key}")
+                assert io.encoded_by_name[name] == once, (
+                    f"{group}/{key} encoded {io.encoded_by_name[name] / once:.1f} times its units"
+                )
+                checked += 1
+        assert fmt == "h5ad" or checked >= 8, "spatial, umap, the codes and the columns"
+    adata = _read(out)
+    _check_cells(adata, truth)
+    assert adata.obs["graphclust"].astype(object).fillna("").tolist() == list(truth.clusters)
+    np.testing.assert_allclose(adata.obsm["X_umap"], truth.umap)
