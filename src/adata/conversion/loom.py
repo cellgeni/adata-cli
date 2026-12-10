@@ -159,16 +159,15 @@ def decode(values: Any) -> Any:
     return out if arr.ndim else out[()]
 
 
-def _version(handle: h5py.File) -> str:
-    value = None
-    if isinstance(handle.get("attrs"), h5py.Group) and "LOOM_SPEC_VERSION" in handle["attrs"]:
-        value = handle["attrs"]["LOOM_SPEC_VERSION"][()]
-    elif "LOOM_SPEC_VERSION" in handle.attrs:
-        value = handle.attrs["LOOM_SPEC_VERSION"]
-    if value is None:
-        return "pre-2"
+def _version(attrs: Dict[str, Any]) -> str:
+    """The loom spec's version, from the global attributes as
+    `_global_attrs` reads them: spec 3's dataset before the root attribute,
+    and neither if it holds more than `scope.MAX_METADATA_BYTES`, which it
+    was read whole beyond."""
+    value = attrs.get("LOOM_SPEC_VERSION")
     # R's LoomExperiment writes it as a one-element array.
-    return str(np.asarray(decode(value), dtype=object).reshape(-1)[0])
+    values = np.asarray(decode(value), dtype=object).reshape(-1) if value is not None else []
+    return str(values[0]) if len(values) else "pre-2"
 
 
 @dataclass
@@ -426,7 +425,7 @@ class LoomImport(Converter):
                     f"float16 graph weights become float32: {', '.join(half_weights)}. "
                     "A graph is a sparse matrix, and scipy's, so anndata's, have no float16."
                 )
-            version = _version(handle)
+            version = _version(attrs)
             velocyto = any(
                 key.startswith("velocyto") for key in attrs
             ) or {"spliced", "unspliced"} <= set(layers)

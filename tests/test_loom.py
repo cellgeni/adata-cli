@@ -821,6 +821,28 @@ def test_a_two_dimensional_attribute_is_copied_a_slab_at_a_time(tmp_path, monkey
     assert np.array_equal(_read(out).obsm["embedding"], embedding)
 
 
+def test_the_spec_version_is_read_within_the_global_attributes_bound(tmp_path, monkeypatch):
+    """F218, found beside it: the spec's version was read whole from
+    `attrs/LOOM_SPEC_VERSION`, past the bound every other global attribute
+    is held to. It is read as they are: one holding more is not read, with
+    their warning, and the loom reads as one of no stated version."""
+    from adata.conversion import scope
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(scope, "MAX_METADATA_BYTES", 64)
+    truth = write_loom(tmp_path / "in.loom", spec="3.0.0")
+    with h5py.File(truth.path, "a") as f:
+        del f["attrs/LOOM_SPEC_VERSION"]
+        f["attrs"].create_dataset("LOOM_SPEC_VERSION", data=np.array([b"3.0.0"], dtype="S100"))
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        result = _ok(truth.path, "-o", out)
+    assert "/attrs/LOOM_SPEC_VERSION" not in io.largest_by_name
+    assert "Not read: global attributes LOOM_SPEC_VERSION" in _out(result)
+    assert "loom (spec pre-2)" in _out(result)
+    assert np.array_equal(_read(out).X.toarray(), truth.counts)
+
+
 def test_the_loom_page_lists_every_attribute_names_are_looked_for_in():
     """F153: the page's flag table left out some of the attributes a loom's
     cells and genes are named from, so a file named by `barcodes` or
