@@ -19,6 +19,8 @@ from adata.elements.read import (
     col_chunk_as_strings,
     dataframe_columns,
     decode_str_array,
+    read_block,
+    read_whole,
 )
 from adata.storage import is_dataset, is_group
 
@@ -28,11 +30,18 @@ def _available_columns(group: Any, index_name: str) -> List[str]:
     return cols + [index_name]
 
 
+def _text(values: np.ndarray, missing: Optional[np.ndarray] = None) -> Column:
+    """A column of text, an object array of str, given as its own `text`:
+    `Column.labels` would otherwise copy it into a `<U` array as wide as
+    its longest value in every row."""
+    return Column(values, missing, values)
+
+
 def _plain(values: np.ndarray) -> Column:
     values = np.asarray(values).reshape(-1)
     if values.dtype.kind in "iufb":
         return Column(values)
-    return Column(decode_str_array(values))
+    return _text(decode_str_array(values))
 
 
 def _categorical(categories: Tuple[np.ndarray, np.ndarray], codes: Any) -> Column:
@@ -42,16 +51,17 @@ def _categorical(categories: Tuple[np.ndarray, np.ndarray], codes: Any) -> Colum
     codes = np.asarray(codes, dtype=np.int64).reshape(-1)
     present = (codes >= 0) & (codes < len(stored))
     if not len(stored):
-        return Column(np.full(len(codes), "", dtype=str), ~present)
+        return _text(np.full(len(codes), "", dtype=object), ~present)
     picked = np.where(present, codes, 0)
+    shown = np.where(present, text[picked], "")
     if stored is text:
-        return Column(np.where(present, text[picked], ""), ~present)
-    return Column(stored[picked], ~present, np.where(present, text[picked], ""))
+        return _text(shown, ~present)
+    return Column(stored[picked], ~present, shown)
 
 
 def _categories(obj: Any, group: Any, name: str, cache: Dict) -> Tuple[np.ndarray, np.ndarray]:
     if name not in cache:
-        stored = np.asarray(categories_dataset(obj, group)[...]).reshape(-1)
+        stored = read_whole(categories_dataset(obj, group)).reshape(-1)
         text = decode_str_array(stored)
         cache[name] = (stored if stored.dtype.kind in "iufb" else text, text)
     return cache[name]
@@ -75,7 +85,7 @@ def read_column(group: Any, name: str, start: int, end: int, cache: Dict) -> Col
         if "categories" in obj.attrs:
             # anndata 0.7: the codes, with the categories by reference.
             return _categorical(_categories(obj, group, name, cache), obj[start:end])
-        return _plain(obj[start:end])
+        return _plain(read_block(obj, start, end))
 
     if is_group(obj):
         enc = spec.encoding_type(obj)
@@ -84,12 +94,11 @@ def read_column(group: Any, name: str, start: int, end: int, cache: Dict) -> Col
                 _categories(obj, group, name, cache), obj["codes"][start:end]
             )
         if enc in spec.MASKED_TYPES or (enc is None and "values" in obj and "mask" in obj):
-            column = _plain(obj["values"][start:end])
+            column = _plain(read_block(obj["values"], start, end))
             mask = np.asarray(obj["mask"][start:end], dtype=bool).reshape(-1)
-            values = column.values
-            if values.dtype.kind == "U":
-                values = np.where(mask, "", values)
-            return Column(values, mask)
+            if column.text is not None:
+                return _text(np.where(mask, "", column.values), mask)
+            return Column(column.values, mask)
         raise ValueError(
             f"Unsupported group encoding {enc!r} for element "
             f"{getattr(obj, 'name', '?')!r}."

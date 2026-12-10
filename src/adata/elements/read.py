@@ -15,6 +15,7 @@ a dataset fails outright on any recent file.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -22,38 +23,141 @@ import numpy as np
 from adata.elements import spec
 from adata.storage import is_dataset, is_group, is_hdf5_dataset, refuse_outside_data
 
+#: Bytes of text a read holds at once: the one budget every text read is
+#: sized by. Text stored at a fixed width costs that width for every row
+#: read, however short its values, and a compressed dataset reads back as
+#: wide as it says, so such a dataset is read as many rows at a time as this
+#: holds (`text_rows`), and one whose single row is wider is refused. Text a
+#: converter holds whole (a loom's global attributes, its var attributes, a
+#: 10x matrix's features) may hold no more than this once read.
+TEXT_BYTES = 64 << 20
+
+#: The dtype kinds that hold text: bytes and unicode at a fixed width, and
+#: variable-length text, as Python objects or numpy's StringDType ("T"),
+#: which zarr-python 3 reports for VariableLengthUTF8 (v3) and VLenUTF8 (v2).
+TEXT_KINDS = "SUOT"
+
+
+def _object_array(values: List[str], shape: Tuple[int, ...]) -> np.ndarray:
+    """`values` as an object array of `shape`, each its own Python str."""
+    out = np.empty(len(values), dtype=object)
+    out[:] = values
+    return out.reshape(shape)
+
 
 def decode_str_array(array: np.ndarray) -> np.ndarray:
-    """Decode an array of bytes/objects to a numpy array of str."""
+    """Decode an array of bytes, text or numbers to an object array of str.
+
+    Each value costs its own length. A numpy `<U` array is as wide as its
+    longest value in every row, so one long value made a block of short ones
+    cost the block's rows times that value: a 100,000-character note made
+    a 10,000-row block of an obs column take 4 GB.
+    """
     arr = np.asarray(array)
-
-    if np.issubdtype(arr.dtype, np.bytes_):
-        flat = arr.reshape(-1)
-        decoded = [
-            (
-                b.decode("utf-8", errors="replace")
-                if isinstance(b, (bytes, np.bytes_))
-                else str(b)
-            )
-            for b in flat
-        ]
-        return np.asarray(decoded, dtype=str).reshape(arr.shape)
-
-    # "T" is numpy's StringDType, which zarr-python 3 reports for both
-    # VariableLengthUTF8 (v3) and VLenUTF8 (v2); it refuses a direct astype(str).
-    if arr.dtype.kind in ("O", "T"):
-        flat = arr.reshape(-1)
+    kind = arr.dtype.kind
+    if kind in ("S", "O", "T"):
         decoded = [
             (
                 v.decode("utf-8", errors="replace")
                 if isinstance(v, (bytes, np.bytes_))
                 else str(v)
             )
-            for v in flat
+            for v in arr.reshape(-1)
         ]
-        return np.asarray(decoded, dtype=str).reshape(arr.shape)
+    elif kind == "U":
+        decoded = arr.reshape(-1).tolist()
+    else:
+        # Numbers as numpy writes them: a float32 0.1 as "0.1", not as the
+        # float64 it widens to. A number's text is never long.
+        decoded = arr.astype(str).reshape(-1).tolist()
+    return _object_array(decoded, arr.shape)
 
-    return arr.astype(str)
+
+def location(obj: Any) -> str:
+    """An element's path, and the file that holds it where that is known,
+    for a refusal to name: `row_attrs/Gene in pbmc.loom`."""
+    name = str(getattr(obj, "name", None) or "?").lstrip("/") or "/"
+    file = getattr(obj, "file", None)  # h5py
+    if file is not None:
+        filename = getattr(file, "filename", None)
+    else:  # zarr
+        filename = getattr(getattr(getattr(obj, "store_path", None), "store", None), "root", None)
+    return f"{name} in {Path(str(filename)).name}" if filename else name
+
+
+def text_width(obj: Any) -> int:
+    """The bytes one row of a fixed-width text dataset takes, as stored and
+    as read: 0 for numbers and variable-length text, whose rows take what
+    their values hold."""
+    dtype = np.dtype(getattr(obj, "dtype", np.float64))
+    if dtype.kind not in "SU":
+        return 0
+    shape = tuple(getattr(obj, "shape", ()) or ())
+    return dtype.itemsize * int(np.prod(shape[1:], dtype=np.int64))
+
+
+def check_text_width(obj: Any, *, rows: Optional[int] = None) -> int:
+    """Refuse a fixed-width text dataset one row of which, or `rows` rows of
+    which, hold more than `TEXT_BYTES`; return its row's width.
+
+    `rows` is for text held whole (pass the dataset's length): what it holds
+    once read is its declared width times its rows, however little the file
+    stores, as `TEXT_BYTES` bounds a loom's global attributes.
+    """
+    width = text_width(obj)
+    if width > TEXT_BYTES:
+        raise ValueError(
+            f"{location(obj)} stores text {width:,} bytes wide a row, more than "
+            f"the {TEXT_BYTES:,} bytes of text adata reads at once."
+        )
+    if rows is not None and width * rows > TEXT_BYTES:
+        raise ValueError(
+            f"{location(obj)} would hold {width * rows:,} bytes once read, "
+            f"{rows:,} rows of text stored {width:,} bytes wide: more than the "
+            f"{TEXT_BYTES:,} bytes of text adata reads whole."
+        )
+    return width
+
+
+def text_rows(obj: Any, rows: int) -> int:
+    """Rows of `obj` to read at once, at most `rows` and one at least: as
+    many as `TEXT_BYTES` holds at its stored width, if it is fixed-width
+    text (`check_text_width` refuses a row wider than that)."""
+    width = check_text_width(obj)
+    rows = max(1, int(rows))
+    return min(rows, max(1, TEXT_BYTES // width)) if width else rows
+
+
+def read_block(obj: Any, start: int, end: int) -> np.ndarray:
+    """Rows [start, end) of a dataset: numbers as stored, and text as an
+    object array of str (`decode_str_array`).
+
+    Fixed-width text is read `text_rows` rows at a time and decoded block
+    by block, so it holds at most `TEXT_BYTES` at its stored width whatever
+    the caller asks for: a compressed `S100000` column read 262,144 rows at
+    once took 26 GB.
+    """
+    if np.dtype(obj.dtype).kind not in TEXT_KINDS:
+        return np.asarray(obj[start:end])
+    step = text_rows(obj, end - start)
+    if end - start <= step:
+        return decode_str_array(np.asarray(obj[start:end]))
+    return np.concatenate(
+        [
+            decode_str_array(np.asarray(obj[lo : min(lo + step, end)]))
+            for lo in range(start, end, step)
+        ]
+    )
+
+
+def read_whole(obj: Any) -> np.ndarray:
+    """A whole dataset, as `read_block` reads its rows; a scalar as a 0-d
+    array."""
+    shape = tuple(getattr(obj, "shape", ()) or ())
+    if shape:
+        return read_block(obj, 0, shape[0])
+    value = np.asarray(obj[()])
+    return decode_str_array(value) if value.dtype.kind in TEXT_KINDS else value
 
 
 def element_len(obj: Any) -> int:
@@ -199,8 +303,9 @@ def categories_dataset(col: Any, parent_group: Any | None = None) -> Any:
 
 
 def read_categories(col: Any, parent_group: Any | None = None) -> np.ndarray:
-    """Read the category labels of a categorical column, modern or legacy."""
-    return np.asarray(decode_str_array(categories_dataset(col, parent_group)[...]), dtype=str)
+    """Read the category labels of a categorical column, modern or legacy,
+    as an object array of str: numeric categories as numpy writes them."""
+    return decode_str_array(read_whole(categories_dataset(col, parent_group))).reshape(-1)
 
 
 def is_ordered(col: Any, parent_group: Any | None = None) -> bool:
@@ -265,7 +370,7 @@ def read_masked_column(
 
     A True mask marks a missing entry, rendered as `na_repr`.
     """
-    values = col["values"][start:end]
+    values = read_block(col["values"], start, end)
     mask = np.asarray(col["mask"][start:end], dtype=bool)
     rendered = _format_values(values)
     return [na_repr if m else v for v, m in zip(rendered, mask)]
@@ -290,8 +395,7 @@ def read_str_chunk(
     if is_dataset(obj):
         if "categories" in obj.attrs:
             return read_categorical_column(obj, start, end, cache, parent_group)
-        chunk = obj[start:end]
-        arr = np.asarray(chunk)
+        arr = read_block(obj, start, end)
         if arr.ndim != 1:
             arr = arr.reshape(-1)
         return _format_values(arr)

@@ -156,8 +156,9 @@ def decode_text(values: np.ndarray) -> np.ndarray:
     """Strings as Cell Ranger means them: decoded, and the XML character
     references it writes for text outside ASCII turned back into text."""
     text = decode_str_array(values)
-    if text.size and (np.char.find(text, "&#") >= 0).any():
-        text = np.array([_REFERENCE.sub(_character, v) for v in text.tolist()], dtype=str)
+    flat = text.reshape(-1).tolist()
+    if any("&#" in v for v in flat):
+        text = np.array([_REFERENCE.sub(_character, v) for v in flat], dtype=object).reshape(text.shape)
     return text
 
 

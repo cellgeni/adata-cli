@@ -169,7 +169,10 @@ class TestDecodeStrArray:
         """Test decoding bytes array."""
         arr = np.array([b"hello", b"world"], dtype="S")
         result = decode_str_array(arr)
-        assert result.dtype.kind == "U"
+        # Python str objects, each its own length, not a `<U` array as wide
+        # as its longest value.
+        assert result.dtype == object
+        assert all(type(v) is str for v in result)
         assert list(result) == ["hello", "world"]
 
     def test_decode_object_array(self):

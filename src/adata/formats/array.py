@@ -70,15 +70,19 @@ def _count_missing(mask: Any, chunk_elements: int) -> int:
     )
 
 
+def _width(text: str) -> int:
+    """Characters a value takes in a `<U` array, which drops trailing NULs."""
+    return len(text.rstrip("\x00"))
+
+
 def _text_width(values: Any, chunk_elements: int) -> int:
     """The longest value, in characters: the width of the `<U` dtype."""
     if values.shape == ():
-        return len(decode_str_array(np.asarray(values[()])).item())
+        return _width(decode_str_array(np.asarray(values[()])).item())
     width = 0
     for start, end in _row_blocks(values.shape, chunk_elements):
         block = decode_str_array(np.asarray(values[start:end]))
-        if block.size:
-            width = max(width, int(np.char.str_len(block).max()))
+        width = max(width, max(map(_width, block.reshape(-1).tolist()), default=0))
     return width
 
 
