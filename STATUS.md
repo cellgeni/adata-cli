@@ -42,7 +42,9 @@ names, writes the sample categorical and updates aligned dataframe indexes
 without another matrix copy.
 
 - [x] Implement options, converter preflight and streamed frame transforms.
-- [ ] Complete oracle, cost and full-suite checks before review.
+- [x] Full unit suite: 4,925 passed, 9 skipped; coverage 96.50% on
+  Python 3.12.13. All 253 cost guards passed, including the sample-name
+  matrix-read and bounded categorical lookup guards.
 - [ ] Reconcile text bounds with B9 when that audit branch lands.
 
 ### 0.18 worker foundation
@@ -53,7 +55,8 @@ The 0.17 audit work continues independently.
 - [x] Command-scoped worker configuration, affinity/scheduler limits,
   ordered task queues and a shared byte allowance.
 - [x] Shared `--threads` / `ADATA_THREADS` options and documentation.
-- [ ] Worker and CLI checks, then the full unit and cost suites.
+- [x] Worker and CLI checks, full unit coverage (96.51%) and all 249
+  worker-base cost guards passed.
 - [ ] Parallel eligible HDF5 gzip writes, followed by the remaining 0.18
   workstreams in the approved plan; no version bump or release yet.
 
