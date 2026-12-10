@@ -248,6 +248,45 @@ def test_subset_output_opens_in_the_release_that_wrote_the_input(
     assert read_back(out, "str(a.obs['cell_type'].dtype)") == "category"
 
 
+def test_merge_missing_values_read_in_supported_anndata_releases(
+    store, tmp_path, fmt, release, read_back
+):
+    """Nullable numbers/bools read from 0.8; nullable strings from 0.11."""
+    from adata.core.keys import MatchCounts, RowMapping, row_key, sorted_records
+    from adata.core.merge import column_spool
+    from adata.elements import write as ew
+
+    text_supported = tuple(int(part) for part in release.label.split(".")) >= (0, 11)
+    columns = {"count": np.array([2**64 - 1, 7], dtype=np.uint64),
+               "flag": np.array([False, True])}
+    if text_supported:
+        columns["tag"] = np.array(["细胞", ""], dtype=object)
+    out = tmp_path / f"merge.{fmt}"
+    with open_store(tmp_path / "merge-template.h5ad", "w") as templates:
+        for name, values in columns.items():
+            if name == "tag":
+                ew.write_string_array(templates.root, name, values)
+            else:
+                ew.write_dense(templates.root, name, values)
+        with sorted_records([(row_key(0), row_key(1)), (row_key(2), row_key(0))], out) as records:
+            mapping = RowMapping(records, MatchCounts(3, 2, 2, 2))
+            with open_store(out, "w", zarr_format=2) as target:
+                obs = ew.write_dataframe_header(target.root, "obs", ["one", "missing", "two"], list(columns))
+                ew.write_dataframe_header(target.root, "var", ["gene"], [])
+                ew.write_dense(target.root, "X", np.zeros((3, 1), dtype=np.float32))
+                ew.ensure_anndata_skeleton(target.root)
+                for name, values in columns.items():
+                    with column_spool(templates.root[name], out) as spool:
+                        spool.add(values)
+                        spool.write(obs, name, mapping, chunk=1)
+    expression = "(str(a.obs['count'].dtype), a.obs['count'].isna().tolist(), int(a.obs['count'].iloc[2]), str(a.obs['flag'].dtype), a.obs['flag'].isna().tolist()"
+    expected = "('UInt64', [False, True, False], 18446744073709551615, 'boolean', [False, True, False]"
+    if text_supported:
+        expression += ", a.obs['tag'].isna().tolist(), a.obs['tag'].iloc[0], a.obs['tag'].iloc[2]"
+        expected += ", [False, True, False], '', '细胞'"
+    assert read_back(out, expression + ")") == expected + ")"
+
+
 def test_subset_preserves_raw_across_versions(store, tmp_path, fmt, read_back):
     names = tmp_path / "keep.txt"
     names.write_text("cell_0\ncell_2\n")

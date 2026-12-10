@@ -86,7 +86,13 @@ element faithfully).
   `csr_build.py` builds CSR from entries in any order through row-range buckets
   on disk; the transpose and every out-of-order reader use it. `scatter.py`
   does the same for the rows of a table that comes in another order than the
-  matrix beside it.
+  matrix beside it. `keys.py` sorts keys and row mappings on disk; `merge.py`
+  spools typed column blocks and writes them in source row order with typed
+  join gaps. Idle column spools hold no files or buffers. Their callers own
+  reader bounds, frame planning and the staged transaction. Integer/bool gaps
+  use nullable masks; string gaps use `nullable-string-array`, which requires
+  anndata 0.11 or newer. The merge command will use B9's merged reader
+  interfaces; inner joins wait for B11.
 - **`elements/spec.py`** is the single source of truth for `encoding-type` and
   `encoding-version`. `read.py` accepts every layout from anndata 0.7 on;
   `write.py` always writes the current one; `strings.py` reconciles how HDF5
