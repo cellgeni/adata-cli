@@ -167,8 +167,8 @@ def decode(values: Any) -> Any:
 def _version(attrs: Dict[str, Any]) -> str:
     """The loom spec's version, from the global attributes as
     `_global_attrs` reads them: spec 3's dataset before the root attribute,
-    and neither if it holds more than `scope.MAX_METADATA_BYTES`, which it
-    was read whole beyond."""
+    and the root attribute, if any, where the dataset holds more than
+    `scope.MAX_METADATA_BYTES`, which it was read whole beyond."""
     value = attrs.get("LOOM_SPEC_VERSION")
     # R's LoomExperiment writes it as a one-element array.
     values = np.asarray(decode(value), dtype=object).reshape(-1) if value is not None else []

@@ -224,13 +224,18 @@ def check_held_whole(datasets: Sequence[Any], where: str) -> None:
     )
 
 
+def rows_within(width: int, most: int) -> int:
+    """Rows `width` bytes wide that `TEXT_BYTES` holds, at most `most` and
+    one at least: the budget caps a block, and never grows one."""
+    return max(1, min(int(most), TEXT_BYTES // max(1, width)))
+
+
 def text_rows(obj: Any, rows: int) -> int:
     """Rows of `obj` to read at once, at most `rows` and one at least: as
     many as `TEXT_BYTES` holds at its stored width, if it is fixed-width
     text (`check_text_width` refuses a row wider than that)."""
     width = check_text_width(obj)
-    rows = max(1, int(rows))
-    return min(rows, max(1, TEXT_BYTES // width)) if width else rows
+    return rows_within(width, rows) if width else max(1, int(rows))
 
 
 def read_block(obj: Any, start: int, end: int) -> np.ndarray:

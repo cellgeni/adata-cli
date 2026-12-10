@@ -64,6 +64,7 @@ from adata.elements.read import (
     location,
     read_whole,
     resolve_index,
+    rows_within,
     text_rows,
 )
 from adata.elements.write import (
@@ -814,21 +815,31 @@ def _ascii(values: Sequence[str]) -> List[bytes]:
 
 
 def _create(parent: h5py.Group, name: str, n: int, dtype: Any) -> h5py.Dataset:
+    """A gzip'd 1-D dataset, in chunks of 65,536 values, or as many as
+    `TEXT_BYTES` holds: one value of 100,000 characters made a chunk of
+    6.5 GB, which HDF5 holds whole to compress, and refuses past 4 GiB."""
     kw: Dict[str, Any] = {}
     if n:
-        kw = {"chunks": (min(n, 1 << 16),), "compression": "gzip", "compression_opts": GZIP_LEVEL}
+        rows = rows_within(np.dtype(dtype).itemsize, min(n, 1 << 16))
+        kw = {"chunks": (rows,), "compression": "gzip", "compression_opts": GZIP_LEVEL}
     return parent.create_dataset(name, shape=(n,), dtype=dtype, **kw)
 
 
 def _write_fixed_strings(parent: h5py.Group, name: str, values: Sequence[str]) -> None:
-    """Fixed-width ASCII bytes, as Cell Ranger writes them.
+    """Fixed-width ASCII bytes, as Cell Ranger writes them, a block of rows
+    at a time (`rows_within`), not padded all at once to the longest value:
+    text written at a fixed width is as wide as its longest value in every
+    row.
 
     Not variable-length strings: PyTables, which CellBender reads these
     files with, does not support them.
     """
     encoded = _ascii(values)
-    data = np.array(encoded, dtype=f"S{max([1, *map(len, encoded)])}")
-    _create(parent, name, len(values), data.dtype)[...] = data
+    dtype = np.dtype(f"S{max([1, *map(len, encoded)])}")
+    dataset = _create(parent, name, len(encoded), dtype)
+    step = rows_within(dtype.itemsize, max(1, len(encoded)))
+    for lo in range(0, len(encoded), step):
+        dataset[lo : lo + step] = np.array(encoded[lo : lo + step], dtype=dtype)
 
 
 def _write_fixed_strings_streamed(
@@ -848,8 +859,11 @@ def _write_fixed_strings_streamed(
         n_text += len(text)
         width = max(width, *map(len, _ascii(block)))
     dataset = _create(parent, name, n, f"S{width}")
-    for lo in range(0, n, STRING_STEP):
-        hi = min(lo + STRING_STEP, n)
+    # Padded to the longest value: a block of 262,144 holding one name of
+    # 100,000 characters took 26 GB.
+    step = rows_within(width, STRING_STEP)
+    for lo in range(0, n, step):
+        hi = min(lo + step, n)
         block = read_str_chunk(column, lo, hi, cache, frame)
         dataset[lo:hi] = np.array(_ascii(block), dtype=f"S{width}")
     return n_text, example

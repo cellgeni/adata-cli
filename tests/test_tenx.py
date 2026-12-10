@@ -723,6 +723,46 @@ def test_export_writes_any_matrix_layout_as_cell_ranger_does(tmp_path, layout, c
     assert list(got.obs_names) == _barcodes()
 
 
+@pytest.mark.perf
+def test_export_writes_wide_names_a_byte_budget_at_a_time(tmp_path, monkeypatch):
+    """F219, found in review: the export writes text at a fixed width, as
+    wide as the longest value, and did so 262,144 rows a block and 65,536
+    a chunk, so one name of 100,000 characters among 5,000 cells made
+    `--to 10x-h5` take 1.09 GB, and a chunk past 4 GiB which HDF5 refuses.
+    Blocks and chunks hold at most `TEXT_BYTES`; the names read back as
+    anndata reads them from the source."""
+    from adata.elements import read as er
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 64 << 10)
+    n_cells, n_genes = 3000, 200
+    barcodes = [f"AAAC{i:06d}-1" for i in range(n_cells)]
+    barcodes[7] = "B" * 1000
+    genes = [f"G{i}" for i in range(n_genes)]
+    genes[3] = "N" * 1000
+    source = tmp_path / "in.h5ad"
+    ad.AnnData(
+        X=sparse.random(n_cells, n_genes, density=0.01, format="csr", random_state=0, dtype=np.float32),
+        obs=pd.DataFrame(index=barcodes),
+        var=pd.DataFrame({"gene_ids": genes, "feature_types": ["Gene Expression"] * n_genes}, index=genes),
+    ).write_h5ad(source)
+    out = tmp_path / "out.h5"
+    with count_io() as io:
+        _ok(source, "-o", out)
+    for name in ("/matrix/barcodes", "/matrix/features/name", "/matrix/features/id"):
+        assert 0 < io.written_by_name[name], name
+    assert io.largest_write <= 64 << 10, f"a write of {io.largest_write:,} bytes"
+    with h5py.File(out) as f:
+        for key in ("barcodes", "features/name"):
+            dataset = f["matrix"][key]
+            assert dataset.chunks[0] * dataset.dtype.itemsize <= 64 << 10, key
+        got = [v.decode() for v in f["matrix/barcodes"][...]]
+        names = [v.decode() for v in f["matrix/features/name"][...]]
+    expected = ad.read_h5ad(source)
+    assert got == list(expected.obs_names)
+    assert names == list(expected.var_names)
+
+
 def _ok_import(h5: Path, tmp_path: Path) -> Path:
     out = tmp_path / f"{h5.stem}.reread.h5ad"
     _ok(h5, "-o", out)
