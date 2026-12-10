@@ -49,6 +49,8 @@ fan-in accounts for long values. One column writes at a time through `RowWriter`
   283 focused checks passed. All 280 cost guards passed (1 skipped), including
   bounded memory, sequential scratch reads and one write per output unit.
   Twelve pinned-reader checks passed; anndata 0.7 was skipped as read-only.
+- [x] Full unit suite after B9 integration: 5,179 passed, 9 skipped;
+  96.45% coverage on Python 3.12.13.
 - [x] Integrate B9's completed audit merge (`52c2edd`).
 - [ ] Wire frame/clash planning and the CSV reader; extract the
   inner-join subset writer after B11. No merge CLI is exposed by this change.
