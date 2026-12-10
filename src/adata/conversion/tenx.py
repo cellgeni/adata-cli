@@ -55,11 +55,14 @@ from adata.core.recast import describe, sparsify, transpose_sparse_streaming
 from adata.core.subset import fan_out_sparse_matrix
 from adata.elements import spec
 from adata.elements.read import (
+    check_text_width,
     decode_str_array,
     element_len,
     read_str_all,
     read_str_chunk,
+    read_whole,
     resolve_index,
+    text_rows,
 )
 from adata.elements.write import (
     ensure_anndata_skeleton,
@@ -163,7 +166,29 @@ def decode_text(values: np.ndarray) -> np.ndarray:
 
 
 def _strings(dataset: Any) -> np.ndarray:
-    return decode_text(np.asarray(dataset[...]))
+    """A feature dataset's text, read a byte budget at a time (`read_whole`);
+    `_check_widths` has bounded what it holds."""
+    return decode_text(read_whole(dataset))
+
+
+def _check_widths(group: h5py.Group, version: int) -> None:
+    """Refuse text the reads below cannot bound, before any is read.
+
+    Cell Ranger stores text at a fixed width, which every value read costs
+    however short it is or however well the file compressed it: 40 feature
+    names stored 2,000,000 bytes wide took 491 MB from a 90 KB file. The
+    features are held whole, as var, so each feature dataset may hold no
+    more than `TEXT_BYTES` once read, as a loom's global attributes may
+    not; the barcodes are read a block at a time, so one may be no wider.
+    """
+    check_text_width(group["barcodes"])
+    if version == 3:
+        features = [item for item in group["features"].values() if isinstance(item, h5py.Dataset)]
+    else:
+        features = [group["genes"], group["gene_names"]]
+    for item in features:
+        shape = getattr(item, "shape", None) or ()
+        check_text_width(item, rows=shape[0] if shape else 1)
 
 
 @dataclass
@@ -214,6 +239,7 @@ def _read_matrix(handle: h5py.File, genome: Optional[str]) -> _Matrix:
         version = 2
 
     group = handle[name]
+    _check_widths(group, version)
     n_features, n_barcodes = (int(v) for v in np.asarray(group["shape"][...])[:2])
     problems = []
     if group["barcodes"].shape[0] != n_barcodes:
@@ -266,7 +292,7 @@ def _read_matrix(handle: h5py.File, genome: Optional[str]) -> _Matrix:
         for key, item in features.items():
             if key in _FEATURE_CORE or not isinstance(item, h5py.Dataset) or item.ndim != 1:
                 continue
-            values = np.asarray(item[...])
+            values = read_whole(item)
             columns[key] = values.astype(bool) if values.dtype.kind == "b" else decode_text(values)
             feature_keys.append(key)
         target_sets, skipped_sets = _target_sets(features, ids, n_features)
@@ -525,13 +551,12 @@ def _write_obs(group: h5py.Group, root: Any, filtered_barcodes: bool) -> None:
     """obs: the barcodes, streamed, and Space Ranger's `filtered_barcodes`."""
     barcodes = group["barcodes"]
     n = barcodes.shape[0]
+    # As many as `TEXT_BYTES` holds at the barcodes' stored width.
+    step = text_rows(barcodes, STRING_STEP)
     obs = write_obs_index(
         root,
         n,
-        (
-            _strings_slice(barcodes, lo, min(lo + STRING_STEP, n))
-            for lo in range(0, n, STRING_STEP)
-        ),
+        (_strings_slice(barcodes, lo, min(lo + step, n)) for lo in range(0, n, step)),
     )
 
     columns = []

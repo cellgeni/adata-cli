@@ -728,6 +728,99 @@ def test_baysor_names_genes_by_name(tmp_path):
     assert list(_read(out).var_names) == truth.gene_names
 
 
+def _wide_loom(path: Path, *, where: str, n: int, width: int, values=None) -> Path:
+    """A loom whose `note` attribute of genes (`row_attrs`) or cells
+    (`col_attrs`) is gzip'd text stored `width` bytes wide."""
+    n_genes, n_cells = (n, 5) if where == "row_attrs" else (4, n)
+    with h5py.File(path, "w") as f:
+        f.create_dataset("matrix", data=np.ones((n_genes, n_cells), dtype=np.float32))
+        f.create_group("row_attrs")["Gene"] = np.array([b"g%d" % i for i in range(n_genes)])
+        f.create_group("col_attrs")["CellID"] = np.array([b"c%d" % i for i in range(n_cells)])
+        f[where].create_dataset(
+            "note", shape=(n,), dtype=f"S{width}", data=values, compression="gzip",
+            chunks=(min(n, 64),),
+        )
+    return path
+
+
+def test_a_text_attribute_of_genes_holding_more_than_the_budget_is_refused(tmp_path):
+    """F218, as the audit built it: var holds the genes' attributes whole,
+    and each was read whole, so a gzip'd `S100000` one of 2,000 genes, a few
+    kilobytes on disk, took 195 MiB (and 26 GB a block on the cells' side).
+    One holding more than `TEXT_BYTES` once read is refused while planning,
+    before it is read or anything is written."""
+    from adata.elements.read import TEXT_BYTES
+    from tests.perf_counters import count_io
+
+    path = _wide_loom(tmp_path / "in.loom", where="row_attrs", n=2000, width=100_000)
+    assert path.stat().st_size < 1e6
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        result = _convert(path, "-o", out)
+    assert result.exit_code == 1
+    assert (
+        "row_attrs/note in in.loom would hold 200,000,000 bytes once read, 2,000 rows "
+        f"of text stored 100,000 bytes wide: more than the {TEXT_BYTES:,} bytes"
+    ) in _out(result)
+    assert "/row_attrs/note" not in io.largest_by_name, "refused before it was read"
+    assert not out.exists()
+
+    # Within the budget it reads, as h5py reads it.
+    small = _wide_loom(tmp_path / "small.loom", where="row_attrs", n=20, width=100_000,
+                       values=np.array([b"x" * i for i in range(20)], dtype="S100000"))
+    _ok(small, "-o", out)
+    assert _read(out).var["note"].astype(str).tolist() == ["x" * i for i in range(20)]
+
+
+@pytest.mark.perf
+def test_a_text_attribute_of_cells_is_read_a_byte_budget_at_a_time(tmp_path, monkeypatch):
+    """F218, the cells' side: a column attribute was read 262,144 rows a
+    block whatever its width, so a gzip'd `S100000` one cost 26 GB a block.
+    It is read as many rows at a time as `TEXT_BYTES` holds at its stored
+    width, and anndata reads back the values h5py reads from the loom."""
+    from adata.elements import read as er
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 64 << 10)
+    n, width = 3000, 1000
+    notes = np.array([b"note %d" % i for i in range(n)], dtype=f"S{width}")
+    path = _wide_loom(tmp_path / "in.loom", where="col_attrs", n=n, width=width, values=notes)
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        _ok(path, "-o", out)
+    assert 0 < io.largest_by_name["/col_attrs/note"] <= 64 << 10
+    with h5py.File(path, "r") as f:
+        expected = [v.decode() for v in f["col_attrs/note"][...]]
+    assert _read(out).obs["note"].astype(str).tolist() == expected
+
+    # One value wider than the budget cannot be read within it: refused.
+    monkeypatch.setattr(er, "TEXT_BYTES", width - 1)
+    result = _convert(path, "-o", tmp_path / "refused.h5ad")
+    assert result.exit_code == 1
+    assert f"col_attrs/note in in.loom stores text {width:,} bytes wide a row" in _out(result)
+    assert not (tmp_path / "refused.h5ad").exists()
+
+
+@pytest.mark.perf
+def test_a_two_dimensional_attribute_is_copied_a_slab_at_a_time(tmp_path, monkeypatch):
+    """F218, found beside it: a 2-D attribute (obsm, varm) was copied
+    262,144 rows a block however wide its rows, so its blocks grew with the
+    columns it declares. A block now holds at most `SLAB_BYTES`."""
+    from adata.conversion import loom
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(loom, "SLAB_BYTES", 8 << 10)
+    path = _wide_loom(tmp_path / "in.loom", where="col_attrs", n=500, width=8)
+    embedding = np.arange(500 * 40, dtype=np.float64).reshape(500, 40)
+    with h5py.File(path, "a") as f:
+        f["col_attrs"].create_dataset("embedding", data=embedding, chunks=(50, 40))
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        _ok(path, "-o", out)
+    assert 0 < io.largest_by_name["/col_attrs/embedding"] <= 8 << 10
+    assert np.array_equal(_read(out).obsm["embedding"], embedding)
+
+
 def test_the_loom_page_lists_every_attribute_names_are_looked_for_in():
     """F153: the page's flag table left out some of the attributes a loom's
     cells and genes are named from, so a file named by `barcodes` or
