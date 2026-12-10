@@ -57,7 +57,9 @@ from adata.formats.mtx import spaces
 from adata.formats.textio import TEXT_BLOCK_BYTES, iter_line_blocks, open_binary
 from adata.storage import (
     COMPRESSIONS,
+    RowWriter,
     create_dataset,
+    fit_chunks,
     is_zarr_group,
     open_store,
     with_compression,
@@ -77,7 +79,7 @@ DELIMITERS = {",": ",", "comma": ",", "tab": "\t", "\t": "\t", "\\t": "\t",
 #: (floats, their coordinates), so it is smaller than MTX's.
 BLOCK_BYTES = TEXT_BLOCK_BYTES >> 2
 
-#: Bytes of a dense X written per chunk of rows.
+#: Bytes of a dense X written at a time from a transposed file's CSR.
 DENSE_CHUNK_BYTES = 64 << 20
 
 #: Entries per bucket read when sorting a transposed file into rows.
@@ -570,11 +572,17 @@ def _write_names(root: Any, names: List[str]) -> Any:
 
 
 def _dense_target(parent: Any, name: str, detail: _Import) -> Any:
+    """X, dense, in chunks of whole rows, as many as `RowWriter` holds, so
+    that a writer given a block of text at a time writes each chunk once.
+    Chunks of up to 64 MiB of rows were written a block at a time, and each
+    was encoded once a block: five times X for a 3,000-square CSV (F224)."""
     n_rows, n_cols = detail.shape
-    rows = max(1, min(n_rows, DENSE_CHUNK_BYTES // max(1, n_cols * detail.dtype.itemsize)))
-    kw: dict = {"chunks": (rows, max(n_cols, 1))}
+    backend = "zarr" if is_zarr_group(parent) else "hdf5"
+    kw = fit_chunks(
+        {"chunks": (max(1, n_rows), max(1, n_cols))}, detail.shape, backend=backend,
+        itemsize=detail.dtype.itemsize,
+    )
     if detail.compression is not None:
-        backend = "zarr" if is_zarr_group(parent) else "hdf5"
         kw = with_compression(
             kw, detail.compression, shape=detail.shape, dtype=detail.dtype,
             backend=backend, zarr_format=detail.zarr_format,
@@ -588,10 +596,10 @@ def _rows(root: Any, reader: _Reader, detail: _Import) -> Iterator[List[str]]:
     """Cells as rows: each block's names, for obs, with X written as they go."""
     append: Callable[[int, np.ndarray], None]
     if detail.dense:
-        target = _dense_target(root, "X", detail)
+        writer = RowWriter(_dense_target(root, "X", detail))
 
         def append(lo: int, block: np.ndarray) -> None:
-            target[lo : lo + block.shape[0]] = block
+            writer.write(block)
     else:
         appender = CsrAppender(
             root, "X", shape=detail.shape, data_dtype=detail.dtype,
@@ -607,7 +615,9 @@ def _rows(root: Any, reader: _Reader, detail: _Import) -> Iterator[List[str]]:
         append(lo, values.astype(detail.dtype))
         yield names or [str(i) for i in range(lo, lo + values.shape[0])]
         lo += values.shape[0]
-    if not detail.dense:
+    if detail.dense:
+        writer.flush()
+    else:
         appender.finish()
 
 

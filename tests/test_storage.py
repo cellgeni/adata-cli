@@ -259,7 +259,8 @@ def test_an_empty_chunked_array_copies_between_every_backend_pair(
 @pytest.mark.parametrize("version", [2, 3])
 def test_compressed_zarr_stays_compressed_in_hdf5(temp_dir, version):
     """Zarr codecs cannot cross to HDF5, but leaving the copy uncompressed
-    made it several times the size of its source."""
+    made it several times the size of its source. Text is compressed as
+    the rest is (F226), and text that was not stays so."""
     src_path, dst_path = temp_dir / "src.zarr", temp_dir / "dst.h5ad"
     with open_store(src_path, "w", zarr_format=version) as store:
         packed = store.root.create_array("packed", shape=(1000,), chunks=(100,), dtype="f4")
@@ -269,6 +270,11 @@ def test_compressed_zarr_stays_compressed_in_hdf5(temp_dir, version):
             compressors=None,
         )
         ew.write_string_array(store.root, "text", ["a", "b"])
+        plain_text = store.root.create_array(
+            "plain_text", shape=(2,), chunks=(2,), dtype=str, compressors=None,
+        )
+        plain_text[:] = ["c", "d"]
+        ew.write_scalar(store.root, "word", "e")
 
     with open_store(src_path, "r") as src, open_store(dst_path, "w") as dst:
         copy_store_contents(src.root, dst.root)
@@ -276,8 +282,78 @@ def test_compressed_zarr_stays_compressed_in_hdf5(temp_dir, version):
     with open_store(dst_path, "r") as dst:
         assert dst.root["packed"].compression == "gzip"
         assert dst.root["plain"].compression is None, "an uncompressed source stays so"
-        assert dst.root["text"].compression is None, "strings are not compressed"
+        assert dst.root["text"].compression == "gzip", "text is compressed as anndata does"
+        assert dst.root["plain_text"].compression is None, "uncompressed text stays so"
+        assert dst.root["word"].compression is None, "a scalar cannot be"
         assert np.all(dst.root["packed"][...] == 1.0)
+        assert dst.root["text"].asstr()[...].tolist() == ["a", "b"]
+        assert dst.root["plain_text"].asstr()[...].tolist() == ["c", "d"]
+
+
+def _text_values(node):
+    """A text element's dataset of values: the element itself, or the
+    `values` of a `nullable-string-array`, as anndata 0.13 writes text
+    under pandas 3."""
+    return node if is_dataset(node) else node["values"]
+
+
+@pytest.mark.parametrize("fmt", ["zarr2", "zarr3"])
+def test_text_from_zarr_is_compressed_in_h5ad_as_anndata_compresses_it(temp_dir, fmt):
+    """F226: a Zarr store written to h5ad kept its text uncompressed, the
+    one kind of array the gzip given to compressed Zarr arrays skipped,
+    and `--compression gzip` skipped it too. HDF5 keeps a 16-byte pointer
+    into the file's heap for each value, so the obs index of 200,000
+    barcodes took 3.2 MB where anndata's `write_h5ad(compression="gzip")`
+    took 0.46, and the whole store was 32 to 44% larger than anndata's.
+    Text is now compressed as anndata compresses it, to about its size;
+    an h5ad copied without `--compression` keeps its text as it is."""
+    import h5py
+    from typer.testing import CliRunner
+
+    from adata.cli import app
+    from tests.perf_fixtures import write_anndata
+
+    ad = pytest.importorskip("anndata")
+    n = 20_000
+    obj = ad.AnnData(X=np.zeros((n, 1), dtype="float32"))
+    obj.obs_names = [f"AAACCTGAGAAACCAT-{i}" for i in range(n)]
+    obj.obs["note"] = [f"cell note {i}" for i in range(n)]  # distinct: stays text
+    source = write_anndata(obj, temp_dir / "in.zarr", fmt)
+    reference = temp_dir / "anndata.h5ad"
+    obj.write_h5ad(reference, compression="gzip")
+    plain = temp_dir / "plain.h5ad"
+    obj.write_h5ad(plain)
+
+    runner = CliRunner()
+    outputs = {
+        "zarr": (source, temp_dir / "out.h5ad", []),
+        "--compression": (plain, temp_dir / "gzip.h5ad", ["--compression", "gzip"]),
+        "h5ad": (plain, temp_dir / "copy.h5ad", []),
+    }
+    for src, out, extra in outputs.values():
+        result = runner.invoke(app, ["convert", str(src), "-o", str(out), *extra])
+        assert result.exit_code == 0, _cli_out(result)
+
+    with h5py.File(reference) as theirs:
+        for label, (_, out, _) in outputs.items():
+            with h5py.File(out) as ours:
+                for key in ("obs/_index", "obs/note"):
+                    mine, ref = _text_values(ours[key]), _text_values(theirs[key])
+                    if label == "h5ad":
+                        assert mine.compression is None, "an uncompressed h5ad stays so"
+                    else:
+                        assert mine.compression == ref.compression == "gzip", (label, key)
+            back = ad.read_h5ad(out)
+            assert back.obs_names.tolist() == obj.obs_names.tolist()
+            assert back.obs["note"].tolist() == obj.obs["note"].tolist()
+    # The heap holds the text itself, compressed by neither: the pointers
+    # are what differ, and uncompressed they made the store 43% larger.
+    expected = reference.stat().st_size
+    for label in ("zarr", "--compression"):
+        size = outputs[label][1].stat().st_size
+        assert size <= 1.05 * expected, (
+            f"{label}: {size:,} bytes against anndata's {expected:,} with gzip"
+        )
 
 
 def test_copy_tree_can_exclude_members(new_store):

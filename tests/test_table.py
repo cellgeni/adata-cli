@@ -342,3 +342,187 @@ def test_a_quoted_newline_does_not_pass_for_two_numbers(tmp_path):
     assert scan.dtype_of(scan.columns[0]) == "str"
     assert pd.read_csv(path)["a"].tolist() == ["1\n2", "3", "4"]
     assert _read_back(tmp_path, scan)["a"].tolist() == ["1\n2", "3", "4"]
+
+
+def _open_store(path: Path, fmt: str, mode: str = "w"):
+    """A store of the backend `fmt` names, at `path`."""
+    from adata.storage import open_store
+
+    return open_store(path, mode, zarr_format=None if fmt == "h5ad" else int(fmt[-1]))
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
+@pytest.mark.parametrize("subset", [False, True], ids=["all-rows", "some-rows"])
+def test_a_table_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt, subset):
+    """F225: `write_table` wrote each block of rows, a megabyte of text,
+    straight into arrays in zarr's own chunks, so each chunk was encoded
+    once a block: `import dataframe` of 400,000 rows into Zarr v3 encoded
+    the index 17 times over and the numbers 3 times, and the codes
+    `drop_unused` rewrites for a subset of rows (Parse) were rewritten a
+    block at a time too. Every array goes through `RowWriter` now, in
+    chunks cut to what it holds, each chunk encoded once a pass. An h5ad's
+    columns stay contiguous, as anndata writes them."""
+    import adata.storage as storage
+    from tests.perf_counters import arrays_in, count_io, encoded_once
+
+    # Units of a few hundred rows, blocks of about ten: many blocks a unit.
+    monkeypatch.setattr(storage, "WRITE_UNIT_BYTES", 4 << 10)
+    n = 2_000
+    rows = ["id,count,frac,label,note"] + [
+        f"c{i},{i * 7},{i / 8},{'c' if i == 1 else 'ab'[i % 2]},note {i}" for i in range(n)
+    ]
+    path = _write(tmp_path, "\n".join(rows) + "\n")
+    scan = scan_table(path, index="id")
+    picked = np.arange(0, n, 2) if subset else None  # leaves only "a": drop_unused
+    store = tmp_path / ("t.h5ad" if fmt == "h5ad" else "t.zarr")
+    with _open_store(store, fmt) as out, count_io() as io:
+        write_table(out.root, "obs", scan, rows=picked, block_bytes=256)
+
+    with _open_store(store, fmt, "r") as out:
+        group = out.root
+        written = dict(arrays_in(group["obs"]))
+        for key, array in written.items():
+            if key.endswith("categories"):
+                continue  # written whole, not a block at a time
+            name = next(k for k in io.encoded_by_name if k.strip("/") == f"obs/{key}")
+            once = encoded_once(array)
+            if fmt == "h5ad":
+                assert once is None, f"{key} is chunked: an h5ad's columns stay contiguous"
+                continue
+            # Codes a subset leaves categories unused in are written twice:
+            # once as read, once remapped by `drop_unused`.
+            passes = 2 if subset and key == "label/codes" else 1
+            assert io.encoded_by_name[name] == passes * once, (
+                f"obs/{key} encoded {io.encoded_by_name[name] / once:.1f} times its units"
+            )
+        assert written["_index"].shape == (len(picked) if subset else n,)
+        expected = _expected(path, rows=None if picked is None else picked.tolist())
+        if fmt != "h5ad":
+            # anndata reads a Zarr `string-array` as objects, an h5ad's as str.
+            expected = expected.astype(
+                {c: object for c in expected.columns if isinstance(expected[c].dtype, pd.StringDtype)}
+            )
+        _same(read_elem(group["obs"]), expected)
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("fmt", ["zarr2", "zarr3"])
+@pytest.mark.parametrize("repeats", [False, True], ids=["strings", "categorical"])
+def test_a_text_column_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt, repeats):
+    """F225: `write_text_column`, which the loom import writes its text
+    attributes with, wrote each block straight into zarr's own chunks too,
+    each chunk encoded once a block. It writes through `RowWriter` now."""
+    import zarr
+
+    import adata.storage as storage
+    from adata.formats.table import write_text_column
+    from tests.perf_counters import count_io, encoded_once
+
+    monkeypatch.setattr(storage, "WRITE_UNIT_BYTES", 4 << 10)
+    n = 2_000
+    values = [f"t{i % 3}" if repeats else f"text {i}" for i in range(n)]
+    store = tmp_path / "t.zarr"
+    with _open_store(store, fmt) as out, count_io() as io:
+        write_text_column(out.root, "attr", n, lambda: (values[lo : lo + 37] for lo in range(0, n, 37)))
+    root = zarr.open_group(str(store), mode="r")
+    key = "attr/codes" if repeats else "attr"
+    name = next(k for k in io.encoded_by_name if k.strip("/") == key)
+    assert io.encoded_by_name[name] == encoded_once(root[key]), (
+        f"{key} encoded {io.encoded_by_name[name] / encoded_once(root[key]):.1f} times its units"
+    )
+    got = read_elem(root["attr"])
+    assert list(np.asarray(got, dtype=object)) == values
+
+
+@pytest.mark.parametrize("change,message", [
+    ("grow", r"t.csv changed while it was read: more than 4 rows."),
+    ("shrink", r"t.csv changed while it was read: 3 rows, not 4."),
+])
+def test_a_table_that_changed_after_its_scan_is_refused(tmp_path, change, message):
+    """A file that grew after its scan was written past the end of its
+    arrays, and failed with h5py's or zarr's own error; it is refused with
+    the file's name, as one that shrank already was."""
+    path = _write(tmp_path, CSV)
+    scan = scan_table(path, index="id")
+    lines = CSV.splitlines()
+    path.write_text("\n".join(lines + ["c5,7,1,True,a,x five,5,"] if change == "grow" else lines[:-1]) + "\n")
+    with h5py.File(tmp_path / "t.h5", "w") as f, pytest.raises(ValueError, match=message):
+        write_table(f, "obs", scan)
+
+
+@pytest.mark.parametrize("given,message", [
+    (5, r"Column 'attr' has more than 4 values."),
+    (3, r"Column 'attr' has 3 values, not 4."),
+])
+def test_a_text_column_of_another_length_is_refused(tmp_path, given, message):
+    from adata.formats.table import write_text_column
+
+    values = [f"v{i}" for i in range(given)]
+    with h5py.File(tmp_path / "t.h5", "w") as f, pytest.raises(ValueError, match=message):
+        write_text_column(f, "attr", 4, lambda: (values[lo : lo + 2] for lo in range(0, given, 2)))
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("fmt", ["zarr2", "zarr3"])
+def test_a_wide_table_holds_one_budget_across_its_columns(tmp_path, monkeypatch, fmt):
+    """From B10's review of F225's fix: each column's writer held a whole
+    unit of its own, up to 8 MiB, with a text value reckoned at 64 bytes
+    whatever its width, so a Zarr table held up to 8 MiB a column: 40
+    columns of 150,000 distinct values took 624 MB. The writers share
+    `WRITE_BUFFER_BYTES` now, as `split`'s outputs do, a text value
+    reckoned at its measured width, so a table forty columns wide holds
+    no more than one four columns wide."""
+    import adata.storage as storage
+    from tests.perf_counters import count_allocations
+
+    monkeypatch.setattr(storage, "WRITE_BUFFER_BYTES", 1 << 20)
+    n = 5_000
+
+    def measure(width: int) -> int:
+        header = "id," + ",".join(f"t{j}" for j in range(width))
+        lines = [header] + [
+            f"c{i}," + ",".join(f"{j:02d}-{i:06d}-" + "x" * 50 for j in range(width))
+            for i in range(n)
+        ]
+        path = _write(tmp_path, "\n".join(lines) + "\n", name=f"w{width}.csv")
+        scan = scan_table(path, index="id")
+        store = tmp_path / f"w{width}.zarr"
+        with _open_store(store, fmt) as out, count_allocations() as peak:
+            write_table(out.root, "obs", scan, block_bytes=64 << 10)
+        with _open_store(store, fmt, "r") as out:
+            got = read_elem(out.root["obs"])
+        assert got.index.tolist() == [f"c{i}" for i in range(n)]
+        assert got[f"t{width - 1}"].tolist()[-1] == f"{width - 1:02d}-{n - 1:06d}-" + "x" * 50
+        return peak[0]
+
+    narrow, wide = measure(4), measure(40)
+    # Whole columns, 5,000 values of 60 characters, would be 0.4 MB each.
+    assert wide - narrow < 6 << 20, (
+        f"40 columns took {(wide - narrow) / 2**20:.1f} MiB more than 4: each holds a unit of its own"
+    )
+
+
+@pytest.mark.perf
+def test_a_table_s_codes_are_cut_to_the_writers_share(tmp_path, monkeypatch):
+    """`create_categorical` leaves a categorical's codes in zarr's own
+    chunks, which a writer given a share of the table's budget may not
+    hold, and then writes them a block at a time, each chunk once a
+    block. They are cut to the share where they hold more (B10's review)."""
+    import adata.storage as storage
+    from tests.perf_counters import count_io, encoded_once
+
+    monkeypatch.setattr(storage, "WRITE_BUFFER_BYTES", 3 << 10)  # 1 KiB each, of 3 writers
+    n = 4_000
+    rows = ["id,label,count"] + [f"c{i},{'abc'[i % 3]},{i}" for i in range(n)]
+    path = _write(tmp_path, "\n".join(rows) + "\n")
+    scan = scan_table(path, index="id")
+    store = tmp_path / "t.zarr"
+    with _open_store(store, "zarr3") as out, count_io() as io:
+        write_table(out.root, "obs", scan, block_bytes=256)
+    with _open_store(store, "zarr3", "r") as out:
+        codes = out.root["obs"]["label"]["codes"]
+        assert codes.chunks[0] * codes.dtype.itemsize <= 1 << 10, codes.chunks
+        name = next(k for k in io.encoded_by_name if k.strip("/") == "obs/label/codes")
+        assert io.encoded_by_name[name] == encoded_once(codes)
+        _same(read_elem(out.root["obs"]), _expected(path).astype({"count": "int64"}))

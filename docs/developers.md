@@ -194,7 +194,10 @@ before changing anything that writes:
 - **A streamed output is written through `storage.RowWriter`**, flushed after
   the last block. A write to part of a Zarr shard rewrites the whole shard,
   and Zarr keeps no chunk cache, so a `--chunk` block written straight into
-  the array costs a whole unit a block.
+  the array costs a whole unit a block. A converter creates an array it
+  fills a block at a time with `formats/table.create_rows` (zarr's own
+  chunks, cut to what `RowWriter` holds), and gives it text in the array's
+  own dtype (`as_stored`).
 - **Memory is set by `--chunk`.** Loading a whole matrix or column is a
   regression unless it is behind an explicit `--in-memory`. `--chunk` is
   defined once in `cli.py` (`_chunk_option`, with `min=1`); reuse it.

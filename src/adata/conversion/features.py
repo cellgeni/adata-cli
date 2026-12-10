@@ -40,7 +40,8 @@ from adata.elements.write import (
     write_dense,
     write_string_array,
 )
-from adata.storage import create_dataset, is_dataset, is_group, is_zarr_group, open_store
+from adata.formats.table import as_stored, create_rows
+from adata.storage import RowWriter, is_dataset, is_group, is_zarr_group, open_store
 from adata.util.names import (
     count_duplicates,
     make_index_unique,
@@ -272,6 +273,10 @@ def write_index_frame(
 ) -> Any:
     """A `dataframe` holding only its index, written a block at a time.
 
+    The index goes through `RowWriter`, each chunk once: barcodes written
+    262,144 at a time straight into zarr's own chunks, which they do not
+    line up with, encoded the index four times over (F227).
+
     Returns the group, for the caller to add columns to; `noun` names the
     index in the refusal when the blocks give more or fewer than `n`.
     """
@@ -280,15 +285,15 @@ def write_index_frame(
     frame.attrs["_index"] = "_index"
 
     backend = "zarr" if is_zarr_group(parent) else "hdf5"
-    index = create_dataset(frame, "_index", shape=(n,), dtype=string_dtype_for(backend))
-    written = 0
+    index = create_rows(frame, "_index", (n,), string_dtype_for(backend))
+    writer = RowWriter(index)
     for block in blocks:
-        if written + len(block) > n:
+        if writer.rows + len(block) > n:
             raise ValueError(f"There are more than {n:,} {noun}.")
-        index[written : written + len(block)] = np.asarray(block, dtype=object)
-        written += len(block)
-    if written != n:
-        raise ValueError(f"There are {written:,} {noun}, not {n:,}.")
+        writer.write(as_stored(block, index))
+    writer.flush()
+    if writer.rows != n:
+        raise ValueError(f"There are {writer.rows:,} {noun}, not {n:,}.")
     spec.set_encoding(index, spec.STRING_ARRAY)
     return frame
 
