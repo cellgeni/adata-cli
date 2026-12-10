@@ -32,6 +32,20 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 bounded keys (#169 and set-index)
+
+Work is isolated on `codex/0.18-keys`. Keys are sorted in byte-bounded runs,
+with their boundaries on disk and fixed fan-in merges. Source/table row
+mappings and name uniqueness remain on disk too. Composite identifiers use
+length-prefixed UTF-8 fields; missing source keys remain distinct from empty
+strings. Repeated source keys support many-to-one matching, while duplicate
+table keys are refused even if unused.
+
+- [x] Implement sorting, membership, uniqueness and source-ordered mappings.
+- [x] 34 key tests passed, including pandas/anndata oracles, failure
+  cleanup and memory/file-count guards; 576 docs checks passed.
+- [ ] Integrate audited CSV readers after B9; inner joins follow B11.
+
 ### 0.18 worker foundation
 
 Work is isolated on `codex/0.18-workers`, based on `214c623` (B10 merged).
