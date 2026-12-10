@@ -88,11 +88,13 @@ element faithfully).
   does the same for the rows of a table that comes in another order than the
   matrix beside it. `keys.py` sorts keys and row mappings on disk; `merge.py`
   spools typed column blocks and writes them in source row order with typed
-  join gaps. Idle column spools hold no files or buffers. Their callers own
-  reader bounds, frame planning and the staged transaction. Integer/bool gaps
+  join gaps. Idle column spools hold no files or buffers. `join.py` plans
+  dataframe left merges and reads lexical source keys; `formats/merge.py`
+  spools table keys in the common CSV scanner's first pass and feeds typed
+  column spools in its second. `commands/merge.py` owns the staging lock,
+  scratch space checks and copy. Integer/bool gaps
   use nullable masks; string gaps use `nullable-string-array`, which requires
-  anndata 0.11 or newer. The merge command will use B9's merged reader
-  interfaces; inner joins wait for B11.
+  anndata 0.11 or newer. Inner joins wait for B11's subset writer.
 - **`elements/spec.py`** is the single source of truth for `encoding-type` and
   `encoding-version`. `read.py` accepts every layout from anndata 0.7 on;
   `write.py` always writes the current one; `strings.py` reconciles how HDF5

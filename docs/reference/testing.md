@@ -67,6 +67,7 @@ before PyPI has it.
 | `test_keys.py` | External key sorting, composite identifiers, many-to-one matches and name uniqueness against pandas/anndata; scratch cleanup and bounded memory |
 | `test_set_index.py` | Promoting columns, old-name retention, duplicate suffixes, aligned indexes, legacy frames and staged failures across all backends; bounded key reads and no extra matrix pass |
 | `test_merge.py` | Source-ordered column spools against pandas/anndata, typed missing values, cross-backend layout, staging failures and memory/read/write cost guards |
+| `test_merge_dataframe.py` | CSV left merges against pandas/anndata, composite lexical keys, clash policies, frame scope, atomic failures, two-pass reads and bounded memory |
 | `test_workers.py` | Worker limits, ordered results, a shared byte budget, failure cleanup and command-scoped configuration |
 | `test_staging.py` | `util/staging.py` on its own: write beside and rename into place, several outputs together, a failed swap put back by renaming whatever else fails, leftovers refused rather than deleted (scratch named after its output among them), and a dead run's lock taken over by one run at a time |
 | `test_write_safety.py` | Every way a command used to destroy or corrupt a store while reporting success, or leave a half-written one: outputs that alias the input, failed selections, `--inplace`, failed closes, a full disk and the estimates that guard it, two runs on one output, SIGTERM, and the scratch a SIGKILL leaves |

@@ -230,6 +230,28 @@ def write_dataframe(
     _check_unchanged(table)
     validate_dimensions(root, obj, (scan.n_rows,), console)
 
+    configure_columns(table, console, auto_categorical=auto_categorical)
+
+    parts = obj.split("/")
+    parent = root
+    for part in parts[:-1]:
+        parent = parent[part] if part in parent else write_mapping(parent, part)
+    if parts[-1] in parent:
+        del parent[parts[-1]]
+    write_table(parent, parts[-1], scan)
+    _check_unchanged(table)
+
+    n_categorical = sum(scan.dtype_of(c) == "category" for c in scan.columns)
+    detail = f" ({n_categorical} categorical)" if n_categorical else ""
+    console.print(
+        f"[green]Imported[/] {scan.n_rows} rows x {len(scan.columns)} columns "
+        f"into '{literal(obj)}'{detail}"
+    )
+
+
+def configure_columns(table: ScannedTable, console: Console, *, auto_categorical: bool) -> None:
+    """Apply the common CSV typing flags before a replacement or merge."""
+    scan, forced = table.scan, table.forced
     for column in scan.columns:
         kind = scan.dtype_of(column)
         if column.name in forced:
@@ -248,19 +270,3 @@ def write_dataframe(
                 scan.overrides[column.name] = "category"
         elif kind == "category" and not auto_categorical:
             scan.overrides[column.name] = "str"
-
-    parts = obj.split("/")
-    parent = root
-    for part in parts[:-1]:
-        parent = parent[part] if part in parent else write_mapping(parent, part)
-    if parts[-1] in parent:
-        del parent[parts[-1]]
-    write_table(parent, parts[-1], scan)
-    _check_unchanged(table)
-
-    n_categorical = sum(scan.dtype_of(c) == "category" for c in scan.columns)
-    detail = f" ({n_categorical} categorical)" if n_categorical else ""
-    console.print(
-        f"[green]Imported[/] {scan.n_rows} rows x {len(scan.columns)} columns "
-        f"into '{literal(obj)}'{detail}"
-    )

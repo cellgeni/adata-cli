@@ -21,6 +21,42 @@ ad = pytest.importorskip("anndata")
 pd = pytest.importorskip("pandas")
 from anndata.io import read_elem  # noqa: E402
 
+
+def test_scan_callbacks_keep_composite_key_lexemes_in_the_first_pass(tmp_path):
+    path = tmp_path / "keys.csv"
+    path.write_text('barcode,sample,value\n007,NA,1\n,sα,2\n"a,b",sα,3\n', encoding="utf-8")
+    observed = []
+
+    def rows(header, block):
+        assert header == ["barcode", "sample", "value"]
+        observed.extend(tuple(row[:2]) for row in block)
+
+    scan = scan_table(path, index="barcode", exclude=("sample",), on_rows=rows, block_bytes=20)
+    assert observed == [("007", "NA"), ("", "sα"), ("a,b", "sα")]
+    assert [column.name for column in scan.columns] == ["value"]
+    assert scan.dtype_of(scan.columns[0]) == "int64"
+    assert scan.n_rows == 3
+
+
+def test_scan_checks_row_width_before_calling_a_composite_key_consumer(tmp_path):
+    path = tmp_path / "keys.csv"
+    path.write_text("id,sample,value\na,s,1\nb,s\n")
+
+    def rows(*args):
+        pytest.fail("an invalid block reached the key consumer")
+
+    with pytest.raises(ValueError, match="2 fields"):
+        scan_table(path, on_rows=rows)
+
+
+def test_scan_can_exclude_every_column_from_value_typing(tmp_path):
+    path = tmp_path / "keys.csv"
+    path.write_text("id,sample\na,s\nb,s\nc,t\n")
+    seen = []
+    scan = scan_table(path, exclude=("sample",), on_rows=lambda header, rows: seen.extend(rows), block_bytes=8)
+    assert scan.columns == [] and scan.n_rows == 3
+    assert seen == [["a", "s"], ["b", "s"], ["c", "t"]]
+
 CSV = """id,count,score,flag,label,note,gappy,empty
 c1,3,0.5,True,a,x one,1,
 c2,4,1.5,False,b,"x, two",,

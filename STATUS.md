@@ -32,6 +32,26 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 dataframe left merge (#169)
+
+Work is isolated on `codex/0.18-merge`, combining set-index's frame helpers
+and the column writer. `import dataframe --merge` attaches CSV columns by
+one or more lexical keys, retaining source rows, order and indexes. Table
+keys must be unique, including unused rows; repeated source keys are valid.
+Name clashes require `--suffix` or `--replace`. The ordinary whole-frame
+replacement mode is unchanged. Inner joins wait for B11.
+
+- [x] Integrate B9's bounded CSV scanner with key spooling in its first
+  pass and typed column spools in its second, under one staging transaction.
+- [x] Check pandas/anndata results across HDF5 and both Zarr formats,
+  nested/aligned/MuData frames, clash policies, gaps and interrupted writes.
+  All five merge cost guards passed, including source and unused-table
+  growth and the two-pass contract.
+- [x] Full combined unit run: 5,626 passed, 9 skipped, 96.40% coverage.
+  All 163 feature tests passed after the final unsigned-category-code
+  check, which prevents an invalid code wrapping to a missing key.
+- [ ] Complete full combined cost-guard validation.
+
 ### 0.18 set-index
 
 Work is isolated on `codex/0.18-set-index`, combining the sample frame

@@ -726,9 +726,15 @@ adata import image     data.h5ad uns/spatial/hires tissue.png --inplace
 | `--output`, `-o` | all | Output path; required unless `--inplace` |
 | `--inplace` | all | Replace the source; the new store is written beside it first |
 | `--no-space-check` | all | Write even if the disk looks too small |
-| `--index-column`, `-i` | `dataframe` | Column that becomes the index; the first by default |
+| `--index-column`, `-i` | `dataframe` | Column that becomes the index; with `--merge`, comma-separated table key columns; the first by default |
 | `--categorical` | `dataframe` | Comma separated columns to read as text and make categoricals |
 | `--auto-categorical / --no-auto-categorical` | `dataframe` | Make text columns that repeat a value categoricals (default on) |
+| `--merge` | `dataframe` | Attach columns to an existing frame by key, preserving its rows and index |
+| `--on` | `dataframe --merge` | Comma-separated source key columns; defaults to the frame's index |
+| `--how` | `dataframe --merge` | Join type: currently `left` (default); inner joins follow separately |
+| `--suffix` | `dataframe --merge` | Suffix only clashing incoming column names |
+| `--replace` | `dataframe --merge` | Replace clashing data columns, including missing values for unmatched rows; exclusive with `--suffix` |
+| `--chunk` | `dataframe --merge` | Rows per key/output block (default 4096), also capped by byte allowances |
 | `--chunk`, `-C` | `array` | Elements a block (below) |
 
 Dimensions are validated against the existing obs/var where the path implies
@@ -806,6 +812,37 @@ header, a header that repeats a name, a column with no name (as pandas
 writes an unnamed index) or named `_index` besides the index, and a
 `--categorical` name the file does not have are refused before the store is
 copied.
+
+With `dataframe --merge`, the existing frame keeps its index and row order.
+`--on` selects source key columns (the index by default); `--index-column`
+selects the corresponding table columns (the first by default). Both accept
+comma-separated composite keys with the same number of fields. Table keys
+are not imported as value columns. Keys compare as text without numeric
+coercion: `007`, `7`, an empty string and `NA` are distinct identifiers.
+Missing source keys are unmatched. Duplicate table keys are refused even
+when unused; repeated source keys may look up the same unique table row.
+
+Clashing columns are refused by default. `--suffix` renames only clashing
+incoming columns; `--replace` replaces whole data columns in their original
+positions, with new columns appended in table order. An unmatched row in a
+replaced column gets a missing value. Integer/bool gaps use nullable masks,
+categorical gaps use code -1, and floats use NaN. Plain string gaps use
+`nullable-string-array`, which requires anndata 0.11 or newer. A zero-match
+left merge is valid and reports a warning. The summary counts matched and
+unmatched source rows and unused table rows.
+
+The two CSV passes share the usual typing rules. Keys, row mappings and
+column reorderings use named disk scratch under the output's staging lock.
+`--chunk` caps key/output row blocks; byte limits also apply. Oversized key
+records or individual text values are refused with their byte allowance.
+The initial merge implementation supports `--how left`; inner joins follow
+separately.
+
+```bash
+adata import dataframe data.h5ad obs metadata.csv -o joined.h5ad --merge -i barcode
+adata import dataframe data.h5ad obs metadata.csv --inplace --merge --on sample,barcode -i sample_id,cell_id --suffix _meta
+adata import dataframe data.h5ad var genes.csv -o joined.h5ad --merge --replace
+```
 
 For `dict`: an object becomes a mapping, and an array a typed array where its
 values share a type: strings, booleans, whole numbers (int64, or uint64 past
