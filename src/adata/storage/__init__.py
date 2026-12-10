@@ -1249,12 +1249,15 @@ def dataset_create_kwargs(
         and is_zarr_array(src)
         and chunks is not None
         and tuple(getattr(src, "shape", ())) != ()
-        and not _is_string_src(src)
         and _zarr_is_compressed(src)
     ):
         # Zarr codecs have no HDF5 equivalent, but compression itself does.
         # Without this a compressed Zarr store came out of every command
-        # uncompressed, several times its size.
+        # uncompressed, several times its size. Text too, as anndata's
+        # `write_h5ad(compression="gzip")` compresses it: HDF5 keeps each
+        # value's 16-byte pointer into the file's heap in the chunks, and
+        # left out, the pointers of 200,000 barcodes took 3.2 MB where
+        # anndata's took 0.46 (F226).
         kw["compression"] = "gzip"
         kw["compression_opts"] = GZIP_LEVEL
     if target_backend == "zarr" and is_zarr_array(src):
@@ -1662,9 +1665,13 @@ def with_compression(
 ) -> dict:
     """Replace the compression in creation kwargs `kw` with `choice`.
 
-    HDF5 strings and scalars are left uncompressed whatever is asked: a
-    variable-length string compresses only its heap pointers, and a scalar
-    cannot be chunked at all.
+    An HDF5 scalar is left uncompressed whatever is asked: it cannot be
+    chunked at all. Text is compressed as anndata's `write_h5ad` compresses
+    it: HDF5 compresses the pointer each variable-length value keeps into
+    the file's heap, 16 bytes a value, and not the heap itself. Left out,
+    `--compression gzip` kept the pointers of 200,000 barcodes at 3.2 MB,
+    where anndata's gzip takes 0.46 (F226). `dtype` is the dataset's, which
+    no choice now depends on.
     """
     if choice not in COMPRESSIONS[backend]:
         raise ValueError(
@@ -1679,9 +1686,7 @@ def with_compression(
         kw["compressors"] = _zarr_compressors(choice, zarr_format)
         return kw
 
-    from adata.elements.strings import is_string_dtype
-
-    if choice == "none" or tuple(shape) == () or is_string_dtype(dtype):
+    if choice == "none" or tuple(shape) == ():
         return kw
     kw["compression"] = choice
     if choice == "gzip":
