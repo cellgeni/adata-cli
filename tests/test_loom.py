@@ -843,6 +843,40 @@ def test_the_spec_version_is_read_within_the_global_attributes_bound(tmp_path, m
     assert np.array_equal(_read(out).X.toarray(), truth.counts)
 
 
+def test_records_and_chunks_past_the_budget_are_refused_or_left_out(tmp_path):
+    """F218, found in review: a compound attribute's text fields were never
+    measured, so one of 3 cells with a field stored 200,000,000 bytes wide
+    (a 6 KB file) converted at 492 MB; and a read unpacks whole chunks, so
+    a global attribute in chunks larger than itself was read past its bound.
+    The record is refused before anything is written, naming it and the
+    limit; the global attribute is left out with the others' warning."""
+    from adata.elements.read import TEXT_BYTES
+    from tests.perf_counters import count_io
+
+    truth = write_loom(tmp_path / "in.loom")
+    with h5py.File(truth.path, "a") as f:
+        f["attrs"].create_dataset(
+            "notes", data=np.array([b"x"], dtype="S1000"), chunks=(100_000,), maxshape=(None,),
+            compression="gzip",
+        )
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        result = _ok(truth.path, "-o", out)
+    assert "Not read: global attributes notes" in _out(result)
+    assert "/attrs/notes" not in io.largest_by_name
+    assert np.array_equal(_read(out).X.toarray(), truth.counts)
+
+    with h5py.File(truth.path, "a") as f:
+        table = np.zeros(30, dtype=[("x", "f8"), ("note", "S200000000")])
+        f["col_attrs"].create_dataset("tbl", data=table, compression="gzip", chunks=(1,))
+    result = _convert(truth.path, "-o", tmp_path / "refused.h5ad")
+    assert result.exit_code == 1
+    assert (
+        f"col_attrs/tbl in in.loom stores 200,000,008 bytes a row, more than the {TEXT_BYTES:,}"
+    ) in _out(result)
+    assert not (tmp_path / "refused.h5ad").exists()
+
+
 def test_the_loom_page_lists_every_attribute_names_are_looked_for_in():
     """F153: the page's flag table left out some of the attributes a loom's
     cells and genes are named from, so a file named by `barcodes` or

@@ -30,7 +30,8 @@ stores at a fixed width (bytes of one declared length, as Cell Ranger and
 loompy write it) costs that width for every value read, however short the
 value or well the file compressed it: it is read as many rows at a time as
 64 MiB (67,108,864 bytes) holds at its width, and a dataset stored wider
-than that a row is refused, naming it and its file.
+than that a row, or in chunks holding more (a read unpacks a whole chunk,
+whose shape the file chooses), is refused, naming it and its file.
 
 Run `adata <command> --help` for the authoritative flag list. Each format
 `convert` reads or writes has its own page under [Formats](formats/index.md).

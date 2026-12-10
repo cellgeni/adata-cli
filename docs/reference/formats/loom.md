@@ -77,7 +77,11 @@ so a gene's text attribute that would hold more than 64 MiB once read, its
 width times the genes, is refused, as a global attribute holding more is not
 read; both are refused before anything is written, naming the attribute.
 A 2-D attribute (obsm, varm) is copied as many rows at a time as 64 MiB
-holds.
+holds, and a compound one as many records. One wider than 64 MiB a row
+(a record's text fields are stored at a fixed width too), or any
+attribute stored in chunks holding more, is refused, since a read unpacks
+whole chunks; a global attribute in such chunks is not read, with a
+warning, as one holding more is not.
 
 The matrix is read a slab of cells at a time, a whole number of the file's
 chunks along the cells (loompy writes 64 x 64 chunks), so each chunk is

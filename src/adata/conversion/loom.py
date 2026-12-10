@@ -71,7 +71,10 @@ from adata.core.csr_build import CsrAppender, count_keys, scratch_group, write_r
 from adata.core.recast import Matrix, describe, transpose_sparse_streaming
 from adata.elements import spec
 from adata.elements.read import (
+    check_chunks,
+    check_row_width,
     check_text_width,
+    chunk_bytes,
     dataframe_columns,
     element_len,
     read_str_chunk,
@@ -191,13 +194,15 @@ def _field_readable(dtype: np.dtype) -> bool:
 
 
 def _axis(group: Any, n: int, what: str, *, whole: bool = False) -> _Axis:
-    """Sort one axis's attributes by where they go, refusing a text column
-    the reads cannot bound before anything is written.
+    """Sort one axis's attributes by where they go, refusing one the reads
+    cannot bound before anything is written.
 
     Text is stored at a fixed width, and costs that width for every value
     read, however short the value or compressed the dataset: a column wider
     than `TEXT_BYTES` a value is refused, and with `whole` (the genes', which
-    var holds whole) one holding more than `TEXT_BYTES` once read.
+    var holds whole) one holding more than `TEXT_BYTES` once read. So is a
+    record or matrix wider than that a row, or any attribute stored in
+    chunks that hold more, since a read unpacks whole chunks.
     """
     axis = _Axis(n)
     for name, ds in group.items():
@@ -216,12 +221,17 @@ def _axis(group: Any, n: int, what: str, *, whole: bool = False) -> _Axis:
                 f"matrix has {n:,} {'cells' if what == 'Column' else 'genes'}."
             )
         if compound:
+            # Its text fields too are stored at a fixed width.
+            check_row_width(ds)
             axis.tables[name] = list(ds.dtype.names)
         elif ds.ndim == 1 or (ds.ndim == 2 and ds.shape[1] == 1):
             if ds.dtype.kind in "SU":
                 check_text_width(ds, rows=n if whole else None)
+            else:
+                check_chunks(ds)
             axis.columns.append(name)
         elif ds.ndim == 2 and ds.dtype.kind in "biuf":
+            check_row_width(ds)
             axis.matrices.append(name)
         else:
             axis.skipped.append(name)
@@ -519,8 +529,9 @@ def _global_attrs(handle: h5py.File, skipped: Optional[List[str]] = None) -> Dic
 
     A dataset is read only if it holds at most `scope.MAX_METADATA_BYTES`
     once read: one compressed, or never written, can hold far more than
-    the file does. (A root attribute cannot be compressed.) Those that
-    hold more are left out, their names added to `skipped`.
+    the file does. So may its chunks, which a read unpacks whole and the
+    file sizes as it likes. (A root attribute cannot be compressed.) Those
+    that hold more are left out, their names added to `skipped`.
     """
     found: Dict[str, Any] = {key: value for key, value in handle.attrs.items()}
     attrs = handle.get("attrs")
@@ -528,7 +539,7 @@ def _global_attrs(handle: h5py.File, skipped: Optional[List[str]] = None) -> Dic
         for key, ds in attrs.items():
             if not isinstance(ds, h5py.Dataset):
                 continue
-            if ds.size * ds.dtype.itemsize > scope.MAX_METADATA_BYTES:
+            if max(ds.size * ds.dtype.itemsize, chunk_bytes(ds)) > scope.MAX_METADATA_BYTES:
                 if skipped is not None:
                     skipped.append(key)
                 continue

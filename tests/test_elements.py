@@ -467,6 +467,31 @@ def test_a_block_of_text_costs_its_values_not_its_longest_one(tmp_path):
 
 
 @pytest.mark.perf
+def test_text_stored_in_chunks_past_the_budget_is_refused_unread(new_store, monkeypatch):
+    """F218, F219, found in review: a read unpacks whole chunks, whose
+    shape the file chooses and can make larger than the dataset itself,
+    so reading three rows of text chunked 5,000 to a chunk at 100,000 bytes
+    a value took 544 MB however few rows were asked for. Text stored in
+    chunks holding more than `TEXT_BYTES` is refused before it is read."""
+    from adata.elements import read as er
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 4096)
+    stored = np.array([b"a", b"b", b"c"], dtype="S100")
+    path, opener = new_store()
+    with opener("a") as root:
+        uns = root["uns"]
+        if hasattr(uns, "create_array"):
+            uns.create_array("fixed", shape=(3,), dtype="S100", chunks=(1000,))[:] = stored
+        else:
+            uns.create_dataset("fixed", data=stored, chunks=(1000,), maxshape=(None,), compression="gzip")
+    with opener("r") as root, count_io() as io:
+        with pytest.raises(ValueError, match=r"uns/fixed in \S+ is stored in chunks of 100,000 bytes, more than the 4,096 bytes"):
+            read_str_chunk(root["uns"]["fixed"], 0, 1)
+    assert not io.read_bytes, "refused before it was read"
+
+
+@pytest.mark.perf
 @pytest.mark.parametrize("dtype", ["S100", "U25"])
 def test_fixed_width_text_is_read_a_byte_budget_at_a_time(new_store, monkeypatch, dtype):
     """F218, F219, in the store reader they share with every command: text
@@ -483,7 +508,7 @@ def test_fixed_width_text_is_read_a_byte_budget_at_a_time(new_store, monkeypatch
     with opener("a") as root:
         uns = root["uns"]
         if hasattr(uns, "create_array"):  # zarr; adata's own writers write text variable-length
-            uns.create_array("fixed", shape=stored.shape, dtype=stored.dtype)[:] = stored
+            uns.create_array("fixed", shape=stored.shape, dtype=stored.dtype, chunks=(20,))[:] = stored
         elif dtype[0] == "U":
             pytest.skip("HDF5 has no fixed-width unicode")
         else:

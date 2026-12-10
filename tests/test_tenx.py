@@ -465,6 +465,35 @@ def test_barcodes_are_read_a_byte_budget_at_a_time(tmp_path, monkeypatch):
     assert not (tmp_path / "refused.h5ad").exists()
 
 
+def test_barcodes_stored_in_chunks_past_the_budget_are_refused(tmp_path):
+    """F219, found in review: a read unpacks whole chunks, and the file
+    chooses their shape, larger than the dataset if it likes, so three
+    barcodes stored 100,000 bytes wide in gzip'd chunks of 5,000 (a 507 KB
+    file) made convert take 593 MB. They are refused before they are read,
+    naming the dataset and the limit."""
+    from adata.elements.read import TEXT_BYTES
+    from tests.perf_counters import count_io
+
+    path = write_10x_h5(tmp_path / "chunked.h5", _counts(n_cells=3), barcodes=["A", "B", "C"],
+                        ids=IDS, names=NAMES, types=TYPES)
+    with h5py.File(path, "a") as f:
+        del f["matrix/barcodes"]
+        f["matrix"].create_dataset(
+            "barcodes", data=np.array([b"A", b"B", b"C"], dtype="S100000"), chunks=(5000,),
+            maxshape=(None,), compression="gzip",
+        )
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        result = _convert(path, "-o", out)
+    assert result.exit_code == 1
+    assert (
+        "matrix/barcodes in chunked.h5 is stored in chunks of 500,000,000 bytes, more than "
+        f"the {TEXT_BYTES:,} bytes adata reads at once"
+    ) in _out(result)
+    assert "/matrix/barcodes" not in io.largest_by_name
+    assert not out.exists()
+
+
 def test_a_feature_type_absent_from_the_genome_is_refused(tmp_path):
     """F101: --genome G with --feature-type T, where T exists but not in G,
     wrote an output of no features at all."""

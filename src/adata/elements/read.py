@@ -86,8 +86,11 @@ def location(obj: Any) -> str:
     file = getattr(obj, "file", None)  # h5py
     if file is not None:
         filename = getattr(file, "filename", None)
-    else:  # zarr
-        filename = getattr(getattr(getattr(obj, "store_path", None), "store", None), "root", None)
+    else:  # zarr, its store perhaps wrapped (a WrapperStore keeps it as `_store`)
+        store = getattr(getattr(obj, "store_path", None), "store", None)
+        while store is not None and not hasattr(store, "root") and hasattr(store, "_store"):
+            store = store._store
+        filename = getattr(store, "root", None)
     return f"{name} in {Path(str(filename)).name}" if filename else name
 
 
@@ -102,9 +105,49 @@ def text_width(obj: Any) -> int:
     return dtype.itemsize * int(np.prod(shape[1:], dtype=np.int64))
 
 
+def chunk_bytes(obj: Any) -> int:
+    """Bytes one of a dataset's chunks holds: what a read of any row of it
+    unpacks, since a compressed chunk is decompressed whole, whatever the
+    read takes of it. 0 for a dataset stored whole. The chunk's shape is
+    the file's to say: it can be larger than the dataset."""
+    chunks = getattr(obj, "chunks", None)
+    if not chunks:
+        return 0
+    return np.dtype(obj.dtype).itemsize * int(np.prod(chunks, dtype=np.int64))
+
+
+def check_chunks(obj: Any) -> None:
+    """Refuse a dataset whose chunks hold more than `TEXT_BYTES`: no read
+    of it, however few rows, holds less."""
+    size = chunk_bytes(obj)
+    if size > TEXT_BYTES:
+        raise ValueError(
+            f"{location(obj)} is stored in chunks of {size:,} bytes, more than the "
+            f"{TEXT_BYTES:,} bytes adata reads at once: a read of any row of it "
+            "unpacks a whole chunk."
+        )
+
+
+def check_row_width(obj: Any) -> int:
+    """Refuse a dataset of any dtype one row of which, or one chunk of
+    which, holds more than `TEXT_BYTES`, so that no block read of it need;
+    return the row's width. For records holding text, and matrices, which
+    are read a whole number of rows at a time."""
+    shape = tuple(getattr(obj, "shape", ()) or ())
+    width = np.dtype(obj.dtype).itemsize * int(np.prod(shape[1:], dtype=np.int64))
+    if width > TEXT_BYTES:
+        raise ValueError(
+            f"{location(obj)} stores {width:,} bytes a row, more than the "
+            f"{TEXT_BYTES:,} bytes adata reads at once."
+        )
+    check_chunks(obj)
+    return width
+
+
 def check_text_width(obj: Any, *, rows: Optional[int] = None) -> int:
-    """Refuse a fixed-width text dataset one row of which, or `rows` rows of
-    which, hold more than `TEXT_BYTES`; return its row's width.
+    """Refuse a fixed-width text dataset one row of which, one chunk of
+    which (`check_chunks`), or `rows` rows of which hold more than
+    `TEXT_BYTES`; return its row's width.
 
     `rows` is for text held whole (pass the dataset's length): what it holds
     once read is its declared width times its rows, however little the file
@@ -116,6 +159,8 @@ def check_text_width(obj: Any, *, rows: Optional[int] = None) -> int:
             f"{location(obj)} stores text {width:,} bytes wide a row, more than "
             f"the {TEXT_BYTES:,} bytes of text adata reads at once."
         )
+    if width:
+        check_chunks(obj)
     if rows is not None and width * rows > TEXT_BYTES:
         raise ValueError(
             f"{location(obj)} would hold {width * rows:,} bytes once read, "
