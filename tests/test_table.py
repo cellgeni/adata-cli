@@ -471,3 +471,68 @@ def test_a_text_column_of_another_length_is_refused(tmp_path, given, message):
     values = [f"v{i}" for i in range(given)]
     with h5py.File(tmp_path / "t.h5", "w") as f, pytest.raises(ValueError, match=message):
         write_text_column(f, "attr", 4, lambda: (values[lo : lo + 2] for lo in range(0, given, 2)))
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("fmt", ["zarr2", "zarr3"])
+def test_a_wide_table_holds_one_budget_across_its_columns(tmp_path, monkeypatch, fmt):
+    """From B10's review of F225's fix: each column's writer held a whole
+    unit of its own, up to 8 MiB, with a text value reckoned at 64 bytes
+    whatever its width, so a Zarr table held up to 8 MiB a column: 40
+    columns of 150,000 distinct values took 624 MB. The writers share
+    `WRITE_BUFFER_BYTES` now, as `split`'s outputs do, a text value
+    reckoned at its measured width, so a table forty columns wide holds
+    no more than one four columns wide."""
+    import adata.storage as storage
+    from tests.perf_counters import count_allocations
+
+    monkeypatch.setattr(storage, "WRITE_BUFFER_BYTES", 1 << 20)
+    n = 5_000
+
+    def measure(width: int) -> int:
+        header = "id," + ",".join(f"t{j}" for j in range(width))
+        lines = [header] + [
+            f"c{i}," + ",".join(f"{j:02d}-{i:06d}-" + "x" * 50 for j in range(width))
+            for i in range(n)
+        ]
+        path = _write(tmp_path, "\n".join(lines) + "\n", name=f"w{width}.csv")
+        scan = scan_table(path, index="id")
+        store = tmp_path / f"w{width}.zarr"
+        with _open_store(store, fmt) as out, count_allocations() as peak:
+            write_table(out.root, "obs", scan, block_bytes=64 << 10)
+        with _open_store(store, fmt, "r") as out:
+            got = read_elem(out.root["obs"])
+        assert got.index.tolist() == [f"c{i}" for i in range(n)]
+        assert got[f"t{width - 1}"].tolist()[-1] == f"{width - 1:02d}-{n - 1:06d}-" + "x" * 50
+        return peak[0]
+
+    narrow, wide = measure(4), measure(40)
+    # Whole columns, 5,000 values of 60 characters, would be 0.4 MB each.
+    assert wide - narrow < 6 << 20, (
+        f"40 columns took {(wide - narrow) / 2**20:.1f} MiB more than 4: each holds a unit of its own"
+    )
+
+
+@pytest.mark.perf
+def test_a_table_s_codes_are_cut_to_the_writers_share(tmp_path, monkeypatch):
+    """`create_categorical` leaves a categorical's codes in zarr's own
+    chunks, which a writer given a share of the table's budget may not
+    hold, and then writes them a block at a time, each chunk once a
+    block. They are cut to the share where they hold more (B10's review)."""
+    import adata.storage as storage
+    from tests.perf_counters import count_io, encoded_once
+
+    monkeypatch.setattr(storage, "WRITE_BUFFER_BYTES", 3 << 10)  # 1 KiB each, of 3 writers
+    n = 4_000
+    rows = ["id,label,count"] + [f"c{i},{'abc'[i % 3]},{i}" for i in range(n)]
+    path = _write(tmp_path, "\n".join(rows) + "\n")
+    scan = scan_table(path, index="id")
+    store = tmp_path / "t.zarr"
+    with _open_store(store, "zarr3") as out, count_io() as io:
+        write_table(out.root, "obs", scan, block_bytes=256)
+    with _open_store(store, "zarr3", "r") as out:
+        codes = out.root["obs"]["label"]["codes"]
+        assert codes.chunks[0] * codes.dtype.itemsize <= 1 << 10, codes.chunks
+        name = next(k for k in io.encoded_by_name if k.strip("/") == "obs/label/codes")
+        assert io.encoded_by_name[name] == encoded_once(codes)
+        _same(read_elem(out.root["obs"]), _expected(path).astype({"count": "int64"}))
