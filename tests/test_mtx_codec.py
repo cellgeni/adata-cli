@@ -523,8 +523,8 @@ def test_the_file_is_read_twice_and_no_more(tmp_path, monkeypatch, order):
     read = {"bytes": 0}
     original = mtx_module.iter_line_blocks
 
-    def counting(fh, block_bytes=mtx_module.TEXT_BLOCK_BYTES):
-        for block in original(fh, block_bytes):
+    def counting(fh, block_bytes=mtx_module.TEXT_BLOCK_BYTES, max_line=None):
+        for block in original(fh, block_bytes, max_line):
             read["bytes"] += len(block)
             yield block
 
@@ -584,3 +584,134 @@ def test_the_formatter_covers_every_int64_and_uint64():
     unsigned = np.array([u64.max, 2**63, 0, 7], dtype=np.uint64)
     expected = "".join(f"{a} {b}\n" for a, b in zip(signed.tolist(), unsigned.tolist()))
     assert format_int_rows([signed, unsigned]) == expected.encode()
+
+
+# ---------------------------------------------------------------------------
+# found in the audit: sizes the file names
+
+
+def _gzip_with_line(path: Path, head: bytes, length: int, tail: bytes) -> Path:
+    """`head`, a run of `length` bytes of "a", then `tail`, gzip'd a mebibyte
+    at a time: a line that inflates far beyond the file."""
+    chunk = b"a" * (1 << 20)
+    with gzip.open(path, "wb", compresslevel=1) as fh:
+        fh.write(head)
+        for _ in range(length >> 20):
+            fh.write(chunk)
+        fh.write(b"a" * (length % (1 << 20)))
+        fh.write(tail)
+    return path
+
+
+@pytest.mark.perf
+def test_a_header_line_longer_than_a_block_is_refused_before_it_is_held(tmp_path):
+    """F221, as the audit built it: every comment line of a header was kept,
+    each read whole, through gzip with no cap, so a 153 KB matrix.mtx.gz
+    whose one comment inflates to 150 MB made `import sparse` add 823 MB,
+    reading it twice. A line longer than `MAX_LINE_BYTES` is refused by its
+    number, having held at most that, and the store is not written."""
+    from adata.formats.textio import MAX_LINE_BYTES
+    from tests.perf_counters import count_allocations
+
+    source = _gzip_with_line(
+        tmp_path / "m.mtx.gz", b"%%MatrixMarket matrix coordinate integer general\n%",
+        150 << 20, b"\n2 2 1\n1 1 3\n",
+    )
+    assert source.stat().st_size < 1e6
+    store = _store(tmp_path / "s.h5ad", 2, 2)
+    out = tmp_path / "out.h5ad"
+    with count_allocations() as peak:
+        result = runner.invoke(
+            app, ["import", "sparse", str(store), "X", str(source), "-o", str(out)]
+        )
+    assert result.exit_code == 1
+    assert f"m.mtx.gz, line 2: longer than the {MAX_LINE_BYTES:,} bytes adata reads of one line" in _out(result)
+    assert not out.exists()
+    assert peak[0] < 4 * MAX_LINE_BYTES, f"held {peak[0] / 1e6:.0f} MB"
+
+
+def test_only_the_metadata_comment_is_kept_and_only_while_it_is_short(tmp_path, monkeypatch):
+    """F221: every comment of a header was kept, though only Cell Ranger's
+    `%metadata_json` is ever read. It alone is kept now, while it is at most
+    `METADATA_BYTES` long; the matrix reads as scipy reads it either way."""
+    import json
+
+    from adata.formats import mtx
+
+    meta = '{"software_version": "cellranger-7.1.0", "format_version": 2}'
+    comments = "".join(f"% comment {i}\n" for i in range(1000))
+    path = tmp_path / "m.mtx"
+    path.write_text(
+        "%%MatrixMarket matrix coordinate integer general\n"
+        f"{comments}%metadata_json: {meta}\n% after\n2 2 2\n1 1 3\n2 2 4\n"
+    )
+    header = read_header(path)
+    assert json.loads(header.metadata) == json.loads(meta)
+    assert header.metadata_dropped == 0
+    assert "% comment" not in repr(header) and "% after" not in repr(header)
+
+    monkeypatch.setattr(mtx, "METADATA_BYTES", 16)
+    header = read_header(path)
+    assert header.metadata is None
+    assert header.metadata_dropped == len(f"%metadata_json: {meta}\n")
+    rows, cols, values = (np.concatenate(a) for a in zip(*iter_entries(header)))
+    got = sparse.coo_matrix((values, (rows, cols)), shape=(2, 2)).toarray()
+    assert np.array_equal(got, mmread(path).toarray())
+
+
+@pytest.mark.parametrize("where", ["header", "entries"])
+def test_a_line_past_the_cap_is_refused_by_its_number(tmp_path, monkeypatch, where):
+    """F221: a line was held whole however long, in the header (by
+    `readline`) and among the entries (gathered across blocks); either is
+    refused past `MAX_LINE_BYTES`, by its number."""
+    from adata.formats import mtx
+
+    monkeypatch.setattr(mtx, "MAX_LINE_BYTES", 64)
+    long = "%" + " " * 100 if where == "header" else "1 1 3" + " " * 100
+    path = tmp_path / "m.mtx"
+    path.write_text(
+        f"%%MatrixMarket matrix coordinate integer general\n"
+        + (f"{long}\n2 2 1\n1 1 3\n" if where == "header" else f"2 2 2\n2 2 4\n{long}\n")
+    )
+    with pytest.raises(ValueError, match=f"m.mtx, line {2 if where == 'header' else 4}: longer than the 64 bytes"):
+        list(iter_entries(read_header(path), block_bytes=16))
+
+
+@pytest.mark.parametrize(
+    "size,gz,message",
+    [
+        ("-1 2 1", False, "gives a size below 0 or above"),
+        ("2 -3 1", False, "gives a size below 0 or above"),
+        ("2 2 -1", False, "gives a size below 0 or above"),
+        (f"{2**63} 2 1", False, f"above {2**63 - 1:,}"),
+        # One entry line of six bytes past the header: room for one.
+        ("2 2 1000", False, "gives 1,000 entries, more than the 1 its 64 bytes can hold"),
+        ("2 2 1000000", True, "inflating 1,032 times at most"),
+    ],
+)
+def test_a_size_line_no_file_could_hold_is_refused_with_the_header(tmp_path, size, gz, message):
+    """F222: the size line was taken as given, and the first pass allocated
+    by it before reading an entry: a negative size failed in numpy ("negative
+    dimensions are not allowed"). A size below 0 or past int64, or more
+    entries than the file's bytes can hold (four an entry at least, and
+    gzip inflates a byte 1,032 times at most), is refused with the header."""
+    text = f"%%MatrixMarket matrix coordinate integer general\n{size}\n1 1 3\n"
+    path = tmp_path / ("m.mtx.gz" if gz else "m.mtx")
+    path.write_bytes(gzip.compress(text.encode()) if gz else text.encode())
+    with pytest.raises(ValueError, match=re.escape(message)):
+        read_header(path)
+
+
+def test_rows_past_the_entries_and_the_stores_axes_are_refused():
+    """F222: under a path with no axis to match (uns), nothing bounded the
+    rows a size line claims, and the first pass and the matrix built keep a
+    count per row: a 62-byte file claiming 25,000,000 rows took 705 MB, and
+    10**15 rows failed allocating 7.11 PiB. Rows may be as many as the file's
+    entries, or as the store's largest axis."""
+    from adata.formats.mtx import MtxHeader, check_rows
+
+    header = MtxHeader(Path("bomb.mtx"), "integer", 25_000_000, 1, 0)
+    with pytest.raises(ValueError, match=r"bomb.mtx: its size line gives 25,000,000 rows for 0 entries.*at most 5 here"):
+        check_rows(header, (5, 3))
+    check_rows(MtxHeader(Path("m.mtx"), "integer", 5, 1, 0), (5, 3))  # the store's axis
+    check_rows(MtxHeader(Path("m.mtx"), "integer", 9, 1, 9), (5, 3))  # its own entries

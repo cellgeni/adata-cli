@@ -313,6 +313,60 @@ def test_cell_ranger_metadata_is_kept_and_written_back(tmp_path, counts):
     assert '"software_version": "cellranger-7.1.0"' in header[1]
 
 
+def test_a_metadata_comment_too_long_to_keep_is_left_out_with_a_warning(tmp_path, counts):
+    """F221: the `%metadata_json` comment, the one comment kept, was kept
+    however long, and its values written into uns one by one. One longer
+    than `METADATA_BYTES` is left out, and the matrix still imports."""
+    from adata.formats.mtx import METADATA_BYTES
+
+    values = {f"key{i}": i for i in range(10_000)}
+    comment = "%metadata_json: " + __import__("json").dumps(values)
+    assert len(comment) > METADATA_BYTES
+    folder = write_10x_mtx(
+        tmp_path / "in", counts, barcodes=_barcodes(), ids=IDS, names=NAMES,
+        types=TYPES, comments=[comment],
+    )
+    out = tmp_path / "out.h5ad"
+    result = _ok(folder, "-o", out)
+    assert (
+        f"Not kept: matrix.mtx.gz's %metadata_json comment, {len(comment) + 1:,} bytes "
+        f"long, more than the {METADATA_BYTES:,} adata keeps of it."
+    ) in _out(result)
+    got = _read(out)
+    assert "attrs" not in got.uns["cellranger"]
+    assert np.array_equal(got.X.toarray(), counts)
+
+
+@pytest.mark.perf
+def test_features_are_counted_before_they_are_held(tmp_path, counts):
+    """F221: features.tsv was read whole, split into lines and fields, and
+    only then counted against the matrix, so a features.tsv.gz of a few
+    hundred kilobytes inflating to 100 MB was held several times over before
+    it was refused. It is counted a block at a time, and refused unheld."""
+    from tests.perf_counters import count_allocations
+
+    folder = write_10x_mtx(
+        tmp_path / "in", counts, barcodes=_barcodes(), ids=IDS, names=NAMES, types=TYPES
+    )
+    extra = b"x\ty\tGene Expression\n" * (1 << 16)
+    with gzip.open(folder / "features.tsv.gz", "wb", compresslevel=1) as fh:
+        for row in zip(IDS, NAMES, TYPES):
+            fh.write(("\t".join(row) + "\n").encode())
+        for _ in range(80):
+            fh.write(extra)
+    assert (folder / "features.tsv.gz").stat().st_size < 1e6
+    out = tmp_path / "out.h5ad"
+    with count_allocations() as peak:
+        result = _convert(folder, "-o", out)
+    assert result.exit_code == 1
+    assert (
+        f"features.tsv.gz lists {len(IDS) + 80 * (1 << 16):,} features, but the matrix has "
+        f"{len(IDS)} rows"
+    ) in _out(result)
+    assert not out.exists()
+    assert peak[0] < 160e6, f"held {peak[0] / 1e6:.0f} MB"
+
+
 # ---------------------------------------------------------------------------
 # refusals: nothing may be left behind
 

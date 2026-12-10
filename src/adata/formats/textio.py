@@ -25,6 +25,29 @@ GZIP_MAGIC = b"\x1f\x8b"
 #: Bytes of text handled at once: about a million MTX lines.
 TEXT_BLOCK_BYTES = 1 << 24
 
+#: The longest line the readers of Matrix Market folders take, its newline
+#: included: a block. No line of an MTX, features or barcodes file comes
+#: near it, and a longer one, which gzip inflates from a few kilobytes,
+#: would be held whole. Tables whose lines hold a cell's every value
+#: (`convert text`, CSV) are read without this cap.
+MAX_LINE_BYTES = TEXT_BLOCK_BYTES
+
+
+class LineTooLong(ValueError):
+    """A line longer than its reader takes; `line_too_long` says where."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"a line is longer than {limit:,} bytes")
+        self.limit = limit
+
+
+def line_too_long(path: Path, line: int, limit: int) -> ValueError:
+    """The refusal of line `line` of `path`, longer than `limit` bytes."""
+    return ValueError(
+        f"{Path(path).name}, line {line:,}: longer than the {limit:,} bytes "
+        "adata reads of one line."
+    )
+
 
 def is_gzip(path: Path) -> bool:
     with open(path, "rb") as fh:
@@ -60,15 +83,20 @@ def create_binary(path: Path, *, gzipped: bool, level: int = 4) -> Iterator[Bina
 
 
 def iter_line_blocks(
-    fh: BinaryIO, block_bytes: int = TEXT_BLOCK_BYTES
+    fh: BinaryIO, block_bytes: int = TEXT_BLOCK_BYTES, max_line: Optional[int] = None
 ) -> Iterator[bytes]:
     """Blocks of whole lines, each ending in a newline but perhaps the last.
 
     A line longer than a block is gathered in pieces and joined once: adding
     each read to the bytes before it copied them all again, which for a
     header naming a million cells read a block at a time was quadratic.
+    With `max_line`, a line gathered past that many bytes, its newline
+    included, raises `LineTooLong` before more of it is held. A line inside
+    one block is never longer than the block, which is the cap in effect
+    for a smaller `max_line`.
     """
     carry: List[bytes] = []
+    carried = 0
     while True:
         chunk = fh.read(block_bytes)
         if not chunk:
@@ -76,11 +104,19 @@ def iter_line_blocks(
         cut = chunk.rfind(b"\n")
         if cut < 0:
             carry.append(chunk)
+            carried += len(chunk)
+            if max_line is not None and carried > max_line:
+                raise LineTooLong(max_line)
             continue
+        if max_line is not None and carry and carried + chunk.find(b"\n") + 1 > max_line:
+            raise LineTooLong(max_line)
         carry.append(chunk[: cut + 1])
         yield b"".join(carry)
         carry = [chunk[cut + 1 :]] if cut + 1 < len(chunk) else []
+        carried = len(carry[0]) if carry else 0
     if carry:
+        if max_line is not None and carried > max_line:
+            raise LineTooLong(max_line)
         yield b"".join(carry)
 
 
@@ -92,9 +128,15 @@ def _lines(block: bytes) -> List[bytes]:
 
 
 def count_lines(
-    path: Path, block_bytes: int = TEXT_BLOCK_BYTES, *, first_field: bool = False
+    path: Path,
+    block_bytes: int = TEXT_BLOCK_BYTES,
+    *,
+    first_field: bool = False,
+    max_line: int = MAX_LINE_BYTES,
 ) -> int:
-    """Lines in a file, not counting blank ones at its end.
+    """Lines in a file, not counting blank ones at its end, a block at a
+    time: a file is counted before it is held, and a line longer than
+    `max_line` bytes is refused.
 
     With `first_field`, each line's first field is checked as
     `iter_first_column` will read it: one that opens with a double quote
@@ -105,20 +147,38 @@ def count_lines(
     trailing_blank = 0
     number = 0
     with open_binary(path) as fh:
-        for block in iter_line_blocks(fh, block_bytes):
-            quoted = first_field and b'"' in block
-            for line in _lines(block):
-                number += 1
-                if line.strip():
-                    total += trailing_blank + 1
-                    trailing_blank = 0
-                    if quoted and line.startswith(b'"'):
-                        try:
-                            split_fields(line, 1)
-                        except _Unclosed:
-                            raise _unclosed(path, number) from None
-                else:
-                    trailing_blank += 1
+        try:
+            for block in iter_line_blocks(fh, block_bytes, max_line):
+                if not (first_field and b'"' in block):
+                    # Counted without a Python object per line, which cost
+                    # ten times the block for a file of short lines. A
+                    # line is blank if it is all whitespace, as `strip`
+                    # has it, so the block's last other line ends where
+                    # `rstrip` stops.
+                    lines = block.count(b"\n") + (not block.endswith(b"\n"))
+                    kept = block.rstrip()
+                    if kept:
+                        last = kept.count(b"\n") + 1
+                        total += trailing_blank + last
+                        trailing_blank = lines - last
+                    else:
+                        trailing_blank += lines
+                    number += lines
+                    continue
+                for line in _lines(block):
+                    number += 1
+                    if line.strip():
+                        total += trailing_blank + 1
+                        trailing_blank = 0
+                        if line.startswith(b'"'):
+                            try:
+                                split_fields(line, 1)
+                            except _Unclosed:
+                                raise _unclosed(path, number) from None
+                    else:
+                        trailing_blank += 1
+        except LineTooLong as error:
+            raise line_too_long(path, number + 1, error.limit) from None
     return total
 
 
@@ -188,19 +248,31 @@ def _unclosed(path: Path, line: int) -> ValueError:
 
 
 def iter_first_column(
-    path: Path, rows_per_block: int, block_bytes: int = TEXT_BLOCK_BYTES
+    path: Path,
+    rows_per_block: int,
+    block_bytes: int = TEXT_BLOCK_BYTES,
+    *,
+    max_line: int = MAX_LINE_BYTES,
 ) -> Iterator[List[str]]:
     """The first tab-separated field of each line, `rows_per_block` at a time.
 
     A barcodes file has one column, but some tools add more; only the first
     is the barcode. Blank lines at the end are ignored, as `count_lines` does.
-    A quoted field is unquoted (`split_fields`).
+    A quoted field is unquoted (`split_fields`). A line longer than
+    `max_line` bytes is refused.
     """
     pending: List[str] = []
     blank = 0
     number = 0
     with open_binary(path) as fh:
-        for block in iter_line_blocks(fh, block_bytes):
+        blocks = iter_line_blocks(fh, block_bytes, max_line)
+        while True:
+            try:
+                block = next(blocks, None)
+            except LineTooLong as error:
+                raise line_too_long(path, number + 1, error.limit) from None
+            if block is None:
+                break
             quoted = b'"' in block
             for line in _lines(block):
                 number += 1
@@ -225,20 +297,53 @@ def iter_first_column(
         yield pending
 
 
-def read_tsv(path: Path) -> List[List[str]]:
+def read_tsv(
+    path: Path,
+    block_bytes: int = TEXT_BLOCK_BYTES,
+    *,
+    max_line: int = MAX_LINE_BYTES,
+    max_rows: Optional[int] = None,
+) -> List[List[str]]:
     """Every line of a small tab-separated file, split into fields, a
-    quoted field unquoted (`split_fields`)."""
-    with open_binary(path) as fh:
-        lines = _lines(fh.read())
-    while lines and not lines[-1].strip():
-        lines.pop()
+    quoted field unquoted (`split_fields`); blank lines at its end are left
+    out, as `count_lines` leaves them.
+
+    Read a block at a time, so the file's bytes are never held beside its
+    fields. A line longer than `max_line` bytes is refused, and with
+    `max_rows` a file of more lines, once one more is read: blank lines are
+    held only while they could still be rows, so a file that ends in a
+    flood of them costs no more than one that does not.
+    """
     rows: List[List[str]] = []
-    for number, line in enumerate(lines, 1):
+    blank: List[bytes] = []
+    spare = 0  # blank lines past max_rows: trailing, or a refusal
+    number = 0
+
+    def fields(line: bytes) -> List[str]:
         try:
-            fields = split_fields(line)
+            return [value.decode("utf-8") for value in split_fields(line)]
         except _Unclosed:
             raise _unclosed(path, number) from None
-        rows.append([value.decode("utf-8") for value in fields])
+
+    with open_binary(path) as fh:
+        try:
+            for block in iter_line_blocks(fh, block_bytes, max_line):
+                for line in _lines(block):
+                    number += 1
+                    full = max_rows is not None and len(rows) + len(blank) >= max_rows
+                    if not line.strip():
+                        if full:
+                            spare += 1
+                        else:
+                            blank.append(line)
+                        continue
+                    if full or spare:
+                        raise ValueError(f"{Path(path).name} has more than {max_rows:,} lines.")
+                    rows.extend(fields(b) for b in blank)
+                    blank = []
+                    rows.append(fields(line))
+        except LineTooLong as error:
+            raise line_too_long(path, number + 1, error.limit) from None
     return rows
 
 
