@@ -30,7 +30,7 @@ import numpy as np
 
 from adata.core.csr_build import CsrAppender, write_runs
 from adata.elements import spec
-from adata.storage import create_dataset, is_zarr_group, with_compression
+from adata.storage import RowWriter, create_dataset, is_zarr_group, with_compression
 
 #: Slabs of cells a chunk may be cut into, each decompressing it again,
 #: before tiles are cheaper: they decompress it twice, and write and read
@@ -107,9 +107,12 @@ def write_dense_matrix(
 
     if dense:
         targets = _dense_targets(places, shape, dtype, step, compression, zarr_format)
-        for lo, block in slabs():
-            for target in targets:
-                target[lo : lo + block.shape[0]] = block
+        writers = [RowWriter(target) for target in targets]
+        for _, block in slabs():
+            for writer in writers:
+                writer.write(block)
+        for writer in writers:
+            writer.flush()
         return
 
     appenders: List[CsrAppender] = [
@@ -226,7 +229,7 @@ class _DenseRows:
     `rows` at a time, as `CsrAppender` writes them to CSR."""
 
     def __init__(self, targets: List[Any], shape: Tuple[int, int], dtype: np.dtype, rows: int):
-        self.targets, self.n_rows, self.rows = targets, shape[0], max(1, min(rows, shape[0]))
+        self.targets, self.n_rows, self.rows = [RowWriter(target) for target in targets], shape[0], max(1, min(rows, shape[0]))
         self.block = np.zeros((self.rows, shape[1]), dtype=dtype)
         self.lo = 0
 
@@ -242,10 +245,12 @@ class _DenseRows:
     def _flush(self) -> None:
         hi = min(self.lo + self.rows, self.n_rows)
         for target in self.targets:
-            target[self.lo : hi] = self.block[: hi - self.lo]
+            target.write(self.block[: hi - self.lo])
         self.block[:] = 0
         self.lo = hi
 
     def finish(self) -> None:
         while self.lo < self.n_rows:
             self._flush()
+        for target in self.targets:
+            target.flush()

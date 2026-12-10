@@ -18,6 +18,7 @@ except Exception:  # pragma: no cover - optional dependency
 import numpy as np
 
 from adata.elements import spec
+from adata.storage import deflate
 from adata.util.path import is_zarr_path  # noqa: F401 - re-exported
 
 
@@ -1967,6 +1968,7 @@ class RowWriter:
     ) -> None:
         self.ds = ds
         self.grow = grow
+        self._deflate = deflate.plan_for(ds)
         self.cols = None if cols is None else slice(int(cols[0]), int(cols[1]))
         self.unit = max(1, write_unit_rows(ds))
         shape = tuple(ds.shape)
@@ -2036,6 +2038,10 @@ class RowWriter:
         end = self.written + values.shape[0]
         if self.grow and self.ds.shape[0] < end:
             self.ds.resize((end,) + tuple(self.ds.shape[1:]))
+        origin = (self.written,) + ((self.cols.start if self.cols is not None else 0,) if values.ndim == 2 else ())
+        if self._deflate is not None and self._deflate.write(self.ds, origin, values):
+            self.written = end
+            return
         if values.ndim == 1:
             self.ds[self.written:end] = values
         elif self.cols is not None:

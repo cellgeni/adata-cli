@@ -40,9 +40,19 @@ The 0.17 audit work continues independently.
 - [x] Command-scoped worker configuration, affinity/scheduler limits,
   ordered task queues and a shared byte allowance.
 - [x] Shared `--threads` / `ADATA_THREADS` options and documentation.
-- [ ] Worker and CLI checks, then the full unit and cost suites.
-- [ ] Parallel eligible HDF5 gzip writes, followed by the remaining 0.18
-  workstreams in the approved plan; no version bump or release yet.
+- [x] Worker/CLI and docs checks (598 passed), unit coverage (4,842 passed,
+  9 skipped; 96.51%) and cost guards (249 passed), Python 3.12.13.
+- [x] Parallel eligible HDF5 gzip writer implemented on `codex/0.18-gzip`,
+  stacked on the worker foundation, including 10x/loom/dense writer paths.
+- [x] Gzip value/filter/cache/failure and command oracles: 119 passed; full
+  unit suite: 4,960 passed, 9 skipped; cost guards: 250 passed, plus the new tiny-chunk memory guard.
+- [ ] Run the planned cluster comparisons; the local 32 MiB chunk-write
+  probe at four workers measured 3.81x for sparse values, 3.11x for loom
+  tiles and 1.34x for empty loom tiles. These are kernel timings, not
+  end-to-end release claims. The full probe data is in
+  `benchmarks/lustre/results/2026-12-gzip-local.json`.
+- [ ] Remaining 0.18 workstreams in the approved plan; no version bump or
+  release yet.
 
 
 The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings

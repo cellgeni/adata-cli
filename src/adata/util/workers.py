@@ -138,6 +138,11 @@ def count() -> int:
     return run.threads if run is not None else 1
 
 
+def byte_budget() -> int:
+    run = _CURRENT.get()
+    return run.byte_budget if run is not None else 0
+
+
 def ordered_map(
     function: Callable[[T], R], items: Iterable[T], *, task_bytes: int,
     window: Optional[int] = None,

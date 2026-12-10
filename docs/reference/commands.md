@@ -752,6 +752,13 @@ A task that cannot fit runs on the caller. Increasing workers can therefore
 increase memory use up to the allowance; it does not load the input whole.
 This option does not set Zarr's own codec concurrency.
 
+Eligible HDF5 gzip chunks are compressed on the workers and written by the
+calling thread. This applies to streaming numeric/bool output, including
+10x and loom, with gzip alone or shuffle followed by gzip. Other filters,
+text, and partial chunk overwrites use HDF5's ordinary writer. One worker
+keeps that ordinary writer for all datasets. Copying compressed chunks
+without re-encoding them (HDF5's object-copy path) does not need workers.
+
 ## Writing outputs
 
 What every command that writes a store or file checks, and how it writes.

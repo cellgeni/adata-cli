@@ -397,3 +397,9 @@ an item to Released when its tag is out.
   privately (`SECURITY.md`).
 - `docs/reference/benchmarks.md` is generated. To change its wording, edit
   `benchmarks/page_template.md`.
+
+Raw HDF5 compression is confined to `storage/deflate.py`. Streaming writes
+use `RowWriter`, or `deflate.put_block` for an aligned rectangular block.
+Only complete eligible chunks use raw writes; preserve the h5py fallback
+for partial writes and unsupported filters or datatypes. Keep raw writes
+visible to `tests/perf_counters.py` through `deflate.write_chunk`.
