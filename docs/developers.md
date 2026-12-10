@@ -333,3 +333,11 @@ says.
 
 `h5ad` as a command name, `info` and `convert` with `recast`'s flags are
 deprecated and stay until 1.0.0.
+
+## CPU workers
+
+`util/workers.configure` owns a command's lazy pool, restored and closed
+when the command ends. CPU transforms use `ordered_map` with a conservative
+byte allowance per task (input, workspace and result); every active map
+shares the command's budget. Keep HDF5 reads and writes on the caller,
+consume each block before the next, and close the iterator on early exit.

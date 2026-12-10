@@ -83,6 +83,9 @@ adata ls data.h5ad -1 | grep spatial  # bare paths, for piping
 
 ## `subset`
 
+`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
+See [Worker threads](#worker-threads) for CPU and memory limits.
+
 Write a filtered copy. Select by name list, by expression, or both axes at
 once.
 
@@ -146,6 +149,9 @@ that matches nothing (barcodes without the `-1` the index carries, say).
 Nothing is written, and `--inplace` leaves the source as it was.
 
 ## `convert`
+
+`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
+See [Worker threads](#worker-threads) for CPU and memory limits.
 
 Change a store's format. The output's extension picks the format; `--to`
 names it when the extension does not say, and `--from` names the input's
@@ -240,6 +246,9 @@ To change a matrix's dtype, layout or density instead, use
 
 ## `recast`
 
+`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
+See [Worker threads](#worker-threads) for CPU and memory limits.
+
 Change a matrix's dtype, layout or density. Counts held as float64 cost twice
 the disk and twice the read for no information; a tool that wants CSC cannot
 use a CSR store; and `concat` refuses inputs whose encodings disagree.
@@ -310,6 +319,9 @@ runs `recast`, with a warning.
 
 ## `split`
 
+`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
+See [Worker threads](#worker-threads) for CPU and memory limits.
+
 One store per distinct value of a column.
 
 ```bash
@@ -362,6 +374,9 @@ its shards and chunks whole. With more groups than that, the matrices are
 read once per 128.
 
 ## `concat`
+
+`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
+See [Worker threads](#worker-threads) for CPU and memory limits.
 
 Concatenate along the obs axis, streaming each input in turn.
 
@@ -514,6 +529,9 @@ a failed `create --force` leaves the old store as it was.
 
 ## `export`
 
+`dataframe` and `sparse` accept `--threads N` (or `ADATA_THREADS`); see
+[Worker threads](#worker-threads).
+
 | Subcommand | Produces | Accepts |
 |---|---|---|
 | `dataframe` | CSV | any dataframe path (`obs`, `var`, `raw/var`, …) |
@@ -584,6 +602,9 @@ values are written as integers, and other floats with enough digits to read
 back exactly.
 
 ## `import`
+
+`dataframe` and `sparse` accept `--threads N` (or `ADATA_THREADS`); see
+[Worker threads](#worker-threads).
 
 Write data into a store at any path of the AnnData layout: in `X`, `obs`,
 `var`, `obsm`, `varm`, `obsp`, `varp`, `layers`, `uns` or `raw` (and, in a
@@ -714,6 +735,22 @@ Names, of a CSV's columns or a JSON object's keys, may not be empty, `.` or
 
 Giving `-o out.zarr` for an `.h5ad` source (or the reverse) converts the store
 as it writes.
+
+## Worker threads
+
+`--threads N` takes precedence over `ADATA_THREADS`. Without either, the
+compute worker limit is the smaller of eight and the CPUs available to the
+process. CPU affinity and valid `LSB_DJOB_NUMPROC`/`SLURM_CPUS_PER_TASK`
+allocations cap explicit requests too; a capped request is reported on
+stderr. One worker runs on the calling thread. Pools are created only when
+there is parallel CPU work to do, and closed at the end of each command.
+
+Queued tasks share a 128 MiB allowance for their inputs, working buffers
+and results, and keep at most one more task than the worker count in
+flight. The current caller's block and storage buffers are additional.
+A task that cannot fit runs on the caller. Increasing workers can therefore
+increase memory use up to the allowance; it does not load the input whole.
+This option does not set Zarr's own codec concurrency.
 
 ## Writing outputs
 

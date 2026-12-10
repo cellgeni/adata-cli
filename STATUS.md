@@ -32,6 +32,19 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 worker foundation
+
+Work is isolated on `codex/0.18-workers`, based on `214c623` (B10 merged).
+The 0.17 audit work continues independently.
+
+- [x] Command-scoped worker configuration, affinity/scheduler limits,
+  ordered task queues and a shared byte allowance.
+- [x] Shared `--threads` / `ADATA_THREADS` options and documentation.
+- [ ] Worker and CLI checks, then the full unit and cost suites.
+- [ ] Parallel eligible HDF5 gzip writes, followed by the remaining 0.18
+  workstreams in the approved plan; no version bump or release yet.
+
+
 The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings
 (F165-F250) in 16 batches, #133-#148. Wave 0 is done: B0 (#133), Zarr
 codecs that ran code, in 0.17.9 with advisory GHSA-q5v7-469m-2xj2; and B0b

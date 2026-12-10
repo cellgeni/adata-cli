@@ -32,6 +32,7 @@ from adata.commands import (
 
 from adata.commands import export_image as export_image_cmd
 from adata.util.markup import literal
+from adata.util import workers
 
 # Help text is Rich markup on every typer the floor allows: typer 0.21 made
 # that the default, but 0.20 printed it raw, so the escaped brackets of
@@ -174,6 +175,24 @@ def _chunk_option(default: int, help: str, *aliases: str, hidden: bool = False):
     """
     return typer.Option(
         default, "--chunk", "-C", *aliases, min=1, help=help, hidden=hidden
+    )
+
+
+def _configure_threads(ctx: typer.Context, value: Optional[int]) -> Optional[int]:
+    try:
+        run = workers.configure(value, report=lambda message: console.print(literal(message)))
+        run.__enter__()
+    except Exception as error:
+        raise _fail(error)
+    ctx.call_on_close(lambda: run.__exit__(None, None, None))
+    return value
+
+
+def _threads_option():
+    """Compute workers, owned by this command's Typer context."""
+    return typer.Option(
+        None, "--threads", min=1, envvar="ADATA_THREADS", callback=_configure_threads,
+        help="Compute worker threads (default: up to 8 available CPUs); more workers use more memory",
     )
 
 
@@ -460,6 +479,7 @@ def subset(
         help="Zarr spec version to write (defaults to the source store's)",
     ),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Subset an AnnData store by obs and/or var.
@@ -564,6 +584,7 @@ def concat(
         help="Zarr spec version to write (defaults to the inputs' when they agree)",
     ),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Concatenate stores along the obs axis.
@@ -941,6 +962,7 @@ def convert(
     in_memory: bool = typer.Option(False, "--in-memory", hidden=True),
     chunk_rows: int = _chunk_option(1024, "Row chunk size", hidden=True),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Convert a store to another format.
@@ -1188,6 +1210,7 @@ def recast(
         help="Zarr spec version to write (defaults to the source store's)",
     ),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Change a matrix's dtype, layout or density.
@@ -1283,6 +1306,7 @@ def split(
         help="Zarr spec version to write (defaults to the source store's)",
     ),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Split a store into one file per distinct value of a column.
@@ -1352,6 +1376,7 @@ def export_dataframe(
     head: Optional[int] = typer.Option(
         None, "--head", "-n", help="Output only the first n entries"
     ),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Export any dataframe-encoded group to CSV.
@@ -1464,6 +1489,7 @@ def export_sparse(
         "-m",
         help="Load the entire sparse matrix into memory before exporting (may be faster for small matrices)",
     ),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Export a sparse matrix (CSR/CSC) to Matrix Market (.mtx) format.
@@ -1631,6 +1657,7 @@ def import_dataframe(
         "--auto-categorical/--no-auto-categorical",
         help="Make text columns that repeat a value categoricals, as anndata does",
     ),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Import a CSV file as a dataframe.
@@ -1765,6 +1792,7 @@ def import_sparse(
         help="Replace the source; the new store is written beside it first",
     ),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Import a Matrix Market (.mtx) file as a CSR sparse matrix.
