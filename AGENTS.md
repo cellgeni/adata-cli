@@ -118,6 +118,10 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     that reads entries out of order;
   - `scatter.py` writes rows read in one order (a table beside a matrix) in
     another, through the same kind of scratch buckets;
+  - `keys.py` sorts keys and row mappings on disk; `merge.py` spools typed
+    column blocks and writes them in source row order with typed join gaps.
+    Idle column spools hold no files or buffers. Their callers own reader
+    bounds, frame planning and the staged transaction;
   - `query.py` and `select.py` hold the expression language behind
     `--obs-query`.
 - **`elements/`**: the AnnData on-disk spec.

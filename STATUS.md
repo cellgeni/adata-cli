@@ -32,6 +32,24 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 dataframe merge writer (#169)
+
+Work is isolated on `codex/0.18-merge-writer`, above the bounded-key
+foundation. Typed blocks spool once to raw values and disk row references;
+byte-bounded external sorts restore source row order without a whole column
+or row map in memory. Values are read in table order, avoiding random scratch
+reads on shuffled tables. Idle column spools keep no files or buffers, so a
+table reader can feed several columns in its existing second pass. The sort
+fan-in accounts for long values. One column writes at a time through `RowWriter`.
+
+- [x] Preserve numeric precision, categorical order, source layout and masks;
+  introduce typed missing values for unmatched left rows. Nullable strings
+  require anndata 0.11 or newer; nullable integers/bools read from 0.8.
+- [ ] Verify pandas/anndata oracles, cross-backend writes, pinned readers,
+  failure cleanup, bounded memory and one read/write per stored unit.
+- [ ] Wire frame/clash planning and the CSV reader after B9; extract the
+  inner-join subset writer after B11. No merge CLI is exposed by this change.
+
 ### 0.18 bounded keys (#169 and set-index)
 
 Work is isolated on `codex/0.18-keys`. Keys are sorted in byte-bounded runs,
