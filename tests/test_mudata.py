@@ -649,3 +649,116 @@ def test_a_wide_dense_x_is_read_a_block_of_bounded_bytes_at_a_time(tmp_path, mon
         sub = ref[:, ref.var["feature_types"] == kind]
         assert np.array_equal(_dense(got.X), _dense(sub.X))
         assert np.array_equal(_dense(got.layers["counts"]), _dense(sub.layers["counts"]))
+
+
+@pytest.mark.perf
+def test_a_sparse_x_is_exported_a_block_of_bounded_bytes_at_a_time(tmp_path, monkeypatch):
+    """F223: the export read a sparse X 16,384 rows at a time, whatever
+    their entries: only dense matrices bounded the block in bytes (F027),
+    so a multiome X of 10,000 ATAC entries a cell read 1.3 GB at once,
+    where subset and split read 32 MiB. Sparse matrices are read as subset
+    reads them now (`sparse_block_entries`), the layers too."""
+    from anndata.io import read_elem
+
+    from adata.core import subset
+    from tests.perf_counters import count_io
+
+    # Blocks of 4,096 entries of float32 data and int32 indices.
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", 4_096 * 8)
+    n, width, per_row = 1_000, 100, 40
+    rng = np.random.default_rng(0)
+    indices = np.concatenate([np.sort(rng.choice(width, per_row, replace=False)) for _ in range(n)])
+    x = sp.csr_matrix(
+        (rng.integers(1, 9, n * per_row).astype(np.float32), indices.astype(np.int32),
+         np.arange(0, (n + 1) * per_row, per_row)),
+        shape=(n, width),
+    )
+    types = ["Gene Expression"] * 60 + ["Peaks"] * 40
+    obj = ad.AnnData(
+        x, obs=pd.DataFrame(index=[f"c{i}" for i in range(n)]),
+        var=pd.DataFrame({"feature_types": pd.Categorical(types)}, index=[f"f{j}" for j in range(width)]),
+        layers={"counts": x.copy()},
+    )
+    source, out = tmp_path / "multi.h5ad", tmp_path / "multi.h5mu"
+    obj.write_h5ad(source)
+    with count_io() as io:
+        _ok(source, "-o", out)
+
+    for name in ("/X/data", "/X/indices", "/layers/counts/data", "/layers/counts/indices"):
+        largest = io.largest_elements_by_name.get(name, 0)
+        assert 0 < largest <= 4_096, f"{name}: {largest:,} entries read at once"
+    for mod, kind in (("rna", "Gene Expression"), ("atac", "Peaks")):
+        with h5py.File(out) as f:
+            got = read_elem(f["mod"][mod])
+        expected = obj[:, obj.var["feature_types"] == kind]
+        assert np.array_equal(_dense(got.X), _dense(expected.X))
+        assert np.array_equal(_dense(got.layers["counts"]), _dense(expected.layers["counts"]))
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("floor", [512, 8], ids=["whole-majors", "majors-in-parts"])
+def test_a_global_sparse_matrix_is_taken_a_block_of_bounded_bytes_at_a_time(tmp_path, monkeypatch, floor):
+    """F223, the other way: a global sparse matrix taken onto a modality's
+    cells was read 16,384 majors at a time whatever their entries, so a
+    CSC graph was read 16,384 cells across every cell at once. It is read
+    in blocks of entries, as subset reads one: whole majors while they
+    fit, a major holding more in parts."""
+    from anndata.io import write_elem
+
+    from adata.core import subset
+    from tests.perf_counters import count_io
+
+    truth = _mudata(tmp_path, n_cells=400)
+    n = len(truth.obs)
+    graph = sp.random(n, n, density=0.25, format="csc", random_state=4, dtype=np.float32)
+    with h5py.File(truth.path, "a") as f:
+        write_elem(f["obsp"], "distances", graph)
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", floor * 8)
+    with count_io() as io:
+        _ok(truth.path, "-o", tmp_path / "out.h5ad", "--mod", "atac")
+
+    budget = subset.sparse_block_entries(n, graph.nnz, 1, entry_bytes=8)
+    largest = io.largest_elements_by_name.get("/obsp/distances/data", 0)
+    assert 0 < largest <= budget < graph.nnz, f"{largest:,} entries read at once, against {budget:,}"
+    got, rows = _read(tmp_path / "out.h5ad"), truth.rows("atac")
+    assert np.array_equal(_dense(got.obsp["distances"]), graph[rows][:, rows].toarray())
+    expected = truth.obsp["wnn_connectivities"][rows][:, rows]
+    assert np.array_equal(_dense(got.obsp["wnn_connectivities"]), _dense(expected))
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("fmt", ["zarr2", "zarr3"])
+def test_a_global_dense_array_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt):
+    """Found beside F223: a global dense array or graph taken onto a
+    modality's cells was written a block of rows at a time straight into
+    the chunks it carried from the source, which the blocks did not line
+    up with, so each chunk two blocks shared was encoded twice. Both are
+    written through `RowWriter` now, each chunk once."""
+    import zarr
+    from anndata.io import write_elem
+
+    from adata.conversion import mudata
+    from tests.perf_counters import count_io, encoded_once
+
+    truth = _mudata(tmp_path, n_cells=400)
+    n = len(truth.obs)
+    rng = np.random.default_rng(5)
+    values, graph = rng.normal(size=(n, 6)), rng.random((n, n))
+    with h5py.File(truth.path, "a") as f:
+        write_elem(f["obsm"], "X_chunked", values, dataset_kwargs={"chunks": (32, 6)})
+        write_elem(f["obsp"], "dense", graph, dataset_kwargs={"chunks": (32, 32)})
+    monkeypatch.setattr(mudata, "ROW_BLOCK", 50)  # blocks of 50 rows into chunks of 32
+    out = tmp_path / "out.zarr"
+    with count_io() as io:
+        _ok(truth.path, "-o", out, "--mod", "atac", "--zarr-format", fmt[-1])
+
+    root = zarr.open_group(str(out), mode="r")
+    for key in ("obsm/X_chunked", "obsp/dense"):
+        name = next(k for k in io.encoded_by_name if k.strip("/") == key)
+        once = encoded_once(root[key])
+        assert io.encoded_by_name[name] == once, (
+            f"{key} encoded {io.encoded_by_name[name] / once:.1f} times its units"
+        )
+    got, rows = _read(out), truth.rows("atac")
+    assert np.allclose(got.obsm["X_chunked"], values[rows])
+    assert np.allclose(got.obsp["dense"], graph[rows][:, rows])
