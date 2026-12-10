@@ -690,7 +690,11 @@ included, is refused by its number; comments are read a line at a time and
 not kept. The size line is checked before anything is sized by it: a size
 below 0 or past int64 is refused, and so are more entries than the file's
 bytes can hold (four bytes an entry at least, and gzip inflates a byte
-1,032 times at most).
+1,032 times at most). Under a path with no axis to match, such as
+`uns/links`, a matrix may have no more rows than its entries or one of the
+store's axes (obs, var, raw's var): the import keeps a count per row, and a
+file of a few bytes could otherwise claim millions. Both are refused before
+the store is copied.
 
 For `dataframe`: the CSV is read in two streaming passes, and each column is
 typed as `pandas.read_csv` types it: integers, floats (a missing value makes

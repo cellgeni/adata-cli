@@ -702,16 +702,43 @@ def test_a_size_line_no_file_could_hold_is_refused_with_the_header(tmp_path, siz
         read_header(path)
 
 
-def test_rows_past_the_entries_and_the_stores_axes_are_refused():
-    """F222: under a path with no axis to match (uns), nothing bounded the
-    rows a size line claims, and the first pass and the matrix built keep a
-    count per row: a 62-byte file claiming 25,000,000 rows took 705 MB, and
-    10**15 rows failed allocating 7.11 PiB. Rows may be as many as the file's
-    entries, or as the store's largest axis."""
-    from adata.formats.mtx import MtxHeader, check_rows
+@pytest.mark.perf
+@pytest.mark.parametrize("suffix", [".h5ad", ".zarr"])
+def test_an_uns_matrix_claiming_rows_no_entry_or_axis_holds_is_refused(tmp_path, suffix):
+    """F222, as the audit built it: under a path with no axis to match (uns),
+    nothing bounded the rows a size line claims, and the first pass and the
+    matrix built keep a count per row, so a 62-byte file claiming 25,000,000
+    rows and no entries made `import sparse` add 705 MB (10**15 rows failed
+    allocating 7.11 PiB). Rows past both its entries and every axis of the
+    store are refused before the store is copied; a matrix with empty rows
+    that fit an axis, or its entries, still imports, as scipy reads it."""
+    from tests.perf_counters import count_allocations
 
-    header = MtxHeader(Path("bomb.mtx"), "integer", 25_000_000, 1, 0)
-    with pytest.raises(ValueError, match=r"bomb.mtx: its size line gives 25,000,000 rows for 0 entries.*at most 5 here"):
-        check_rows(header, (5, 3))
-    check_rows(MtxHeader(Path("m.mtx"), "integer", 5, 1, 0), (5, 3))  # the store's axis
-    check_rows(MtxHeader(Path("m.mtx"), "integer", 9, 1, 9), (5, 3))  # its own entries
+    source = tmp_path / f"a{suffix}"
+    made = ad.AnnData(np.ones((5, 3), dtype=np.float32))
+    made.write_h5ad(source) if suffix == ".h5ad" else made.write_zarr(source)
+    bomb = tmp_path / "bomb.mtx"
+    bomb.write_text("%%MatrixMarket matrix coordinate integer general\n25000000 1 0\n")
+    out = tmp_path / f"out{suffix}"
+    with count_allocations() as peak:
+        result = runner.invoke(
+            app, ["import", "sparse", str(source), "uns/bomb", str(bomb), "-o", str(out)]
+        )
+    assert result.exit_code == 1
+    assert (
+        "bomb.mtx: its size line gives 25,000,000 rows, more than its 0 entries and "
+        "than every axis of the store (obs 5, var 3)"
+    ) in _out(result)
+    assert not out.exists()
+    assert peak[0] < 32e6, f"held {peak[0] / 1e6:.0f} MB"
+
+    read = ad.read_h5ad if suffix == ".h5ad" else ad.read_zarr
+    fits = _mtx(tmp_path / "fits.mtx", [(2, 1, 7)], (5, 9))  # rows an axis has
+    own = _mtx(tmp_path / "own.mtx", [(i, 1, 1) for i in range(1, 8)], (7, 2))  # its entries'
+    for name, mtx in (("fits", fits), ("own", own)):
+        target = tmp_path / f"{name}{suffix}"
+        result = runner.invoke(
+            app, ["import", "sparse", str(source), f"uns/{name}", str(mtx), "-o", str(target)]
+        )
+        assert result.exit_code == 0, _out(result)
+        assert (sparse.csr_matrix(read(target).uns[name]) != mmread(str(mtx)).tocsr()).nnz == 0

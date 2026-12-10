@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -197,23 +197,26 @@ def _check_entries(header: MtxHeader, offset: int) -> None:
         )
 
 
-def check_rows(header: MtxHeader, axes: Sequence[int]) -> None:
-    """Refuse a matrix with more rows than its entries and every one of
-    `axes` (a store's n_obs and n_var) account for.
+def check_rows(header: MtxHeader, axes: Mapping[str, int]) -> None:
+    """Refuse a matrix with more rows than its entries and than every one
+    of `axes`, a store's axes by name (`obs`, `var`, `raw/var`).
 
     Its first pass, and the matrix it builds, keep a count per row, sized
     by the size line before any entry is read. A path aligned to an axis
-    has its rows checked against that axis; under any other (uns) nothing
-    bounded them, and a 62-byte file claiming 25 million rows took 705 MB.
+    has its rows checked against that axis, which this then passes; under
+    any other (uns) nothing bounded them, and a 62-byte file claiming 25
+    million rows took 705 MB. A matrix there with empty rows still imports
+    while its rows fit its entries or an axis.
     """
-    bound = max([header.nnz, *axes])
-    if header.n_rows > bound:
-        raise ValueError(
-            f"{header.path.name}: its size line gives {header.n_rows:,} rows for "
-            f"{header.nnz:,} entries. Under a path with no axis to match, a matrix "
-            f"may have no more rows than its entries or the store's cells or "
-            f"genes, at most {bound:,} here."
-        )
+    if header.n_rows <= max([header.nnz, *axes.values()]):
+        return
+    named = ", ".join(f"{axis} {n:,}" for axis, n in axes.items()) or "none"
+    raise ValueError(
+        f"{header.path.name}: its size line gives {header.n_rows:,} rows, more "
+        f"than its {header.nnz:,} entries and than every axis of the store "
+        f"({named}): under a path with no axis to match, a matrix may have no "
+        "more rows than its entries or one of the store's axes."
+    )
 
 
 def spaces(buffer: np.ndarray) -> np.ndarray:
