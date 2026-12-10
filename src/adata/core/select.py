@@ -15,6 +15,7 @@ from adata.core.info import get_axis_group
 from adata.core.query import Column, QueryError, compile_query, referenced_columns
 from adata.elements import spec
 from adata.elements.read import (
+    TEXT_BYTES,
     categories_dataset,
     col_chunk_as_strings,
     dataframe_columns,
@@ -31,9 +32,21 @@ def _available_columns(group: Any, index_name: str) -> List[str]:
 
 
 def _text(values: np.ndarray, missing: Optional[np.ndarray] = None) -> Column:
-    """A column of text, an object array of str, given as its own `text`:
-    `Column.labels` would otherwise copy it into a `<U` array as wide as
-    its longest value in every row."""
+    """A block of text, as the query compares it fastest: numpy `<U`.
+
+    `np.isin` sorts a `<U` array, where it compares an object array (or
+    StringDType) with each term in turn, so `in` with thousands of terms
+    took seven to thirty times as long. But `<U` is as wide as the block's
+    longest value in every row, so a block that would hold more than
+    `TEXT_BYTES` so stays an object array of str (`decode_str_array`), as
+    does one with a value ending in NUL, which `<U` drops: blocks must
+    agree on what a value is, or `split` would part equal labels. Given as
+    the column's own `text` too, so `Column.labels` takes it as it is.
+    """
+    flat = values.reshape(-1).tolist()
+    longest = max(map(len, flat), default=0)
+    if values.size * longest * 4 <= TEXT_BYTES and not any(v.endswith("\x00") for v in flat):
+        values = values.astype(str)
     return Column(values, missing, values)
 
 
