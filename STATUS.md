@@ -32,6 +32,18 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 set-index
+
+Work is isolated on `codex/0.18-set-index`, combining the sample frame
+transforms and bounded keys. The command retains original names by default,
+refuses missing/duplicate labels before copying, and updates aligned
+dataframe indexes with their axis. A plain string column is promoted by
+metadata alone after the staged copy. MuData waits for explicit map support.
+
+- [x] Implement staged planning, name promotion and aligned index updates.
+- [ ] Complete pandas/anndata oracles, failure checks and cost guards.
+- [ ] Reconcile common text readers with B9 before integration.
+
 ### 0.18 sample identity (#168)
 
 Implemented on `codex/0.18-sample`, based on the worker foundation. The API

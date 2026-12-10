@@ -50,35 +50,63 @@ class FrameSchema:
             taken.append(name)
 
 
-def _strings(obj: Any, frame: Any, lo: int, hi: int) -> List[str]:
+def _missing(values: np.ndarray) -> np.ndarray:
+    if values.dtype.kind in "fc":
+        return np.isnan(values)
+    if values.dtype.kind == "O":
+        return np.asarray([value is None for value in values], dtype=bool)
+    return np.zeros(values.shape, dtype=bool)
+
+
+def _strings(obj: Any, frame: Any, lo: int, hi: int, *, present: bool = False) -> List[str]:
     categorical = (
         is_group(obj) and (spec.encoding_type(obj) == spec.CATEGORICAL or "codes" in obj)
     ) or (is_dataset(obj) and "categories" in obj.attrs)
-    if not categorical:
+    if not categorical and not present:
         return read_str_chunk(obj, lo, hi, parent_group=frame)
+    if not categorical:
+        values = np.asarray((obj["values"] if is_group(obj) else obj)[lo:hi])
+        missing = _missing(values)
+        if is_group(obj):
+            missing |= np.asarray(obj["mask"][lo:hi], dtype=bool)
+        if np.any(missing):
+            row = lo + int(np.flatnonzero(missing)[0])
+            raise ValueError(f"New index has a missing label at row {row + 1:,}.")
+        return _format_values(values)
     # An index can have as many categories as rows. Gather only the labels
     # this block uses instead of caching the entire dictionary.
     codes = np.asarray((obj["codes"] if is_group(obj) else obj)[lo:hi], dtype=np.int64)
     labels = categories_dataset(obj, frame)
+    if present and np.any((codes < 0) | (codes >= labels.shape[0])):
+        row = lo + int(np.flatnonzero((codes < 0) | (codes >= labels.shape[0]))[0])
+        raise ValueError(f"New index has a missing or invalid categorical label at row {row + 1:,}.")
     valid = np.unique(codes[(codes >= 0) & (codes < labels.shape[0])])
-    found = dict(zip(valid.tolist(), _format_values(np.asarray(labels[valid])))) if valid.size else {}
+    values = np.asarray(labels[valid]) if valid.size else np.asarray([], dtype=str)
+    if present and np.any(_missing(values)):
+        missing = np.isin(codes, valid[_missing(values)])
+        row = lo + int(np.flatnonzero(missing)[0])
+        raise ValueError(f"New index has a missing label at row {row + 1:,}.")
+    found = dict(zip(valid.tolist(), _format_values(values)))
     return [found.get(int(code), "") for code in codes]
 
 
-def name_blocks(obj: Any, frame: Any, *, suffix: str = "") -> Iterator[np.ndarray]:
+def name_blocks(obj: Any, frame: Any, *, suffix: str = "", rows: int = TEXT_ROWS,
+                present: bool = False) -> Iterator[np.ndarray]:
     """Names in bounded row blocks, with fixed-width and output byte caps.
 
     A variable-length value has no readable length until decoded. An
     oversized returned block is refused rather than buffered by RowWriter.
     """
     dtype = getattr(obj, "dtype", None)
+    if is_group(obj) and "values" in obj:
+        dtype = obj["values"].dtype
     if (is_group(obj) and "codes" in obj) or (is_dataset(obj) and "categories" in obj.attrs):
         dtype = categories_dataset(obj, frame).dtype
     width = getattr(dtype, "itemsize", 8) if getattr(dtype, "kind", "") in ("S", "U") else 8
     per_row = 64 + width + len(suffix.encode("utf-8")) * 4
-    step = max(1, min(TEXT_ROWS, TEXT_BYTES // per_row))
+    step = max(1, min(rows, TEXT_ROWS, TEXT_BYTES // per_row))
     for lo in range(0, element_len(obj), step):
-        values = _strings(obj, frame, lo, lo + step)
+        values = _strings(obj, frame, lo, lo + step, present=present)
         if sum(64 + 4 * (len(value) + len(suffix)) for value in values) > TEXT_BYTES:
             raise ValueError(f"Index {getattr(obj, 'name', '?')} has a text block exceeding {TEXT_BYTES:,} bytes.")
         yield np.asarray([value + suffix for value in values], dtype=object)

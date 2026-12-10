@@ -36,6 +36,7 @@ Run `adata <command> --help` for the authoritative flag list. Each format
 - [concat](#concat)
 - [convert](#convert)
 - [recast](#recast)
+- [set-index](#set-index)
 - [create](#create)
 - [export](#export)
 - [import](#import)
@@ -269,6 +270,41 @@ folder holding only its own files, never a folder holding anything else.
 
 To change a matrix's dtype, layout or density instead, use
 [`recast`](#recast).
+
+## `set-index`
+
+Promote an existing column to a dataframe's index. Supply an output with
+`--output` / `-o`, or use `--inplace` to replace the source after writing a
+complete staged copy.
+
+```bash
+adata set-index data.h5ad var gene_symbols -o named.h5ad
+adata set-index data.h5ad obs barcode --inplace --keep-old original
+adata set-index data.h5ad var gene_symbols -o named.h5ad --make-unique --drop-old
+```
+
+| Option | Meaning |
+|---|---|
+| `--keep-old NAME` | Retain old names as this column; by default use the old index name, or `index` for an unnamed index |
+| `--drop-old` | Discard old names; conflicts with `--keep-old` |
+| `--make-unique` | Suffix duplicate new names with `-1`, `-2`, … as anndata does, skipping names already present |
+| `--chunk`, `-C` | Maximum labels read per block (default 4,096, at least 1), also capped by text bytes |
+| `--no-space-check` | Skip the output and scratch free-space estimate |
+
+The promoted column disappears from the data columns, and retained old names
+are the first column. Missing new labels are refused. Duplicate labels require
+`--make-unique`; an empty string is a valid label. Name clashes and a column
+that is already the index are refused before copying. Numeric labels keep
+their stored precision when converted to text. Duplicate checks and name
+suffixes use bounded scratch on disk.
+
+Changing `obs`, `var` or `raw/var` also changes the indexes of dataframe
+entries in `obsm`, `varm` or `raw/varm`. Independent dataframes under `uns`
+can be edited too. An aligned dataframe can be edited directly only when
+its new names still equal its owning axis. MuData stores are not yet supported.
+Matrices keep their positional order; names embedded elsewhere in `uns`
+are not rewritten. A suitable string column needs only a metadata change
+after the staged copy; other column encodings are converted to UTF-8.
 
 ## `recast`
 

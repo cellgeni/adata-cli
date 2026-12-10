@@ -78,7 +78,10 @@ element faithfully).
   `_chunk_option` and `_space_check_option`; a new command reuses them.
 - **`commands/`** orchestrates one command: what to read, what to refuse, what
   to write where, and which Zarr version.
-- **`core/`** holds the algorithms that stream. `subset.py`'s writer serves
+- **`core/`** holds the algorithms that stream. `frame.py` and `set_index.py`
+  change indexes within a staged store, updating aligned dataframe indexes
+  with their axis. `keys.py` checks duplicates and makes names unique through
+  bounded disk sorting, never a set of the whole index. `subset.py`'s writer serves
   `subset` and `split`, and reads each matrix once for every output.
   `csr_build.py` builds CSR from entries in any order through row-range buckets
   on disk; the transpose and every out-of-order reader use it. `scatter.py`
