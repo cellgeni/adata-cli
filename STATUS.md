@@ -50,7 +50,8 @@ replacement mode is unchanged. Inner joins wait for B11.
 - [x] Full combined unit run: 5,626 passed, 9 skipped, 96.40% coverage.
   All 163 feature tests passed after the final unsigned-category-code
   check, which prevents an invalid code wrapping to a missing key.
-- [ ] Complete full combined cost-guard validation.
+- [x] Full combined cost suite: 299 passed, 1 skipped, after the final
+  categorical-code check. CI on the complete draft remains the next gate.
 
 ### 0.18 set-index
 
