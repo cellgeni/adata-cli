@@ -13,7 +13,8 @@ import numpy as np
 
 from adata.elements import spec
 from adata.elements.read import (
-    _format_values, categories_dataset, dataframe_columns, element_len, read_str_chunk, resolve_index,
+    _format_values, categories_dataset, check_row_width, dataframe_columns,
+    element_len, read_str_chunk, resolve_index, text_rows,
 )
 from adata.elements.strings import is_string_dtype
 from adata.elements.write import set_column_order, write_string_array
@@ -65,18 +66,30 @@ def _strings(obj: Any, frame: Any, lo: int, hi: int) -> List[str]:
     return [found.get(int(code), "") for code in codes]
 
 
+def _name_rows(obj: Any, frame: Any, suffix: str, rows: int) -> int:
+    data = obj
+    if (is_group(obj) and "codes" in obj) or (is_dataset(obj) and "categories" in obj.attrs):
+        data = categories_dataset(obj, frame)
+    elif is_group(obj) and "values" in obj:
+        data = obj["values"]
+    check_row_width(data)
+    step = text_rows(data, rows)
+    width = data.dtype.itemsize if data.dtype.kind in ("S", "U") else 8
+    # Include the stored bytes and the widest decoded representation, as
+    # well as the suffix. A nullable group has no dtype of its own.
+    per_row = 64 + 5 * width + len(suffix.encode("utf-8")) * 4
+    if per_row > TEXT_BYTES:
+        raise ValueError(f"Index {getattr(obj, 'name', '?')} has a text row exceeding {TEXT_BYTES:,} bytes.")
+    return max(1, min(step, TEXT_BYTES // per_row))
+
+
 def name_blocks(obj: Any, frame: Any, *, suffix: str = "") -> Iterator[np.ndarray]:
     """Names in bounded row blocks, with fixed-width and output byte caps.
 
     A variable-length value has no readable length until decoded. An
     oversized returned block is refused rather than buffered by RowWriter.
     """
-    dtype = getattr(obj, "dtype", None)
-    if (is_group(obj) and "codes" in obj) or (is_dataset(obj) and "categories" in obj.attrs):
-        dtype = categories_dataset(obj, frame).dtype
-    width = getattr(dtype, "itemsize", 8) if getattr(dtype, "kind", "") in ("S", "U") else 8
-    per_row = 64 + width + len(suffix.encode("utf-8")) * 4
-    step = max(1, min(TEXT_ROWS, TEXT_BYTES // per_row))
+    step = _name_rows(obj, frame, suffix, TEXT_ROWS)
     for lo in range(0, element_len(obj), step):
         values = _strings(obj, frame, lo, lo + step)
         if sum(64 + 4 * (len(value) + len(suffix)) for value in values) > TEXT_BYTES:

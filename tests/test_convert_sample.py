@@ -324,3 +324,64 @@ def test_categorical_indexes_look_up_labels_in_bounded_blocks(new_store, monkeyp
         # name lookup must never cache that copied dictionary as a whole.
         reads = {key.lstrip("/"): value for key, value in counted.largest_elements_by_name.items()}
         assert reads["obs/__adata_old_index/categories"] <= 64
+
+
+def _fixed_index(root, kind, *, rows, width, chunk):
+    if kind == "plain":
+        return root.create_dataset("index", shape=(rows,), dtype=f"S{width}", chunks=(chunk,))
+    group = root.create_group("index")
+    if kind == "nullable":
+        spec.set_encoding(group, spec.NULLABLE_STRING_ARRAY)
+        group.create_dataset("values", shape=(rows,), dtype=f"S{width}", chunks=(chunk,))
+        group.create_dataset("mask", data=np.zeros(rows, dtype=bool))
+    else:
+        spec.set_encoding(group, spec.CATEGORICAL)
+        group.create_dataset("categories", shape=(rows,), dtype=f"S{width}", chunks=(chunk,))
+        group.create_dataset("codes", data=np.arange(rows, dtype=np.int32))
+    return group
+
+
+@pytest.mark.parametrize("kind", ["plain", "nullable", "categorical"])
+def test_index_names_refuse_oversized_physical_chunks_before_reading(tmp_path, monkeypatch, kind):
+    """A short slice still decodes its whole HDF5/Zarr storage chunk."""
+    from adata.elements import read
+
+    with h5py.File(tmp_path / "wide.h5ad", "w") as root:
+        index = _fixed_index(root, kind, rows=128, width=32, chunk=128)
+        monkeypatch.setattr(read, "TEXT_BYTES", 2048)
+
+        def refused(*args, **kwargs):
+            pytest.fail("oversized text was read before its chunk was checked")
+
+        monkeypatch.setattr(h5py.Dataset, "__getitem__", refused)
+        with pytest.raises(ValueError, match="chunk"):
+            list(frame.name_blocks(index, root))
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("kind", ["plain", "nullable", "categorical"])
+def test_fixed_index_read_blocks_include_the_underlying_values_width(tmp_path, monkeypatch, kind):
+    """Nullable groups used to hide their fixed-width values from sizing."""
+    from tests.perf_counters import count_io
+
+    with h5py.File(tmp_path / "wide.h5ad", "w") as root:
+        index = _fixed_index(root, kind, rows=30, width=128, chunk=2)
+        monkeypatch.setattr(frame, "TEXT_BYTES", 2048)
+        with count_io() as counts:
+            values = [value for block in frame.name_blocks(index, root, suffix="_s") for value in block]
+        assert values == ["_s"] * 30
+        assert 128 <= counts.largest_read <= 2 * 128
+
+
+def test_a_name_wider_than_the_output_allowance_is_refused_before_reading(tmp_path, monkeypatch):
+    """A single fixed-width row must fit before it is decoded."""
+    with h5py.File(tmp_path / "wide.h5ad", "w") as root:
+        index = _fixed_index(root, "plain", rows=1, width=1024, chunk=1)
+        monkeypatch.setattr(frame, "TEXT_BYTES", 2048)
+
+        def refused(*args, **kwargs):
+            pytest.fail("oversized text was read before its row was checked")
+
+        monkeypatch.setattr(h5py.Dataset, "__getitem__", refused)
+        with pytest.raises(ValueError, match="text row exceeding"):
+            list(frame.name_blocks(index, root))

@@ -48,7 +48,9 @@ without another matrix copy.
 - [x] Before the key-option revision, full unit suite: 4,925 passed, 9 skipped; coverage 96.50% on
   Python 3.12.13. All 253 cost guards passed, including the sample-name
   matrix-read and bounded categorical lookup guards.
-- [ ] Reconcile text bounds with B9 when that audit branch lands.
+- [x] Integrate merged B9 readers. Name blocks check the underlying values
+  or categorical labels before reading, including physical chunk limits and
+  fixed-width nullable values; the output allowance includes decoded text.
 
 ### 0.18 worker foundation
 
