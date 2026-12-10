@@ -1,0 +1,1051 @@
+{
+  "tier": "ci",
+  "tier_shape": [
+    50000,
+    20000,
+    0.05
+  ],
+  "var_heavy_shape": [
+    2000,
+    36601
+  ],
+  "generated": "2026-12-09T23:31:06Z",
+  "ref": "0.17.12",
+  "platform": "Linux x86_64",
+  "python": "3.12.15",
+  "memory_limit_bytes": 12884901888,
+  "page_cache_dropped": true,
+  "repeats": 3,
+  "versions": {
+    "adata-cli": "0.17.12",
+    "anndata": "0.13.5",
+    "geopandas": "1.2.1",
+    "scanpy": "1.12.6"
+  },
+  "results": [
+    {
+      "case": "startup",
+      "contender": "adata-cli",
+      "wall_s": 0.659,
+      "maxrss_bytes": 77938688,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 0,
+      "output_files": 0,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        0.992,
+        0.659,
+        0.668
+      ]
+    },
+    {
+      "case": "startup",
+      "contender": "anndata",
+      "wall_s": 1.406,
+      "maxrss_bytes": 140963840,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 0,
+      "output_files": 0,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        3.352,
+        1.406,
+        1.478
+      ]
+    },
+    {
+      "case": "startup",
+      "contender": "scanpy",
+      "wall_s": 3.12,
+      "maxrss_bytes": 267997184,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 0,
+      "output_files": 0,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        7.513,
+        3.12,
+        3.202
+      ]
+    },
+    {
+      "case": "concat-inner",
+      "contender": "adata-cli",
+      "wall_s": 12.506,
+      "maxrss_bytes": 280887296,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 583593994,
+      "output_files": 1,
+      "stderr_tail": "Concatenating 2 stores: 100000 obs x 20000 var (inner join)\n  ci-0: 50000 obs from ci-0.h5ad\n  ci-1: 50000 obs from ci-1.h5ad\nWrote /home/runner/work/_temp/bench/out/concat-inner.h5ad (100000 obs x 20000 var)",
+      "input_bytes": 582307186,
+      "runs": 3,
+      "wall_s_all": [
+        12.506,
+        12.533,
+        12.534
+      ]
+    },
+    {
+      "case": "concat-inner",
+      "contender": "anndata (concat_on_disk)",
+      "wall_s": 6.245,
+      "maxrss_bytes": 332636160,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 832374768,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 582307186,
+      "runs": 3,
+      "wall_s_all": [
+        6.245,
+        6.312,
+        6.372
+      ]
+    },
+    {
+      "case": "concat-inner",
+      "contender": "anndata (in memory)",
+      "wall_s": 12.003,
+      "maxrss_bytes": 1846259712,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 580294281,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 582307186,
+      "runs": 3,
+      "wall_s_all": [
+        12.036,
+        12.134,
+        12.003
+      ]
+    },
+    {
+      "case": "concat-inner",
+      "contender": "scanpy",
+      "status": "n/a",
+      "note": "scanpy has no concat of its own; it re-exports anndata's"
+    },
+    {
+      "case": "concat-merge-same",
+      "contender": "adata-cli",
+      "wall_s": 2.009,
+      "maxrss_bytes": 251985920,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 45672572,
+      "output_files": 1,
+      "stderr_tail": "Concatenating 2 stores: 4000 obs x 36601 var (inner join)\n  var-heavy-0: 2000 obs from var-heavy-0.h5ad\n  var-heavy-1: 2000 obs from var-heavy-1.h5ad\nWrote /home/runner/work/_temp/bench/out/concat-merge-same.h5ad (4000 obs x 36601 var)",
+      "input_bytes": 47225951,
+      "runs": 3,
+      "wall_s_all": [
+        2.009,
+        2.039,
+        2.031
+      ]
+    },
+    {
+      "case": "concat-merge-same",
+      "contender": "anndata (concat_on_disk)",
+      "wall_s": 2.101,
+      "maxrss_bytes": 268300288,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 63240531,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 47225951,
+      "runs": 3,
+      "wall_s_all": [
+        2.133,
+        2.146,
+        2.101
+      ]
+    },
+    {
+      "case": "concat-merge-same",
+      "contender": "anndata (in memory)",
+      "wall_s": 2.453,
+      "maxrss_bytes": 296333312,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 44610596,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 47225951,
+      "runs": 3,
+      "wall_s_all": [
+        2.619,
+        2.504,
+        2.453
+      ]
+    },
+    {
+      "case": "subset-query",
+      "contender": "adata-cli",
+      "wall_s": 4.379,
+      "maxrss_bytes": 233529344,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 146282347,
+      "output_files": 1,
+      "stderr_tail": "Selected 25000 obs\n\u2713 Subsetting obs       \n\u2713 Subsetting var       \n\u2713 Subsetting X         \n\u2713 Subsetting obsm:X_pca\n\u2713 Subsetting uns",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        4.399,
+        4.425,
+        4.379
+      ]
+    },
+    {
+      "case": "subset-query",
+      "contender": "anndata (backed)",
+      "wall_s": 4.856,
+      "maxrss_bytes": 664760320,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 146642970,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        4.877,
+        4.879,
+        4.856
+      ]
+    },
+    {
+      "case": "subset-query",
+      "contender": "anndata (in memory)",
+      "wall_s": 5.078,
+      "maxrss_bytes": 994050048,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 146642970,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        5.08,
+        5.136,
+        5.078
+      ]
+    },
+    {
+      "case": "subset-query",
+      "contender": "scanpy (filter_cells)",
+      "wall_s": 8.781,
+      "maxrss_bytes": 1570025472,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 291163288,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        8.945,
+        8.781,
+        8.948
+      ]
+    },
+    {
+      "case": "h5ad-to-zarr",
+      "contender": "adata-cli",
+      "wall_s": 6.038,
+      "maxrss_bytes": 140394496,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 151559564,
+      "output_files": 4717,
+      "stderr_tail": "Converting /home/runner/work/_temp/bench/fixtures/ci-0.h5ad: h5ad \u2192 zarr v3, 9 top-level elements\nWrote /home/runner/work/_temp/bench/out/h5ad-to-zarr.zarr",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        6.06,
+        6.038,
+        6.066
+      ]
+    },
+    {
+      "case": "h5ad-to-zarr",
+      "contender": "anndata (in memory)",
+      "wall_s": 5.804,
+      "maxrss_bytes": 785928192,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 136819009,
+      "output_files": 55,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        5.82,
+        5.836,
+        5.804
+      ]
+    },
+    {
+      "case": "h5ad-to-zarr",
+      "contender": "scanpy",
+      "status": "n/a",
+      "note": "no streaming converter; scanpy defers to anndata"
+    },
+    {
+      "case": "inspect",
+      "contender": "adata-cli",
+      "wall_s": 0.749,
+      "maxrss_bytes": 88027136,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 0,
+      "output_files": 0,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        0.871,
+        0.81,
+        0.749
+      ]
+    },
+    {
+      "case": "inspect",
+      "contender": "anndata (read_elem on obs)",
+      "wall_s": 1.607,
+      "maxrss_bytes": 168550400,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 0,
+      "output_files": 0,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        1.657,
+        1.607,
+        1.607
+      ]
+    },
+    {
+      "case": "inspect",
+      "contender": "anndata (full load)",
+      "wall_s": 3.029,
+      "maxrss_bytes": 592351232,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 0,
+      "output_files": 0,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        3.073,
+        3.059,
+        3.029
+      ]
+    },
+    {
+      "case": "export-obs",
+      "contender": "adata-cli",
+      "wall_s": 0.892,
+      "maxrss_bytes": 102162432,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 1798116,
+      "output_files": 1,
+      "stderr_tail": "Wrote /home/runner/work/_temp/bench/out/export-obs.csv",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        0.9,
+        0.892,
+        0.911
+      ]
+    },
+    {
+      "case": "export-obs",
+      "contender": "anndata (read_elem on obs)",
+      "wall_s": 1.628,
+      "maxrss_bytes": 169267200,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 1798110,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        1.628,
+        1.648,
+        1.678
+      ]
+    },
+    {
+      "case": "export-obs",
+      "contender": "anndata (full load)",
+      "wall_s": 3.101,
+      "maxrss_bytes": 592482304,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 1798110,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        3.17,
+        3.109,
+        3.101
+      ]
+    },
+    {
+      "case": "split-by-sample",
+      "contender": "adata-cli",
+      "wall_s": 6.983,
+      "maxrss_bytes": 231260160,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 300973416,
+      "output_files": 9,
+      "stderr_tail": "\u2713 Subsetting var       \n\u2713 Subsetting X         \n\u2713 Subsetting obsm:X_pca\n\u2713 Subsetting uns       \nManifest written to /home/runner/work/_temp/bench/out/split-by-sample-out/ci-0_manifest.csv\nWrote 8 stores to /home/runner/work/_temp/bench/out/split-by-sample-out",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        7.052,
+        7.013,
+        6.983
+      ]
+    },
+    {
+      "case": "split-by-sample",
+      "contender": "anndata (hand-written loop)",
+      "wall_s": 7.66,
+      "maxrss_bytes": 694308864,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 301681470,
+      "output_files": 8,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        7.669,
+        7.66,
+        7.703
+      ]
+    },
+    {
+      "case": "ls",
+      "contender": "adata-cli",
+      "wall_s": 0.739,
+      "maxrss_bytes": 86413312,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 0,
+      "output_files": 0,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        0.739,
+        0.759,
+        0.749
+      ]
+    },
+    {
+      "case": "ls",
+      "contender": "h5py (visit)",
+      "wall_s": 1.487,
+      "maxrss_bytes": 144293888,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 0,
+      "output_files": 0,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        1.518,
+        1.557,
+        1.487
+      ]
+    },
+    {
+      "case": "ls",
+      "contender": "h5ls -r",
+      "wall_s": 0.0,
+      "maxrss_bytes": 0,
+      "exit_code": 127,
+      "status": "n/a",
+      "output_bytes": 0,
+      "output_files": 0,
+      "stderr_tail": "h5ls is not installed",
+      "input_bytes": 291157799,
+      "runs": 1,
+      "wall_s_all": [
+        0.0
+      ]
+    },
+    {
+      "case": "create",
+      "contender": "adata-cli",
+      "wall_s": 0.81,
+      "maxrss_bytes": 99807232,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 3395320,
+      "output_files": 1,
+      "stderr_tail": "Created /home/runner/work/_temp/bench/out/create.h5ad (50000 obs x 20000 var, empty)",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        0.81,
+        0.81,
+        0.811
+      ]
+    },
+    {
+      "case": "create",
+      "contender": "anndata",
+      "wall_s": 8.588,
+      "maxrss_bytes": 243879936,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 49249074,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        8.605,
+        8.588,
+        8.629
+      ]
+    },
+    {
+      "case": "export-array",
+      "contender": "adata-cli",
+      "wall_s": 0.769,
+      "maxrss_bytes": 90546176,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 10000128,
+      "output_files": 1,
+      "stderr_tail": "Wrote /home/runner/work/_temp/bench/out/export-array.npy",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        0.822,
+        0.771,
+        0.769
+      ]
+    },
+    {
+      "case": "export-array",
+      "contender": "anndata (read_elem)",
+      "wall_s": 1.518,
+      "maxrss_bytes": 162222080,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 10000128,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        1.518,
+        1.567,
+        1.558
+      ]
+    },
+    {
+      "case": "export-array",
+      "contender": "anndata (full load)",
+      "wall_s": 3.049,
+      "maxrss_bytes": 592412672,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 10000128,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        3.102,
+        3.049,
+        3.058
+      ]
+    },
+    {
+      "case": "export-sparse",
+      "contender": "adata-cli",
+      "wall_s": 13.275,
+      "maxrss_bytes": 260276224,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 661315639,
+      "output_files": 1,
+      "stderr_tail": "Wrote /home/runner/work/_temp/bench/out/export-sparse.mtx",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        13.275,
+        13.332,
+        13.315
+      ]
+    },
+    {
+      "case": "export-sparse",
+      "contender": "anndata (sparse_dataset)",
+      "wall_s": 6.61,
+      "maxrss_bytes": 975704064,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 661616487,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        6.678,
+        6.61,
+        6.647
+      ]
+    },
+    {
+      "case": "export-sparse",
+      "contender": "anndata (full load)",
+      "wall_s": 6.737,
+      "maxrss_bytes": 784031744,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 661616487,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        6.765,
+        6.737,
+        6.804
+      ]
+    },
+    {
+      "case": "import-dataframe",
+      "contender": "adata-cli",
+      "wall_s": 1.414,
+      "maxrss_bytes": 137728000,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 295982071,
+      "output_files": 1,
+      "stderr_tail": "Imported 50000 rows x 5 columns into 'obs' (1 categorical)\nCopied /home/runner/work/_temp/bench/fixtures/ci-0.h5ad \u2192 /home/runner/work/_temp/bench/out/import-dataframe.h5ad",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        1.414,
+        1.455,
+        1.486
+      ]
+    },
+    {
+      "case": "import-dataframe",
+      "contender": "anndata",
+      "wall_s": 6.764,
+      "maxrss_bytes": 602349568,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 291188133,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        6.844,
+        6.764,
+        6.792
+      ]
+    },
+    {
+      "case": "import-10x-mtx",
+      "contender": "adata-cli",
+      "wall_s": 20.087,
+      "maxrss_bytes": 385863680,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 279168353,
+      "output_files": 1,
+      "stderr_tail": "Converting /home/runner/work/_temp/bench/out/import-10x-mtx-ci-0-sidecar: 10x mtx (10x v3) \u2192 h5ad, 50,000 barcodes x 20,000 features (Gene Expression 20,000), 50,000,000 entries\nWrote /home/runner/work/_temp/bench/out/import-10x-mtx.h5ad",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        20.087,
+        20.17,
+        20.137
+      ]
+    },
+    {
+      "case": "import-10x-mtx",
+      "contender": "scanpy",
+      "wall_s": 14.172,
+      "maxrss_bytes": 3323637760,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 284633918,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        14.229,
+        14.172,
+        14.204
+      ]
+    },
+    {
+      "case": "import-xenium",
+      "contender": "adata-cli",
+      "wall_s": 12.197,
+      "maxrss_bytes": 263786496,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 131882712,
+      "output_files": 1,
+      "stderr_tail": "Converting /home/runner/work/_temp/bench/out/import-xenium-ci-0-sidecar: Xenium \u2192 h5ad, 50,000 barcodes x 20,000 features (Gene Expression 20,000), cells from cells.csv.gz, analysis: clusters\nWrote /home/runner/work/_temp/bench/out/import-xenium.h5ad",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        12.197,
+        12.567,
+        12.518
+      ]
+    },
+    {
+      "case": "import-xenium",
+      "contender": "scanpy",
+      "wall_s": 8.05,
+      "maxrss_bytes": 716091392,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 280329907,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        8.107,
+        8.162,
+        8.05
+      ]
+    },
+    {
+      "case": "import-visium-cells",
+      "contender": "adata-cli",
+      "wall_s": 13.688,
+      "maxrss_bytes": 238710784,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 131830480,
+      "output_files": 1,
+      "stderr_tail": "Converting /home/runner/work/_temp/bench/out/import-visium-cells-ci-0-sidecar: Space Ranger (Visium HD, segmented cells) \u2192 h5ad, 50,000 barcodes x 20,000 features (Gene Expression 20,000), centroids and areas from cell_segmentations.geojson, library 'bench', analysis: clusters\nWarning: No spatial/tissue_hires_image.png; uns['spatial'] will have no hires image.\nWarning: No spatial/tissue_lowres_image.png; uns['spatial'] will have no lowres image.\nWrote /home/runner/work/_temp/bench/out/import-visium-cells.h5ad",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        13.688,
+        14.009,
+        14.302
+      ]
+    },
+    {
+      "case": "import-visium-cells",
+      "contender": "scanpy",
+      "wall_s": 9.914,
+      "maxrss_bytes": 775368704,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 281167941,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        13.782,
+        9.932,
+        9.914
+      ]
+    },
+    {
+      "case": "import-csv",
+      "contender": "adata-cli",
+      "wall_s": 10.494,
+      "maxrss_bytes": 186535936,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 56481401,
+      "output_files": 1,
+      "stderr_tail": "Converting /home/runner/work/_temp/bench/out/import-csv-ci-0-sidecar.csv: text (comma, row names) \u2192 h5ad, 10,000 cells x 20,000 genes, int32\nWrote /home/runner/work/_temp/bench/out/import-csv.h5ad",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        10.494,
+        10.607,
+        10.562
+      ]
+    },
+    {
+      "case": "import-csv",
+      "contender": "anndata",
+      "wall_s": 16.747,
+      "maxrss_bytes": 1786658816,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 44694860,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        16.775,
+        16.747,
+        16.85
+      ]
+    },
+    {
+      "case": "concat-outer",
+      "contender": "adata-cli",
+      "wall_s": 12.367,
+      "maxrss_bytes": 248365056,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 583593994,
+      "output_files": 1,
+      "stderr_tail": "Concatenating 2 stores: 100000 obs x 20000 var (outer join)\n  ci-0: 50000 obs from ci-0.h5ad\n  ci-1: 50000 obs from ci-1.h5ad\nWrote /home/runner/work/_temp/bench/out/concat-outer.h5ad (100000 obs x 20000 var)",
+      "input_bytes": 582307186,
+      "runs": 3,
+      "wall_s_all": [
+        12.379,
+        12.502,
+        12.367
+      ]
+    },
+    {
+      "case": "concat-outer",
+      "contender": "anndata (concat_on_disk)",
+      "wall_s": 6.247,
+      "maxrss_bytes": 331341824,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 832374768,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 582307186,
+      "runs": 3,
+      "wall_s_all": [
+        6.338,
+        6.247,
+        6.307
+      ]
+    },
+    {
+      "case": "concat-outer",
+      "contender": "anndata (in memory)",
+      "wall_s": 11.999,
+      "maxrss_bytes": 1846366208,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 580294281,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 582307186,
+      "runs": 3,
+      "wall_s_all": [
+        12.074,
+        12.0,
+        11.999
+      ]
+    },
+    {
+      "case": "recast-narrow",
+      "contender": "adata-cli",
+      "wall_s": 2.525,
+      "maxrss_bytes": 136175616,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 415394541,
+      "output_files": 1,
+      "stderr_tail": "X: float64 -> float32: every value round-trips\nConverting 1 matrix/matrices: X\nWrote /home/runner/work/_temp/bench/out/recast-narrow.h5ad",
+      "input_bytes": 815612312,
+      "runs": 3,
+      "wall_s_all": [
+        2.59,
+        2.528,
+        2.525
+      ]
+    },
+    {
+      "case": "recast-narrow",
+      "contender": "anndata (in memory)",
+      "wall_s": 3.726,
+      "maxrss_bytes": 1392607232,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 417296752,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 815612312,
+      "runs": 3,
+      "wall_s_all": [
+        3.726,
+        3.747,
+        3.756
+      ]
+    },
+    {
+      "case": "recast-narrow",
+      "contender": "scanpy",
+      "status": "n/a",
+      "note": "no dtype rewrite; scanpy defers to anndata"
+    },
+    {
+      "case": "recast-narrow-lzf",
+      "contender": "adata-cli",
+      "wall_s": 8.14,
+      "maxrss_bytes": 145088512,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 291143660,
+      "output_files": 1,
+      "stderr_tail": "X: float64 -> float32: every value round-trips\nConverting 1 matrix/matrices: X\nWrote /home/runner/work/_temp/bench/out/recast-narrow-lzf.h5ad",
+      "input_bytes": 302534504,
+      "runs": 3,
+      "wall_s_all": [
+        8.198,
+        8.14,
+        8.174
+      ]
+    },
+    {
+      "case": "recast-narrow-lzf",
+      "contender": "anndata (in memory)",
+      "wall_s": 7.941,
+      "maxrss_bytes": 1393356800,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 291157795,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 302534504,
+      "runs": 3,
+      "wall_s_all": [
+        7.941,
+        7.946,
+        7.948
+      ]
+    },
+    {
+      "case": "convert-layout",
+      "contender": "adata-cli (streaming)",
+      "wall_s": 15.418,
+      "maxrss_bytes": 217600000,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 296958781,
+      "output_files": 1,
+      "stderr_tail": "Converting 1 matrix/matrices: X\nTransposing 50,000,000 nonzeros through 48 buckets\nWrote /home/runner/work/_temp/bench/out/convert-layout.h5ad",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        15.46,
+        15.601,
+        15.418
+      ]
+    },
+    {
+      "case": "convert-layout",
+      "contender": "adata-cli (--in-memory)",
+      "wall_s": 11.444,
+      "maxrss_bytes": 2308014080,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 296959140,
+      "output_files": 1,
+      "stderr_tail": "Converting 1 matrix/matrices: X\nWrote /home/runner/work/_temp/bench/out/convert-layout.h5ad",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        11.539,
+        11.479,
+        11.444
+      ]
+    },
+    {
+      "case": "convert-layout",
+      "contender": "anndata (in memory)",
+      "wall_s": 7.058,
+      "maxrss_bytes": 993075200,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 296971995,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 291157799,
+      "runs": 3,
+      "wall_s_all": [
+        7.082,
+        7.058,
+        7.118
+      ]
+    },
+    {
+      "case": "rss-vs-size",
+      "contender": "adata-cli",
+      "wall_s": 12.664,
+      "maxrss_bytes": 265015296,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 583593994,
+      "output_files": 1,
+      "stderr_tail": "Concatenating 2 stores: 100000 obs x 20000 var (inner join)\n  ci-0: 50000 obs from ci-0.h5ad\n  ci-1: 50000 obs from ci-1.h5ad\nWrote /home/runner/work/_temp/bench/out/rss-vs-size.h5ad (100000 obs x 20000 var)",
+      "input_bytes": 582307186,
+      "runs": 3,
+      "wall_s_all": [
+        12.847,
+        12.892,
+        12.664
+      ]
+    },
+    {
+      "case": "rss-vs-size",
+      "contender": "anndata (in memory)",
+      "wall_s": 11.93,
+      "maxrss_bytes": 1846128640,
+      "exit_code": 0,
+      "status": "ok",
+      "output_bytes": 580294281,
+      "output_files": 1,
+      "stderr_tail": "",
+      "input_bytes": 582307186,
+      "runs": 3,
+      "wall_s_all": [
+        11.93,
+        12.126,
+        12.059
+      ]
+    }
+  ]
+}
