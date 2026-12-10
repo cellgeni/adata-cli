@@ -54,6 +54,17 @@ def _namespace(names: Sequence[str], *, portable: bool) -> None:
         taken.add(key)
 
 
+def _copyable_namespace(frame: Any, portable: bool) -> None:
+    if not portable:
+        return
+    taken = set()
+    for name in frame.keys():
+        key = same_file_key(name)
+        if key in taken:
+            raise ValueError(f"Frame member {name!r} collides with another name in a Zarr copy.")
+        taken.add(key)
+
+
 def _check_column(obj: Any, frame: Any, n: int) -> None:
     arrays = [obj]
     if is_group(obj):
@@ -102,6 +113,9 @@ def plan_index(root: Any, path: str, column: str, *, keep_old: Optional[str],
     if not (path in ("obs", "var", "raw/var") or path.startswith(("uns/", "obsm/", "varm/", "raw/varm/"))):
         raise ValueError(f"{path!r} is not an AnnData dataframe path.")
     frame = _frame(root, path)
+    # Even a member dropped by the transform exists in the preceding
+    # staged copy. Refuse aliases before that copy can overwrite a member.
+    _copyable_namespace(frame, portable)
     old, index = resolve_index(frame)
     if column == index:
         raise ValueError(f"{column!r} is already the index of {path!r}; nothing to change.")
@@ -116,6 +130,7 @@ def plan_index(root: Any, path: str, column: str, *, keep_old: Optional[str],
     aligned = tuple(str(child.name).strip("/") for child in aligned_frames(root, path))
     for child_path in aligned:
         child = root[child_path]
+        _copyable_namespace(child, portable)
         old_child, child_index = resolve_index(child)
         if element_len(old_child) != n:
             raise ValueError(f"Aligned dataframe {child_path!r} has a different row count from {path!r}.")

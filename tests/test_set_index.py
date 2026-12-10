@@ -367,6 +367,16 @@ def test_a_zarr_output_checks_the_complete_new_namespace(new_store, monkeypatch,
         set_index(source, "obs", "barcode", source.with_name("out.zarr"), QUIET, keep_old=name)
 
 
+def test_a_dropped_index_alias_is_refused_before_the_staged_zarr_copy(tmp_path, monkeypatch):
+    """The old index exists during copying even when --drop-old removes it later."""
+    source = tmp_path / "in.h5ad"
+    obj = ad.AnnData(np.zeros((3, 2)), obs=pd.DataFrame({"barcode": list("xyz")}, index=pd.Index(list("abc"), name="BARCODE")))
+    obj.write_h5ad(source)
+    monkeypatch.setattr(command, "copy_for_index", lambda *args: pytest.fail("copied aliased frame members"))
+    with pytest.raises(ValueError, match="Zarr copy"):
+        set_index(source, "obs", "barcode", tmp_path / "out.zarr", QUIET, drop_old=True)
+
+
 @pytest.mark.parametrize("kind", ["wide", "short", "group"])
 def test_a_non_column_target_is_refused_before_copying(new_store, monkeypatch, kind):
     source, reopen = _source(new_store)
