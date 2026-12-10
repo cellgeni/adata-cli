@@ -40,7 +40,8 @@ The 0.17 audit work continues independently.
 - [x] Command-scoped worker configuration, affinity/scheduler limits,
   ordered task queues and a shared byte allowance.
 - [x] Shared `--threads` / `ADATA_THREADS` options and documentation.
-- [ ] Worker and CLI checks, then the full unit and cost suites.
+- [x] Worker/CLI and docs checks (598 passed), unit coverage (4,842 passed,
+  9 skipped; 96.51%) and cost guards (249 passed), Python 3.12.13.
 - [ ] Parallel eligible HDF5 gzip writes, followed by the remaining 0.18
   workstreams in the approved plan; no version bump or release yet.
 
