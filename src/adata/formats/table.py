@@ -36,10 +36,18 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 import numpy as np
 
 from adata.elements import spec
-from adata.elements.strings import string_dtype_for
+from adata.elements.strings import is_string_dtype, string_dtype_for
 from adata.elements.write import create_categorical, set_column_order, write_string_array
 from adata.formats.textio import iter_line_blocks, open_binary
-from adata.storage import create_dataset, is_zarr_group
+from adata.storage import (
+    VLEN_ELEMENT_BYTES,
+    RowWriter,
+    backend_chunks,
+    create_dataset,
+    fit_chunks,
+    is_zarr_group,
+    row_bands,
+)
 from adata.util.names import natural_sorted
 
 #: Distinct values tracked per text column before it is left as strings.
@@ -393,6 +401,29 @@ def column_values(scan: TableScan, column: Column, values: List[str], lookup: Di
     return np.array(["" if v in NA_VALUES else v for v in values], dtype=object)
 
 
+def create_rows(parent: Any, name: str, shape: Sequence[int], dtype: Any) -> Any:
+    """An array of `shape`, to be filled front to back a block of rows at a
+    time through `RowWriter`: on Zarr in the chunks zarr would choose, cut
+    to what a writer holds, so that each chunk is written once; on HDF5
+    contiguous, as anndata writes it uncompressed. Text is reckoned at
+    `VLEN_ELEMENT_BYTES` a value, the width a copy assumes for it."""
+    shape = tuple(int(n) for n in shape)
+    backend = "zarr" if is_zarr_group(parent) else "hdf5"
+    itemsize = VLEN_ELEMENT_BYTES if is_string_dtype(dtype) else np.dtype(dtype).itemsize
+    kw = fit_chunks(
+        backend_chunks(parent, {}, shape, dtype), shape, backend=backend, itemsize=itemsize
+    )
+    return create_dataset(parent, name, shape=shape, dtype=dtype, **kw)
+
+
+def as_stored(values: Any, target: Any) -> Any:
+    """A block of `values` for `target`: text in the target's own dtype
+    (zarr's StringDType, h5py's objects), which a writer's buffer holds
+    more compactly than Python strings and the write need not convert;
+    anything else as it is."""
+    return np.asarray(values, dtype=target.dtype) if is_string_dtype(target.dtype) else values
+
+
 def write_table(
     parent: Any,
     name: str,
@@ -404,7 +435,10 @@ def write_table(
     """Pass 2: the table as a `dataframe` named `name` under `parent`.
 
     Every array is created at its full length first and filled a block of
-    rows at a time, so memory is set by the block, not by the table.
+    rows at a time, so memory is set by the block, not by the table. Each
+    is written through `RowWriter`, a whole chunk at a time: blocks of a
+    megabyte of text written straight into zarr's own chunks encoded each
+    chunk once a block, the index 17 times over (F225).
     """
     n = scan.n_rows if rows is None else int(rows.size)
     backend = "zarr" if is_zarr_group(parent) else "hdf5"
@@ -413,23 +447,29 @@ def write_table(
     group.attrs["_index"] = "_index"
     set_column_order(group, [c.name for c in scan.columns])
 
-    index = create_dataset(group, "_index", shape=(n,), dtype=string_dtype_for(backend))
+    index = create_rows(group, "_index", (n,), string_dtype_for(backend))
     spec.set_encoding(index, spec.STRING_ARRAY)
     targets, lookups = create_columns(group, scan, n)
+    index_writer = RowWriter(index)
+    writers = {key: RowWriter(target) for key, target in targets.items()}
 
     used = {name: np.zeros(len(lookup), dtype=bool) for name, lookup in lookups.items()}
     written = 0
     for names, block in iter_table_blocks(scan, rows=rows, block_bytes=block_bytes):
         end = written + len(names)
-        index[written:end] = np.asarray(names, dtype=object)
+        if end > n:
+            raise ValueError(f"{scan.path.name} changed while it was read: more than {n:,} rows.")
+        index_writer.write(as_stored(names, index))
         for column in scan.columns:
             values = column_values(scan, column, block[column.name], lookups.get(column.name, {}))
-            targets[column.name][written:end] = values
+            writers[column.name].write(as_stored(values, targets[column.name]))
             if column.name in used:
                 used[column.name][values[values >= 0]] = True
         written = end
     if written != n:
         raise ValueError(f"{scan.path.name} changed while it was read: {written:,} rows, not {n:,}.")
+    for writer in (index_writer, *writers.values()):
+        writer.flush()
     if rows is not None:
         for name, seen in used.items():
             if not seen.all():
@@ -441,7 +481,8 @@ def create_columns(
     group: Any, scan: TableScan, n: int, *, exclude: Sequence[str] = ()
 ) -> Tuple[Dict[str, Any], Dict[str, Dict[str, int]]]:
     """Each column of `scan` but those in `exclude`, created at length `n`
-    in `group` as anndata would store it, to be filled a block at a time.
+    in `group` as anndata would store it, to be filled a block at a time
+    through `RowWriter` (`create_rows`).
 
     Returns the arrays by name, and each categorical's category lookup for
     `column_values`.
@@ -459,7 +500,7 @@ def create_columns(
             lookups[column.name] = {c: i for i, c in enumerate(categories)}
             continue
         dtype = string_dtype_for(backend) if kind == "str" else np.dtype(kind)
-        targets[column.name] = create_dataset(group, column.name, shape=(n,), dtype=dtype)
+        targets[column.name] = create_rows(group, column.name, (n,), dtype)
         spec.set_encoding(
             targets[column.name], spec.STRING_ARRAY if kind == "str" else spec.ARRAY
         )
@@ -467,7 +508,11 @@ def create_columns(
 
 
 def drop_unused(group: Any, name: str, used: np.ndarray, n: int, block_rows: int) -> None:
-    """Remove categories no written row uses, as anndata does on subsetting."""
+    """Remove categories no written row uses, as anndata does on subsetting.
+
+    The `n` codes are rewritten in place, read in bands of whole chunks and
+    written through `RowWriter`: rewritten a block of `block_rows` at a
+    time, each chunk was decoded and encoded once a block (F225)."""
     remap = np.full(used.size + 1, -1, dtype=np.int64)  # the last slot maps -1
     remap[:-1][used] = np.arange(int(used.sum()))
     categorical = group[name]
@@ -475,9 +520,14 @@ def drop_unused(group: Any, name: str, used: np.ndarray, n: int, block_rows: int
     del categorical["categories"]
     write_string_array(categorical, "categories", categories)
     codes = categorical["codes"]
-    for lo in range(0, n, block_rows):
-        block = np.asarray(codes[lo : lo + block_rows], dtype=np.int64)
-        codes[lo : lo + block.size] = remap[block]
+    # The writer holds a unit's rows until all of them are given, and a
+    # band is read before any of its rows is: no row is read once written.
+    writer = RowWriter(codes)
+    for lo, hi in row_bands(codes, block_rows):
+        writer.write(remap[np.asarray(codes[lo:hi], dtype=np.int64)])
+    writer.flush()
+    if writer.rows != n:  # pragma: no cover - a categorical made for n rows
+        raise ValueError(f"{name!r} holds {writer.rows:,} codes, not {n:,}.")
 
 
 def read_small_table(
@@ -513,8 +563,9 @@ def write_text_column(
     would write it: a categorical when it repeats a value, else strings.
 
     Pass 1 collects the distinct values, up to `CATEGORY_CAP`; pass 2 writes
-    codes in anndata's (natural) category order, or the strings themselves.
-    Values in `missing` are gaps: no category, code -1.
+    codes in anndata's (natural) category order, or the strings themselves,
+    through `RowWriter` (F225). Values in `missing` are gaps: no category,
+    code -1.
     """
     gaps = frozenset(missing)
     seen: Optional[Set[str]] = set()
@@ -530,14 +581,16 @@ def write_text_column(
         target = create_categorical(parent, name, categories, n)
         convert = lambda block: np.array([lookup.get(v, -1) for v in block], dtype=np.int64)  # noqa: E731
     else:
-        target = create_dataset(parent, name, shape=(n,), dtype=string_dtype_for(backend))
+        target = create_rows(parent, name, (n,), string_dtype_for(backend))
         spec.set_encoding(target, spec.STRING_ARRAY)
-        convert = lambda block: np.asarray(list(block), dtype=object)  # noqa: E731
-    written = 0
+        convert = lambda block: as_stored(list(block), target)  # noqa: E731
+    writer = RowWriter(target)
     for block in blocks():
         values = convert(block)
-        target[written : written + values.size] = values
-        written += values.size
-    if written != n:
-        raise ValueError(f"Column {name!r} has {written:,} values, not {n:,}.")
+        if writer.rows + values.size > n:
+            raise ValueError(f"Column {name!r} has more than {n:,} values.")
+        writer.write(values)
+    writer.flush()
+    if writer.rows != n:
+        raise ValueError(f"Column {name!r} has {writer.rows:,} values, not {n:,}.")
     return parent[name]

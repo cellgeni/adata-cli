@@ -251,6 +251,19 @@ def _chunk_grid(array: Any, *, write: bool) -> Any:
     return getattr(array, "chunks", None)
 
 
+def encoded_once(array: Any) -> Any:
+    """The bytes `count_io` reckons encoded when every unit of `array` (its
+    shards, else its chunks) is written once, whole: the encoded bytes of a
+    writer that obeys the RowWriter rule. None for a contiguous array."""
+    grid = _chunk_grid(array, write=True)
+    if not grid:
+        return None
+    units = 1
+    for extent, size in zip(array.shape, grid):
+        units *= -(-int(extent) // int(size))
+    return units * _unit_bytes(array, grid)
+
+
 def _axis_indices(key: Any, extent: int, size: int) -> np.ndarray:
     """The chunk indices along one axis a key touches, sorted."""
     if isinstance(key, (int, np.integer)):

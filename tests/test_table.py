@@ -342,3 +342,104 @@ def test_a_quoted_newline_does_not_pass_for_two_numbers(tmp_path):
     assert scan.dtype_of(scan.columns[0]) == "str"
     assert pd.read_csv(path)["a"].tolist() == ["1\n2", "3", "4"]
     assert _read_back(tmp_path, scan)["a"].tolist() == ["1\n2", "3", "4"]
+
+
+def _open_store(path: Path, fmt: str, mode: str = "w"):
+    """A store of the backend `fmt` names, at `path`."""
+    from adata.storage import open_store
+
+    return open_store(path, mode, zarr_format=None if fmt == "h5ad" else int(fmt[-1]))
+
+def _arrays(group, prefix: str = ""):
+    """Every array under `group`, by path."""
+    for key in group.keys():
+        node = group[key]
+        if hasattr(node, "shape"):
+            yield prefix + key, node
+        else:
+            yield from _arrays(node, f"{prefix}{key}/")
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
+@pytest.mark.parametrize("subset", [False, True], ids=["all-rows", "some-rows"])
+def test_a_table_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt, subset):
+    """F225: `write_table` wrote each block of rows, a megabyte of text,
+    straight into arrays in zarr's own chunks, so each chunk was encoded
+    once a block: `import dataframe` of 400,000 rows into Zarr v3 encoded
+    the index 17 times over and the numbers 3 times, and the codes
+    `drop_unused` rewrites for a subset of rows (Parse) were rewritten a
+    block at a time too. Every array goes through `RowWriter` now, in
+    chunks cut to what it holds, each chunk encoded once a pass. An h5ad's
+    columns stay contiguous, as anndata writes them."""
+    import adata.storage as storage
+    from tests.perf_counters import count_io, encoded_once
+
+    # Units of a few hundred rows, blocks of about ten: many blocks a unit.
+    monkeypatch.setattr(storage, "WRITE_UNIT_BYTES", 4 << 10)
+    n = 2_000
+    rows = ["id,count,frac,label,note"] + [
+        f"c{i},{i * 7},{i / 8},{'c' if i == 1 else 'ab'[i % 2]},note {i}" for i in range(n)
+    ]
+    path = _write(tmp_path, "\n".join(rows) + "\n")
+    scan = scan_table(path, index="id")
+    picked = np.arange(0, n, 2) if subset else None  # leaves only "a": drop_unused
+    store = tmp_path / ("t.h5ad" if fmt == "h5ad" else "t.zarr")
+    with _open_store(store, fmt) as out, count_io() as io:
+        write_table(out.root, "obs", scan, rows=picked, block_bytes=256)
+
+    with _open_store(store, fmt, "r") as out:
+        group = out.root
+        written = dict(_arrays(group["obs"]))
+        for key, array in written.items():
+            if key.endswith("categories"):
+                continue  # written whole, not a block at a time
+            name = next(k for k in io.encoded_by_name if k.strip("/") == f"obs/{key}")
+            once = encoded_once(array)
+            if fmt == "h5ad":
+                assert once is None, f"{key} is chunked: an h5ad's columns stay contiguous"
+                continue
+            # Codes a subset leaves categories unused in are written twice:
+            # once as read, once remapped by `drop_unused`.
+            passes = 2 if subset and key == "label/codes" else 1
+            assert io.encoded_by_name[name] == passes * once, (
+                f"obs/{key} encoded {io.encoded_by_name[name] / once:.1f} times its units"
+            )
+        assert written["_index"].shape == (len(picked) if subset else n,)
+        expected = _expected(path, rows=None if picked is None else picked.tolist())
+        if fmt != "h5ad":
+            # anndata reads a Zarr `string-array` as objects, an h5ad's as str.
+            expected = expected.astype(
+                {c: object for c in expected.columns if isinstance(expected[c].dtype, pd.StringDtype)}
+            )
+        _same(read_elem(group["obs"]), expected)
+
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("fmt", ["zarr2", "zarr3"])
+@pytest.mark.parametrize("repeats", [False, True], ids=["strings", "categorical"])
+def test_a_text_column_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt, repeats):
+    """F225: `write_text_column`, which the loom import writes its text
+    attributes with, wrote each block straight into zarr's own chunks too,
+    each chunk encoded once a block. It writes through `RowWriter` now."""
+    import zarr
+
+    import adata.storage as storage
+    from adata.formats.table import write_text_column
+    from tests.perf_counters import count_io, encoded_once
+
+    monkeypatch.setattr(storage, "WRITE_UNIT_BYTES", 4 << 10)
+    n = 2_000
+    values = [f"t{i % 3}" if repeats else f"text {i}" for i in range(n)]
+    store = tmp_path / "t.zarr"
+    with _open_store(store, fmt) as out, count_io() as io:
+        write_text_column(out.root, "attr", n, lambda: (values[lo : lo + 37] for lo in range(0, n, 37)))
+    root = zarr.open_group(str(store), mode="r")
+    key = "attr/codes" if repeats else "attr"
+    name = next(k for k in io.encoded_by_name if k.strip("/") == key)
+    assert io.encoded_by_name[name] == encoded_once(root[key]), (
+        f"{key} encoded {io.encoded_by_name[name] / encoded_once(root[key]):.1f} times its units"
+    )
+    got = read_elem(root["attr"])
+    assert list(np.asarray(got, dtype=object)) == values

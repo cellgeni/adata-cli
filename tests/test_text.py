@@ -425,14 +425,6 @@ def test_nan_with_parentheses_is_refused_as_anndata_refuses_it(tmp_path):
     assert "line 2, column 2: 'nan(1)' is not a number" in _out(result)
 
 
-def _written_units(array) -> int:
-    """Bytes of every unit of `array` (its shards, else its chunks) once."""
-    unit = tuple(getattr(array, "shards", None) or array.chunks)
-    units = 1
-    for extent, size in zip(array.shape, unit):
-        units *= -(-int(extent) // int(size))
-    return units * int(np.prod(unit)) * array.dtype.itemsize
-
 
 @pytest.mark.perf
 @pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
@@ -448,7 +440,7 @@ def test_dense_x_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt):
 
     import adata.storage as storage
     from adata.conversion import text
-    from tests.perf_counters import count_io
+    from tests.perf_counters import count_io, encoded_once
 
     monkeypatch.setattr(text, "BLOCK_BYTES", 64 << 10)  # about 27 rows a block
     monkeypatch.setattr(storage, "WRITE_UNIT_BYTES", 512 << 10)  # 218 rows a chunk
@@ -461,10 +453,10 @@ def test_dense_x_is_written_a_whole_chunk_at_a_time(tmp_path, monkeypatch, fmt):
 
     if fmt == "h5ad":
         with h5py.File(out) as f:
-            stored, chunks = _written_units(f["X"]), f["X"].chunks
+            stored, chunks = encoded_once(f["X"]), f["X"].chunks
     else:
         x = zarr.open_group(str(out), mode="r")["X"]
-        stored, chunks = _written_units(x), x.chunks
+        stored, chunks = encoded_once(x), x.chunks
     name = next(k for k in io.encoded_by_name if k.strip("/") == "X")
     assert io.encoded_by_name[name] == stored, (
         f"X's chunks were encoded {io.encoded_by_name[name] / stored:.1f} times over"
