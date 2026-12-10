@@ -301,13 +301,9 @@ class XeniumImport(Converter):
 
 def _write_obs_index(root: Any, group: h5py.Group) -> Any:
     barcodes = group["barcodes"]
-    n = barcodes.shape[0]
     return write_obs_index(
-        root, n,
-        (
-            [str(v) for v in decode_str_array(np.asarray(barcodes[lo : lo + STRING_STEP]))]
-            for lo in range(0, n, STRING_STEP)
-        ),
+        root, barcodes.shape[0],
+        ([str(v) for v in decode_str_array(block)] for _, block in tenx.barcode_blocks(barcodes)),
     )
 
 
