@@ -202,8 +202,8 @@ def _axis(group: Any, n: int, what: str, *, whole: bool = False) -> _Axis:
     Text is stored at a fixed width, and costs that width for every value
     read, however short the value or compressed the dataset: a column wider
     than `TEXT_BYTES` a value is refused, and with `whole` (the genes', which
-    var holds whole) one holding more than `TEXT_BYTES` once read, or all of
-    them together more than that and than `STORED_RATIO` times what the
+    var holds whole) the text columns together when they would hold more
+    than `TEXT_BYTES` once read and more than `STORED_RATIO` times what the
     file stores of them (`check_held_whole`). So is a record or matrix
     wider than `TEXT_BYTES` a row, or any attribute stored in chunks that
     hold more, since a read unpacks whole chunks.
@@ -230,7 +230,7 @@ def _axis(group: Any, n: int, what: str, *, whole: bool = False) -> _Axis:
             axis.tables[name] = list(ds.dtype.names)
         elif ds.ndim == 1 or (ds.ndim == 2 and ds.shape[1] == 1):
             if ds.dtype.kind in "SU":
-                check_text_width(ds, rows=n if whole else None)
+                check_text_width(ds)
             else:
                 check_chunks(ds)
             axis.columns.append(name)

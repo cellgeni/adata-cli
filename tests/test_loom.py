@@ -747,9 +747,10 @@ def test_a_text_attribute_of_genes_holding_more_than_the_budget_is_refused(tmp_p
     """F218, as the audit built it: var holds the genes' attributes whole,
     and each was read whole, so a gzip'd `S100000` one of 2,000 genes, a few
     kilobytes on disk, took 195 MiB (and 26 GB a block on the cells' side).
-    One holding more than `TEXT_BYTES` once read is refused while planning,
-    before it is read or anything is written."""
-    from adata.elements.read import TEXT_BYTES
+    One that would hold more than `TEXT_BYTES` once read, and more than
+    `STORED_RATIO` times what the file stores of it, is refused while
+    planning, before it is read or anything is written."""
+    from adata.elements.read import STORED_RATIO, TEXT_BYTES
     from tests.perf_counters import count_io
 
     path = _wide_loom(tmp_path / "in.loom", where="row_attrs", n=2000, width=100_000)
@@ -758,10 +759,11 @@ def test_a_text_attribute_of_genes_holding_more_than_the_budget_is_refused(tmp_p
     with count_io() as io:
         result = _convert(path, "-o", out)
     assert result.exit_code == 1
-    assert (
-        "row_attrs/note in in.loom would hold 200,000,000 bytes once read, 2,000 rows "
-        f"of text stored 100,000 bytes wide: more than the {TEXT_BYTES:,} bytes"
-    ) in _out(result)
+    assert re.search(
+        r"row_attrs in in.loom would hold 200,\d{3},\d{3} bytes of text once read, from "
+        rf"[\d,]+ bytes stored: more than the {TEXT_BYTES:,} bytes of text adata reads whole, "
+        rf"and than {STORED_RATIO} times what the file stores", _out(result),
+    ), _out(result)
     assert "/row_attrs/note" not in io.largest_by_name, "refused before it was read"
     assert not out.exists()
 
@@ -770,6 +772,38 @@ def test_a_text_attribute_of_genes_holding_more_than_the_budget_is_refused(tmp_p
                        values=np.array([b"x" * i for i in range(20)], dtype="S100000"))
     _ok(small, "-o", out)
     assert _read(out).var["note"].astype(str).tolist() == ["x" * i for i in range(20)]
+
+
+def test_a_wide_gene_attribute_is_refused_only_past_what_the_file_stores(tmp_path, monkeypatch):
+    """F218, found in review: a gene attribute was refused on its declared
+    size alone, past `TEXT_BYTES` however much of it the file stored, so an
+    honest loom (60,000 genes with an attribute stored `S1200`, 72 MB
+    declared) could not convert. Past the budget, gene attributes are
+    refused only when they would also hold more than `STORED_RATIO` times
+    what the file stores of them. With the budget at 1 MiB, 2,000 honest
+    descriptions stored 1,200 bytes wide convert, read back as h5py stores
+    them; the same width never written is refused."""
+    from adata.elements import read as er
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 1 << 20)
+    n, width = 2000, 1200
+    rng = np.random.default_rng(0)
+    notes = ["".join(rng.choice(list("0123456789abcdef"), int(k))) for k in rng.integers(600, width, n)]
+    stored = np.array([v.encode() for v in notes], dtype=f"S{width}")
+    honest = _wide_loom(tmp_path / "honest.loom", where="row_attrs", n=n, width=width, values=stored)
+    with h5py.File(honest) as f:
+        ds = f["row_attrs/note"]
+        assert ds.size * ds.dtype.itemsize > 1 << 20  # past the budget, honestly
+        assert ds.size * ds.dtype.itemsize < er.STORED_RATIO * ds.id.get_storage_size()
+    out = tmp_path / "honest.h5ad"
+    _ok(honest, "-o", out)
+    assert _read(out).var["note"].astype(str).tolist() == notes
+
+    crafted = _wide_loom(tmp_path / "crafted.loom", where="row_attrs", n=n, width=width)
+    result = _convert(crafted, "-o", tmp_path / "crafted.h5ad")
+    assert result.exit_code == 1
+    assert "row_attrs in crafted.loom would hold" in _out(result)
+    assert not (tmp_path / "crafted.h5ad").exists()
 
 
 @pytest.mark.perf

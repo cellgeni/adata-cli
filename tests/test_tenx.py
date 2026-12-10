@@ -401,10 +401,11 @@ def _widen(path: Path, dataset: str, values, width: int) -> None:
 def test_feature_text_holding_more_than_the_budget_is_refused(tmp_path, layout):
     """F219, as the audit built it: a 10x matrix's features are read whole
     and were decoded into a numpy `<U` array, so 40 gzip'd names stored
-    2,000,000 bytes wide, a 90 KB file, made convert add 491 MB. A feature
-    dataset that would hold more than `TEXT_BYTES` once read is refused
-    while planning, before it is read or anything is written."""
-    from adata.elements.read import TEXT_BYTES
+    2,000,000 bytes wide, a 90 KB file, made convert add 491 MB. Features
+    that would hold more than `TEXT_BYTES` once read, and more than
+    `STORED_RATIO` times what the file stores of them, are refused while
+    planning, before they are read or anything is written."""
+    from adata.elements.read import STORED_RATIO, TEXT_BYTES
     from tests.perf_counters import count_io
 
     n, width = 40, 2_000_000
@@ -413,20 +414,21 @@ def test_feature_text_holding_more_than_the_budget_is_refused(tmp_path, layout):
     if layout == "v3":
         path = write_10x_h5(tmp_path / "crafted.h5", counts, barcodes=barcodes, ids=ids,
                             names=ids, types=["Gene Expression"] * n)
-        name = "matrix/features/name"
+        name, holder = "matrix/features/name", "matrix/features"
     else:
         path = write_10x_v2_h5(tmp_path / "crafted.h5", {"hg19": (counts, barcodes, ids, ids)})
-        name = "hg19/gene_names"
+        name, holder = "hg19/gene_names", "hg19"
     _widen(path, name, [b"N" * width] * n, width)
     assert path.stat().st_size < 1e6
     out = tmp_path / "out.h5ad"
     with count_io() as io:
         result = _convert(path, "-o", out)
     assert result.exit_code == 1
-    assert (
-        f"{name} in crafted.h5 would hold 80,000,000 bytes once read, 40 rows of text "
-        f"stored 2,000,000 bytes wide: more than the {TEXT_BYTES:,} bytes"
-    ) in _out(result)
+    assert re.search(
+        rf"{holder} in crafted.h5 would hold 80,0\d\d,\d{{3}} bytes of text once read, from "
+        rf"[\d,]+ bytes stored: more than the {TEXT_BYTES:,} bytes of text adata reads whole, "
+        rf"and than {STORED_RATIO} times what the file stores", _out(result),
+    ), _out(result)
     assert f"/{name}" not in io.largest_by_name, "refused before it was read"
     assert not out.exists()
 
@@ -434,6 +436,53 @@ def test_feature_text_holding_more_than_the_budget_is_refused(tmp_path, layout):
     _widen(path, name, [f"name{i}".encode() for i in range(n)], 100_000)
     _ok(path, "-o", out, "--var-names", "gene_symbols")
     assert list(_read(out).var_names) == [f"name{i}" for i in range(n)]
+
+
+def test_wide_features_are_refused_only_past_what_the_file_stores(tmp_path, monkeypatch):
+    """F219, found in review: each feature dataset was refused on its
+    declared size alone, past `TEXT_BYTES` however much of it the file
+    really stored, so an honest 10x file (2.3M ATAC peak ids stored 30
+    bytes wide declare 69 MB, from some 15 MB gzip'd) could not convert.
+    Past the budget, features are refused only when they would also hold
+    more than `STORED_RATIO` times what the file stores of them, as only a
+    crafted file does. With the budget at 1 MiB, 60,000 honest peak ids,
+    each dataset declaring more than the budget, convert, read back as h5py
+    stores them; the same width filled with one letter is refused."""
+    from adata.elements import read as er
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 1 << 20)
+    n = 60_000
+    rng = np.random.default_rng(0)
+    starts = rng.integers(0, 10**8, n)
+    peaks = [f"chr{1 + i % 22}:{s}-{s + int(w)}" for i, (s, w) in enumerate(zip(starts, rng.integers(200, 2000, n)))]
+    counts = np.zeros((3, n), dtype=np.int64)
+    counts[0, :5] = 1
+
+    def file(name, values):
+        path = write_10x_h5(tmp_path / name, counts, barcodes=["A", "B", "C"], ids=peaks,
+                            names=peaks, types=["Peaks"] * n)
+        with h5py.File(path, "a") as f:  # every one gzip'd, as Cell Ranger stores them
+            for key in ("id", "name", "feature_type", "genome"):
+                data = values if key in ("id", "name") else f[f"matrix/features/{key}"][...]
+                del f[f"matrix/features/{key}"]
+                f["matrix/features"].create_dataset(key, data=data, compression="gzip")
+        return path
+
+    honest = file("honest.h5", np.array([p.encode() for p in peaks]))
+    with h5py.File(honest) as f:
+        declared = sum(f[f"matrix/features/{k}"].size * f[f"matrix/features/{k}"].dtype.itemsize for k in ("id", "name"))
+        stored = sum(f[f"matrix/features/{k}"].id.get_storage_size() for k in ("id", "name"))
+    assert declared > 2 << 20 and declared < er.STORED_RATIO * stored  # each past the budget, honestly
+    out = tmp_path / "honest.h5ad"
+    _ok(honest, "-o", out, "--var-names", "gene_symbols")
+    assert list(_read(out).var_names) == peaks
+
+    width = max(map(len, peaks))
+    crafted = file("crafted.h5", np.full(n, b"N" * width, dtype=f"S{width}"))
+    result = _convert(crafted, "-o", tmp_path / "crafted.h5ad")
+    assert result.exit_code == 1
+    assert "matrix/features in crafted.h5 would hold" in _out(result)
+    assert not (tmp_path / "crafted.h5ad").exists()
 
 
 @pytest.mark.perf

@@ -28,10 +28,12 @@ from adata.storage import is_dataset, is_group, is_hdf5_dataset, refuse_outside_
 #: width for every row read, however short its values, and a compressed
 #: dataset reads back as wide as it says, so such a dataset is read as many
 #: rows at a time as this holds (`text_rows`, which caps a block and never
-#: grows one), and one whose single row is wider is refused. Text a
-#: converter holds whole (a loom's global attributes, which
-#: `conversion.scope.MAX_METADATA_BYTES` is this, and its gene attributes;
-#: a 10x matrix's features) may hold no more than this once read.
+#: grows one), and one whose single row is wider is refused. A loom's
+#: global attributes may hold no more than this once read
+#: (`conversion.scope.MAX_METADATA_BYTES` is this); other text a converter
+#: holds whole (a loom's gene attributes, a 10x matrix's features) is
+#: refused past this only when it also holds more than `STORED_RATIO`
+#: times what the file stores of it (`check_held`).
 #:
 #: Not `formats.textio.TEXT_BLOCK_BYTES`: that is the 16 MiB block raw text
 #: files (MTX, TSV, CSV) are read in, and the longest line their Matrix
@@ -154,15 +156,11 @@ def check_row_width(obj: Any) -> int:
     return width
 
 
-def check_text_width(obj: Any, *, rows: Optional[int] = None) -> int:
-    """Refuse a fixed-width text dataset one row of which, one chunk of
-    which (`check_chunks`), or `rows` rows of which hold more than
-    `TEXT_BYTES`; return its row's width.
-
-    `rows` is for text held whole (pass the dataset's length): what it holds
-    once read is its declared width times its rows, however little the file
-    stores, as `TEXT_BYTES` bounds a loom's global attributes.
-    """
+def check_text_width(obj: Any) -> int:
+    """Refuse a fixed-width text dataset one row of which, or one chunk of
+    which (`check_chunks`), holds more than `TEXT_BYTES`, so that no read of
+    it can hold less; return its row's width. What text held whole holds
+    once read is `check_held_whole`'s to bound."""
     width = text_width(obj)
     if width > TEXT_BYTES:
         raise ValueError(
@@ -171,12 +169,6 @@ def check_text_width(obj: Any, *, rows: Optional[int] = None) -> int:
         )
     if width:
         check_chunks(obj)
-    if rows is not None and width * rows > TEXT_BYTES:
-        raise ValueError(
-            f"{location(obj)} would hold {width * rows:,} bytes once read, "
-            f"{rows:,} rows of text stored {width:,} bytes wide: more than the "
-            f"{TEXT_BYTES:,} bytes of text adata reads whole."
-        )
     return width
 
 
@@ -206,14 +198,19 @@ def check_held(where: str, *, held: int, raw: int, stored: int) -> None:
 
 def check_held_whole(datasets: Sequence[Any], where: str) -> None:
     """Refuse text a converter holds whole together, as var holds a loom's
-    gene attributes or a 10x matrix's features, by `check_held`.
+    gene attributes or a 10x matrix's features, by `check_held`: past
+    `TEXT_BYTES` once read, and past `STORED_RATIO` times what the file
+    stores of it.
 
-    `check_text_width(rows=...)` bounds each dataset; their sum it does
-    not, so 16 gene attributes, each under it, took 1.2 GB from a 985 KB
-    loom. A value costs its str's header too (`VALUE_BYTES`), so text of
-    short values, or of none (variable-length text never written), costs
-    memory no width shows: 5,000,000 unwritten names took 606 MB from a
-    17 KB file. Only text is counted: `datasets` may hold numbers too.
+    Together, since each dataset under a bound left their sum unbounded:
+    16 gene attributes, each 60 MB once read, took 1.2 GB from a 985 KB
+    loom. And against what the file stores, never declared sizes alone,
+    which refused honest files: 2.3M ATAC peak ids stored 30 bytes wide
+    declare 69 MB, from some 15 MB gzip'd. A value costs its str's header
+    too (`VALUE_BYTES`), so text of short values, or of none
+    (variable-length text never written), costs memory no width shows:
+    5,000,000 unwritten names took 606 MB from a 17 KB file. Only text is
+    counted: `datasets` may hold numbers too.
     """
     texts = [ds for ds in datasets if np.dtype(ds.dtype).kind in TEXT_KINDS]
     values = [int(np.prod(tuple(ds.shape or ()), dtype=np.int64)) for ds in texts]

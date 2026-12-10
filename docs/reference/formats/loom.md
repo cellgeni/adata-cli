@@ -74,14 +74,14 @@ wrote them), which every value read costs however short it is or well
 the file compressed it. A cell's attribute is read as many values at a time
 as 64 MiB holds at its width, and one stored wider than 64 MiB a value is
 refused. (A column that repeats a value becomes a categorical, whose
-distinct values, up to 65,536 of them, are held while it is written.) var holds the genes' attributes whole,
-so a gene's text attribute that would hold more than 64 MiB once read, its
-width times the genes, is refused, as a global attribute holding more is not
-read. So are the genes' text attributes together when they would hold more
-than 64 MiB once read, each value's cost in Python counted, and more than 64
-times what the file stores of them, which only a crafted file inflates to.
-All are refused before anything is written, naming the attribute or
-`row_attrs`.
+distinct values, up to 65,536 of them, are held while it is written.)
+
+var holds the genes' attributes whole. Their text is refused, before
+anything is written and naming `row_attrs`, when it would hold more than
+64 MiB once read (its width times the genes, each value's cost in Python
+counted) and also more than 64 times what the file stores of it. Text
+compresses a few times, so an honest attribute of any size reads; only a
+crafted file inflates that far.
 A 2-D attribute (obsm, varm) is copied as many rows at a time as 64 MiB
 holds, and a compound one as many records. One wider than 64 MiB a row
 (a record's text fields are stored at a fixed width too), or any

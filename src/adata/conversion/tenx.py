@@ -180,11 +180,12 @@ def _check_widths(group: h5py.Group, version: int) -> None:
     Cell Ranger stores text at a fixed width, which every value read costs
     however short it is or however well the file compressed it: 40 feature
     names stored 2,000,000 bytes wide took 491 MB from a 90 KB file. The
-    features are held whole, as var, so each feature dataset may hold no
-    more than `TEXT_BYTES` once read, as a loom's global attributes may
-    not, and all of them together no more than that and `STORED_RATIO`
-    times what the file stores of them (`check_held_whole`); the barcodes
-    are read a block at a time, so one may be no wider.
+    features are held whole, as var, so together they may hold no more than
+    `TEXT_BYTES` once read unless the file stores at least a
+    `STORED_RATIO`th of that (`check_held_whole`): an honest feature set
+    compresses a few times, a crafted one hundreds. No value may be wider
+    than `TEXT_BYTES`, nor any chunk hold more, and the barcodes are read
+    a block at a time, so neither may theirs.
     """
     check_text_width(group["barcodes"])
     if version == 3:
@@ -194,8 +195,7 @@ def _check_widths(group: h5py.Group, version: int) -> None:
         holder = group
         features = [item for item in (group["genes"], group["gene_names"]) if isinstance(item, h5py.Dataset)]
     for item in features:
-        shape = getattr(item, "shape", None) or ()
-        check_text_width(item, rows=shape[0] if shape else 1)
+        check_text_width(item)
     check_held_whole(features, location(holder))
 
 
