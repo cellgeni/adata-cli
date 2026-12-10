@@ -77,6 +77,66 @@ the build, added to the step names) to `PARTS=chunks`.
 
 ## Reading the results
 
+### 0.18 process prototypes and whole-command memory
+
+`text_process.py` is a benchmark-only competitor for Job T, not a new
+`adata` backend. It handles HDF5 dataframe CSV export and CSR/CSC MTX export
+using spawned processes. Each process opens the source independently and
+checks its identity before and after its reads. It runs no nested compute
+pool. The parent owns the staged output and writes results in order.
+
+Run it from the feature checkout (or copy the script beside the other
+probe scripts), with the same installed adata dependencies as the CLI:
+
+```bash
+python -m benchmarks.lustre.text_process csv input.h5ad obs -o obs.csv --processes 4 --chunk 128
+python -m benchmarks.lustre.text_process mtx input.h5ad X -o counts.mtx.gz --processes 4 --chunk 128
+```
+
+Use the same `--chunk` on the CLI reference. For MTX it sets the major-axis
+block whose floating-point formatting must be preserved; all decompressed
+text must compare exactly. Each child holds one task/result, within its
+share of `--budget-mib` (128 by default). The budget covers arrays, text,
+formatting and transport buffers, excluding each Python interpreter's
+fixed memory. A column/block too large for its allowance is refused with
+an instruction to reduce `--chunk`. Variable-length strings have no known
+width before reading and are checked after decoding a bounded row block.
+The prototype has no cache of an entire category dictionary. Its restricted
+scope must be recorded with results; it is not a substitute for every CLI
+validation or format path.
+
+`measure_tree.py` times the complete command and samples the simultaneous
+sum of its RSS and its descendants' RSS. It includes startup, input reads,
+transport, spill and final writes. It records the sampling interval and
+whether RSS sampling succeeded; a false `rss_complete` disqualifies the
+memory comparison. It also samples allocated disk space in a dedicated run
+directory, so staged outputs and scratch count together. Sampled peaks can
+miss shorter spikes; keep the same intervals and report them. Shared pages
+count in each process's RSS, not as unique physical memory.
+
+```bash
+python -m benchmarks.lustre.measure_tree --out results.jsonl --log run.log --label csv-process-4 --tier local --scratch run-output -- python -m benchmarks.lustre.text_process csv input.h5ad obs -o run-output/obs.csv --processes 4 --chunk 128
+```
+
+Before Jobs S/T, record the final 0.17 baseline and feature SHAs, resolved
+dependencies and inputs, and make a fresh output directory for each run.
+Run variants sequentially at 1/4/8 workers on both local and Lustre storage,
+alternating their order for at least three rounds. Record cache-drop success
+with the existing `measure.drop_cache` helper, and include a separately
+labelled profiling run. Compare CSV bytes or decompressed MTX bytes, and
+validate imported stores with the same bounded semantic checks, before
+accepting any speed or memory result. The old Job D DuckDB MTX path casts
+values to float64 and does not implement the complete import contract;
+its timings alone cannot choose a 0.18 backend. Job T still needs equivalent
+DuckDB competitors, including merge semantics, before a backend decision.
+
+The release bar is at least 1.5× end-to-end speed or at most half peak
+memory on both storage tiers, with equivalent results. Neither prototype
+correctness checks nor a kernel timing meet that bar. Do not submit these
+jobs against the unfinished 0.17 baseline.
+
+### Existing probe metrics
+
 - **CPU share** is (user + system time) / wall:
   - near 1, the step is computing;
   - well under 1, it is waiting on storage;
