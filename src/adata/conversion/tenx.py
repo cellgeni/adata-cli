@@ -29,7 +29,7 @@ import re
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import h5py
 import numpy as np
@@ -55,11 +55,17 @@ from adata.core.recast import describe, sparsify, transpose_sparse_streaming
 from adata.core.subset import fan_out_sparse_matrix
 from adata.elements import spec
 from adata.elements.read import (
+    check_held_whole,
+    check_text_width,
     decode_str_array,
     element_len,
     read_str_all,
     read_str_chunk,
+    location,
+    read_whole,
     resolve_index,
+    rows_within,
+    text_rows,
 )
 from adata.elements.write import (
     ensure_anndata_skeleton,
@@ -156,13 +162,41 @@ def decode_text(values: np.ndarray) -> np.ndarray:
     """Strings as Cell Ranger means them: decoded, and the XML character
     references it writes for text outside ASCII turned back into text."""
     text = decode_str_array(values)
-    if text.size and (np.char.find(text, "&#") >= 0).any():
-        text = np.array([_REFERENCE.sub(_character, v) for v in text.tolist()], dtype=str)
+    flat = text.reshape(-1).tolist()
+    if any("&#" in v for v in flat):
+        text = np.array([_REFERENCE.sub(_character, v) for v in flat], dtype=object).reshape(text.shape)
     return text
 
 
 def _strings(dataset: Any) -> np.ndarray:
-    return decode_text(np.asarray(dataset[...]))
+    """A feature dataset's text, read a byte budget at a time (`read_whole`);
+    `_check_widths` has bounded what it holds."""
+    return decode_text(read_whole(dataset))
+
+
+def _check_widths(group: h5py.Group, version: int) -> None:
+    """Refuse text the reads below cannot bound, before any is read.
+
+    Cell Ranger stores text at a fixed width, which every value read costs
+    however short it is or however well the file compressed it: 40 feature
+    names stored 2,000,000 bytes wide took 491 MB from a 90 KB file. The
+    features are held whole, as var, so together they may hold no more than
+    `TEXT_BYTES` once read unless the file stores at least a
+    `STORED_RATIO`th of that (`check_held_whole`): an honest feature set
+    compresses a few times, a crafted one hundreds. No value may be wider
+    than `TEXT_BYTES`, nor any chunk hold more, and the barcodes are read
+    a block at a time, so neither may theirs.
+    """
+    check_text_width(group["barcodes"])
+    if version == 3:
+        holder = group["features"]
+        features = [item for item in holder.values() if isinstance(item, h5py.Dataset)]
+    else:
+        holder = group
+        features = [item for item in (group["genes"], group["gene_names"]) if isinstance(item, h5py.Dataset)]
+    for item in features:
+        check_text_width(item)
+    check_held_whole(features, location(holder))
 
 
 @dataclass
@@ -213,6 +247,7 @@ def _read_matrix(handle: h5py.File, genome: Optional[str]) -> _Matrix:
         version = 2
 
     group = handle[name]
+    _check_widths(group, version)
     n_features, n_barcodes = (int(v) for v in np.asarray(group["shape"][...])[:2])
     problems = []
     if group["barcodes"].shape[0] != n_barcodes:
@@ -265,7 +300,7 @@ def _read_matrix(handle: h5py.File, genome: Optional[str]) -> _Matrix:
         for key, item in features.items():
             if key in _FEATURE_CORE or not isinstance(item, h5py.Dataset) or item.ndim != 1:
                 continue
-            values = np.asarray(item[...])
+            values = read_whole(item)
             columns[key] = values.astype(bool) if values.dtype.kind == "b" else decode_text(values)
             feature_keys.append(key)
         target_sets, skipped_sets = _target_sets(features, ids, n_features)
@@ -520,17 +555,27 @@ class TenxImport(Converter):
                 )
 
 
+def barcode_blocks(
+    barcodes: h5py.Dataset, step: int = STRING_STEP
+) -> Iterator[Tuple[int, np.ndarray]]:
+    """A 10x matrix's barcodes as stored, a block at a time, each with the
+    row it starts at: `step` of them, or fewer where so many, at the width
+    they are stored at, would hold more than `TEXT_BYTES`. The budget caps
+    a block and never grows one. Read 262,144 a block whatever their width,
+    fixed-width barcodes cost that width for every one."""
+    n = barcodes.shape[0]
+    step = text_rows(barcodes, step)
+    for lo in range(0, n, step):
+        yield lo, np.asarray(barcodes[lo : lo + step])
+
+
 def _write_obs(group: h5py.Group, root: Any, filtered_barcodes: bool) -> None:
     """obs: the barcodes, streamed, and Space Ranger's `filtered_barcodes`."""
     barcodes = group["barcodes"]
-    n = barcodes.shape[0]
     obs = write_obs_index(
         root,
-        n,
-        (
-            _strings_slice(barcodes, lo, min(lo + STRING_STEP, n))
-            for lo in range(0, n, STRING_STEP)
-        ),
+        barcodes.shape[0],
+        ([str(v) for v in decode_text(block)] for _, block in barcode_blocks(barcodes)),
     )
 
     columns = []
@@ -538,10 +583,6 @@ def _write_obs(group: h5py.Group, root: Any, filtered_barcodes: bool) -> None:
         write_dense(obs, "filtered_barcodes", np.asarray(group["filtered_barcodes"][...]).astype(bool))
         columns.append("filtered_barcodes")
     set_column_order(obs, columns)
-
-
-def _strings_slice(dataset: Any, lo: int, hi: int) -> List[str]:
-    return [str(v) for v in decode_text(np.asarray(dataset[lo:hi]))]
 
 
 def _write_uns(root: Any, matrix: _Matrix) -> None:
@@ -776,21 +817,31 @@ def _ascii(values: Sequence[str]) -> List[bytes]:
 
 
 def _create(parent: h5py.Group, name: str, n: int, dtype: Any) -> h5py.Dataset:
+    """A gzip'd 1-D dataset, in chunks of 65,536 values, or as many as
+    `TEXT_BYTES` holds: one value of 100,000 characters made a chunk of
+    6.5 GB, which HDF5 holds whole to compress, and refuses past 4 GiB."""
     kw: Dict[str, Any] = {}
     if n:
-        kw = {"chunks": (min(n, 1 << 16),), "compression": "gzip", "compression_opts": GZIP_LEVEL}
+        rows = rows_within(np.dtype(dtype).itemsize, min(n, 1 << 16))
+        kw = {"chunks": (rows,), "compression": "gzip", "compression_opts": GZIP_LEVEL}
     return parent.create_dataset(name, shape=(n,), dtype=dtype, **kw)
 
 
 def _write_fixed_strings(parent: h5py.Group, name: str, values: Sequence[str]) -> None:
-    """Fixed-width ASCII bytes, as Cell Ranger writes them.
+    """Fixed-width ASCII bytes, as Cell Ranger writes them, a block of rows
+    at a time (`rows_within`), not padded all at once to the longest value:
+    text written at a fixed width is as wide as its longest value in every
+    row.
 
     Not variable-length strings: PyTables, which CellBender reads these
     files with, does not support them.
     """
     encoded = _ascii(values)
-    data = np.array(encoded, dtype=f"S{max([1, *map(len, encoded)])}")
-    _create(parent, name, len(values), data.dtype)[...] = data
+    dtype = np.dtype(f"S{max([1, *map(len, encoded)])}")
+    dataset = _create(parent, name, len(encoded), dtype)
+    step = rows_within(dtype.itemsize, max(1, len(encoded)))
+    for lo in range(0, len(encoded), step):
+        dataset[lo : lo + step] = np.array(encoded[lo : lo + step], dtype=dtype)
 
 
 def _write_fixed_strings_streamed(
@@ -810,8 +861,11 @@ def _write_fixed_strings_streamed(
         n_text += len(text)
         width = max(width, *map(len, _ascii(block)))
     dataset = _create(parent, name, n, f"S{width}")
-    for lo in range(0, n, STRING_STEP):
-        hi = min(lo + STRING_STEP, n)
+    # Padded to the longest value: a block of 262,144 holding one name of
+    # 100,000 characters took 26 GB.
+    step = rows_within(width, STRING_STEP)
+    for lo in range(0, n, step):
+        hi = min(lo + step, n)
         block = read_str_chunk(column, lo, hi, cache, frame)
         dataset[lo:hi] = np.array(_ascii(block), dtype=f"S{width}")
     return n_text, example

@@ -21,8 +21,8 @@ from adata.formats.array import IMPORT_CHUNK_ELEMENTS, import_npy
 from adata.formats.dataframe import ScannedTable, scan_dataframe, write_dataframe
 from adata.formats.image import image_shape, image_target, import_image
 from adata.formats.json_data import PlannedJson, plan_json, write_json
-from adata.formats.mtx import read_header
-from adata.formats.sparse import import_mtx
+from adata.formats.mtx import check_rows, read_header
+from adata.formats.sparse import import_mtx, store_axes
 from adata.formats.validate import check_layout, check_target, validate_dimensions
 from adata.storage import (
     check_hdf5_inputs,
@@ -141,6 +141,7 @@ def _precheck(
     """
     checked: Union[ScannedTable, PlannedJson, None] = None
     shape: Optional[Tuple[int, ...]] = None
+    header = None
     if kind == "image":
         obj = image_target(obj)
         shape = image_shape(input_file)
@@ -161,6 +162,10 @@ def _precheck(
         check_layout(root, obj)
         if shape is not None:
             validate_dimensions(root, obj, shape, Console(quiet=True))
+        if header is not None:
+            # An MTX's rows size what its import holds: bounded by its
+            # entries or the store's axes where no axis checked them (F222).
+            check_rows(header, store_axes(root))
     return checked
 
 

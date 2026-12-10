@@ -1328,3 +1328,76 @@ def test_a_label_that_differs_from_a_column_only_in_case_is_refused_for_zarr(tmp
         assert result.exit_code == 1
         assert "would share a folder with the obs column 'batch'" in _out(result)
         _no_output(out)
+
+
+# ---------------------------------------------------------------------------
+# text stored at a fixed width
+
+
+def _fixed(values: Sequence[str], width: int) -> np.ndarray:
+    return np.array([v.encode() for v in values], dtype=f"S{width}")
+
+
+def fixed_strings(values: Sequence[str], width: int) -> Writer:
+    """A `string-array` stored at a fixed width, gzip'd in chunks of 8 rows."""
+    def write(parent: Any, name: str) -> None:
+        out = parent.create_dataset(name, data=_fixed(values, width), chunks=(min(8, len(values)),), compression="gzip")
+        spec.set_encoding(out, spec.STRING_ARRAY)
+    return write
+
+
+def fixed_categorical(categories: Sequence[str], codes: Sequence[int], width: int) -> Writer:
+    def write(parent: Any, name: str) -> None:
+        group = parent.create_group(name)
+        spec.set_encoding(group, spec.CATEGORICAL)
+        group.attrs["ordered"] = False
+        cats = group.create_dataset("categories", data=_fixed(categories, width), chunks=(min(8, len(categories)),), compression="gzip")
+        spec.set_encoding(cats, spec.STRING_ARRAY)
+        ew.write_dense(group, "codes", np.asarray(codes, dtype=np.int8))
+    return write
+
+
+def fixed_masked(values: Sequence[str], mask: Sequence[bool], width: int) -> Writer:
+    def write(parent: Any, name: str) -> None:
+        group = parent.create_group(name)
+        spec.set_encoding(group, spec.NULLABLE_STRING_ARRAY)
+        out = group.create_dataset("values", data=_fixed(values, width), chunks=(min(8, len(values)),), compression="gzip")
+        spec.set_encoding(out, spec.STRING_ARRAY)
+        ew.write_dense(group, "mask", np.asarray(mask, dtype=bool))
+    return write
+
+
+@pytest.mark.perf
+def test_text_stored_at_a_fixed_width_is_read_a_byte_budget_at_a_time(tmp_path, monkeypatch):
+    """F220: concat read each text column whole at its stored width, so an
+    h5ad of 750 KB whose obs column is stored 100,000 bytes wide (4,000
+    rows) took 523 MB, however short its values. Text columns, their
+    categories, and the nullable ones var's comparison and padding read
+    are read through `read_whole`, as many rows at a time as `TEXT_BYTES`
+    holds; the result is `anndata.concat`'s."""
+    from adata.elements import read as er
+    from tests.perf_counters import count_io
+
+    width, n = 100_000, 120
+    monkeypatch.setattr(er, "TEXT_BYTES", 1 << 20)  # ten rows at this width
+
+    def store(name: str) -> Path:
+        cells = [f"{name}{i}" for i in range(n)]
+        return _store(
+            tmp_path / f"{name}.h5ad", cells, ["g1", "g2"],
+            obs={
+                "note": fixed_strings([f"note {name}{i}" for i in range(n)], width),
+                "kind": fixed_categorical(["x", "y", "z"], [i % 3 for i in range(n)], width),
+            },
+            var={"label": fixed_masked(["one", ""], [False, True], width)},
+        )
+
+    a, b = store("a"), store("b")
+    with count_io() as io:
+        got = _concat([a, b], tmp_path / "out.h5ad", merge="same")
+    for name in ("/obs/note", "/obs/kind/categories", "/var/label/values"):
+        assert 0 < io.largest_by_name[name] <= 1 << 20, name
+    ref = _reference([a, b], merge="same")
+    for column in ("note", "kind"):
+        assert _cells(got.obs[column]) == _cells(ref.obs[column]), column
+    assert _cells(got.var["label"]) == _cells(ref.var["label"])
