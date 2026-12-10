@@ -40,6 +40,7 @@ import numpy as np
 from rich.console import Console
 
 from adata.conversion import tenx
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import (
     STRING_STEP,
@@ -528,6 +529,10 @@ class CellbenderImport(Converter):
                 zarr_format=(options.zarr_format or 3) if dst_format == "zarr" else None,
             ),
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        columns = ["cellbender_analyzed", *plan.detail.latents.per_droplet]
+        return [FrameSchema(columns=columns) for _ in plan.outputs]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console

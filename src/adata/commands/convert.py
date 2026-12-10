@@ -27,7 +27,9 @@ from adata.conversion import (
     detect_format,
     output_format,
 )
-from adata.storage import check_hdf5_inputs
+from adata.conversion import sample
+from adata.core.frame import sample_identity
+from adata.storage import check_hdf5_inputs, open_store
 from adata.util.markup import literal
 from adata.util.path import check_not_input, check_output, is_zarr_path
 from adata.util.staging import check_free_space, disk_size, staged_outputs
@@ -75,6 +77,8 @@ def convert_store(
     check_options(converter, options, src_format, dst_format)
 
     plan = converter.plan(file, output, src_format, dst_format, options)
+    if sample.requested(options):
+        sample.check_schema(converter, plan, options)
     for out in plan.outputs:
         # Writing a Zarr store over its own source empties it before a
         # single element has been read; and --overwrite replaces a store,
@@ -112,6 +116,11 @@ def convert_store(
 
     with staged_outputs(plan.outputs) as staged:
         converter.write(plan, staged, console)
+        if sample.requested(options):
+            for path in staged:
+                with open_store(path, "r+") as store:
+                    sample_identity(store.root, key=options.sample_key, delimiter=options.index_unique,
+                                    label=options.label, keep=options.keep_obs_names)
 
     for out in plan.outputs:
         console.print(f"[green]Wrote[/] {literal(str(out))}")

@@ -187,6 +187,10 @@ adata convert multiome.h5ad -o multiome.h5mu
 | `--to` | Output format, if the extension does not say: one the Write column below allows |
 | `--zarr-format` | Zarr version to write; defaults to the source's, else 3 |
 | `--compression` | `none`, `gzip` or `lzf` for h5ad; `none`, `gzip`, `zstd` or `blosc` for Zarr; `gzip` (default) or `none` for an MTX folder |
+| `--sample-key` | Sample name for `--index-unique` and `--label`; independent of HDF5's `--key` |
+| `--index-unique` | Append this delimiter and `--sample-key` to obs names; an empty delimiter is allowed |
+| `--label` | Add an unordered categorical obs column holding `--sample-key` |
+| `--keep-obs-names` | Preserve the original index as this obs column; may be used alone |
 | `--overwrite` | Replace an existing output |
 | `--force` | Convert despite a lossy, inflating or placeholder result |
 | `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
@@ -218,6 +222,28 @@ Zarr version, a compressed Zarr array becomes gzip in an h5ad, and an h5ad
 written to Zarr gets zarr-python's default codec. `--compression` replaces all
 of that with one choice. Elements are not re-encoded, so a store written by
 anndata 0.7 keeps its legacy layout.
+
+Give every sample its final cell names before analysis or pooling:
+
+```bash
+adata convert filtered_feature_bc_matrix.h5 -o s1.h5ad --sample-key s1 --index-unique _ --label sample --keep-obs-names barcode
+adata convert received.h5ad -o named.h5ad --sample-key s1 --index-unique _ --label sample
+```
+
+These options apply to every AnnData output, including same-format copies
+and conversions producing several outputs. `--index-unique` and `--label`
+require `--sample-key`; a key without either operation is refused. `--key`
+continues to select a dataset in a plain HDF5 input, and Parse's `--sample`
+continues to select a sample folder. No sample name is inferred from a path.
+
+The resulting names are the original name, delimiter and sample key joined
+in that order. Distinct sample keys separate samples; repeated barcodes
+within one sample remain repeated. Existing columns and clashes between the
+new columns are refused before conversion, including names that would
+share a Zarr folder on a filesystem ignoring case. Original names are saved
+before renaming. Dataframe indexes in `obsm` change with obs; matrices and
+names embedded in arbitrary `uns` payloads are unchanged. The transform runs
+inside the conversion's staged transaction without another matrix copy.
 
 The input and the options are checked before anything is written; what only
 the data can show, such as an index out of range, stops the copy. Every

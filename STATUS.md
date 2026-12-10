@@ -32,6 +32,19 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 sample identity (#168)
+
+Implemented on `codex/0.18-sample`, based on the worker foundation. The API
+uses `--sample-key` because `convert --key` already selects a plain HDF5
+dataset. All AnnData importers declare their output obs namespaces so name
+clashes are refused before conversion. The staged transform preserves original
+names, writes the sample categorical and updates aligned dataframe indexes
+without another matrix copy.
+
+- [x] Implement options, converter preflight and streamed frame transforms.
+- [ ] Complete oracle, cost and full-suite checks before review.
+- [ ] Reconcile text bounds with B9 when that audit branch lands.
+
 ### 0.18 worker foundation
 
 Work is isolated on `codex/0.18-workers`, based on `214c623` (B10 merged).

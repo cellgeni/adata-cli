@@ -26,6 +26,7 @@ import h5py
 import numpy as np
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.dense import sparse_dtype, write_dense_matrix
 from adata.conversion.features import STRING_STEP, Target, write_obs_index, write_var
@@ -214,6 +215,9 @@ class Hdf5Import(Converter):
             warnings=warnings,
             detail=detail,
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        return [FrameSchema() for _ in plan.outputs]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console

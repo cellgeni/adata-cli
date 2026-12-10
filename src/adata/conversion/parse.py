@@ -30,6 +30,7 @@ from typing import List, Optional, Sequence
 import numpy as np
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import (
     Target,
@@ -289,6 +290,10 @@ class ParseImport(Converter):
                 zarr_format=(options.zarr_format or 3) if dst_format == "zarr" else None,
             ),
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        return [FrameSchema(columns=[c.name for c in item.cells.columns])
+                for item in plan.detail.items]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console

@@ -41,6 +41,7 @@ from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
 import numpy as np
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import Target, write_obs_index, write_var
 from adata.core.csr_build import CsrAppender, scratch_group, write_runs
@@ -544,6 +545,9 @@ class TextImport(Converter):
             warnings=warnings,
             detail=detail,
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        return [FrameSchema() for _ in plan.outputs]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console

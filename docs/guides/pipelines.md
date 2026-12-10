@@ -227,3 +227,18 @@ capped by process affinity and the batch allocation: `LSB_DJOB_NUMPROC`
 for LSF, `SLURM_CPUS_PER_TASK` for SLURM. Without a requested count the
 limit is eight available CPUs. Use one worker when memory is tight or when
 comparing with serial execution. See the [worker memory limits](../reference/commands.md#worker-threads).
+
+## Name each sample at ingest
+
+Use the same cell names in individual sample analyses and in the pooled
+object. Keep the original barcode for fragments or metadata that still use it:
+
+```bash
+adata convert sample1/filtered_feature_bc_matrix.h5 -o s1.h5ad --sample-key s1 --index-unique _ --label sample --keep-obs-names barcode
+adata convert sample2/filtered_feature_bc_matrix.h5 -o s2.h5ad --sample-key s2 --index-unique _ --label sample --keep-obs-names barcode
+adata concat s1.h5ad s2.h5ad -o pooled.h5ad
+```
+
+Each sample key must be distinct. This does not repair duplicate barcodes
+within a sample. The [convert reference](../reference/commands.md#convert)
+gives the collision rules and same-format copy behavior.

@@ -397,3 +397,8 @@ an item to Released when its tag is out.
   privately (`SECURITY.md`).
 - `docs/reference/benchmarks.md` is generated. To change its wording, edit
   `benchmarks/page_template.md`.
+
+A converter writing AnnData declares one `obs_schemas(plan)` entry per
+output. Sample identity validates the complete output namespace before any
+store is created, then updates obs and its aligned dataframe indexes inside
+the existing staged transaction. It never makes a second matrix copy.

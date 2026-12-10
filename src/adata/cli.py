@@ -658,6 +658,10 @@ _CONVERT_FLAGS = {
     "compression": "--compression",
     "force": "--force",
     "overwrite": "--overwrite",
+    "sample_key": "--sample-key",
+    "index_unique": "--index-unique",
+    "label": "--label",
+    "keep_obs_names": "--keep-obs-names",
     "genome": "--genome",
     "var_names": "--var-names",
     "make_unique": "--make-unique",
@@ -771,6 +775,18 @@ def convert(
         False,
         "--overwrite",
         help="Replace an existing output",
+    ),
+    sample_key: Optional[str] = typer.Option(
+        None, "--sample-key", help="Sample name for --index-unique and --label",
+    ),
+    index_unique: Optional[str] = typer.Option(
+        None, "--index-unique", help="Append this delimiter and --sample-key to obs names",
+    ),
+    label: Optional[str] = typer.Option(
+        None, "--label", help="Add this obs column holding --sample-key as a categorical",
+    ),
+    keep_obs_names: Optional[str] = typer.Option(
+        None, "--keep-obs-names", help="Save the original obs names under this column",
     ),
     genome: Optional[str] = typer.Option(
         None,
@@ -1105,6 +1121,10 @@ def convert(
                 compression=compression,
                 force=force,
                 overwrite=overwrite,
+                sample_key=sample_key,
+                index_unique=index_unique,
+                label=label,
+                keep_obs_names=keep_obs_names,
                 genome=genome,
                 var_names=var_names,
                 make_unique=make_unique,
