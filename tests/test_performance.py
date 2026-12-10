@@ -2629,8 +2629,9 @@ def test_csc_densify_and_sparsify_read_blocks_set_by_the_chunk(tmp_path, fmt, la
     )
 
 
-# CSC's pass 2 reads the source, so it runs on sharded Zarr v3 too; CSR's
-# pass 3 reads the transpose's own scratch, the same on either.
+# CSC's pass 2 reads the source, so it runs on sharded Zarr v3 too. Pass 3
+# reads the transpose's buckets, a plain file these counters do not see
+# (F229): test_recast.py counts those reads.
 @pytest.mark.parametrize(
     "fmt,source", [("h5ad", "csc"), ("zarr3", "csc"), ("h5ad", "csr")]
 )

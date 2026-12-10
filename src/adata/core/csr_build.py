@@ -8,7 +8,8 @@ set by the bucket size rather than by nnz:
 1. count the entries per output row (`count_keys`), which gives `indptr`;
 2. scatter the entries into buckets, each covering a slice of the output rows
    and holding about as many entries as one read (`bucket_bounds`,
-   `BucketSorter.add`), kept on disk in a scratch group (`scratch_group`);
+   `BucketSorter.add`), each bucket a fixed region of a scratch file
+   (`bucket_scratch`);
 3. read one bucket at a time, sort it, and append it to the output
    (`BucketSorter.runs`).
 
@@ -20,9 +21,10 @@ go through `DuplicateSummer` and into a `CsrAppender`.
 from __future__ import annotations
 
 import os
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Iterator, Optional, Sequence, Tuple
 
 import h5py
 import numpy as np
@@ -72,6 +74,35 @@ def sum_keys(sums: np.ndarray, keys: np.ndarray, weights: np.ndarray) -> None:
         sums[unique] += np.bincount(inverse, weights=weights, minlength=unique.size)
 
 
+def radix_order(*keys: Tuple[np.ndarray, int]) -> np.ndarray:
+    """A stable order sorting by the last key, then the one before, and so
+    on (as `np.lexsort`): each key `(values, span)` holds integers in
+    `[0, span)`.
+
+    numpy sorts integers of 16 bits or fewer stably by radix, in linear
+    time, and wider ones by timsort: a million int64 keys took 106 ms that
+    way and 3 ms as uint16, and `np.lexsort` of an int64 row and column 290
+    ms. A bucket of the transpose is sorted once and a block of its input
+    once, about a million entries each, so at 2,500 of each that was a
+    quarter of an hour. Each key is sorted here as its 16-bit digits, least
+    significant first, one radix pass each.
+    """
+    digits = []
+    for values, span in keys:
+        values = np.asarray(values)
+        shift = 0
+        while True:
+            # The cast keeps the low 16 bits, as `& 0xFFFF` would, without
+            # a temporary as wide as the keys.
+            digits.append((values >> shift if shift else values).astype(np.uint16))
+            shift += 16
+            if (max(1, int(span)) - 1) >> shift == 0:
+                break
+    if len(digits) == 1:
+        return np.argsort(digits[0], kind="stable")
+    return np.lexsort(digits)
+
+
 def bucket_bounds(
     indptr: np.ndarray, *, chunk: int, bucket_entries: Optional[int] = None
 ) -> np.ndarray:
@@ -113,7 +144,8 @@ def bucket_bounds(
 
 @contextmanager
 def scratch_group(dst_parent: Any, name: str) -> Iterator[Any]:
-    """A group for intermediate buckets, gone afterwards.
+    """A group for intermediate arrays (a CSR on its way elsewhere), gone
+    afterwards. Buckets have a plain file of their own (`bucket_scratch`).
 
     HDF5 never returns the space of a deleted dataset to the file, so scratch
     written into an HDF5 output stayed in it as dead space: a streamed
@@ -150,59 +182,178 @@ def scratch_group(dst_parent: Any, name: str) -> Iterator[Any]:
         os.unlink(path)
 
 
+@contextmanager
+def bucket_scratch(dst_parent: Any) -> Iterator[BinaryIO]:
+    """A plain file for a `BucketSorter`'s buckets, gone afterwards.
+
+    Beside the store `dst_parent` is in and named after it
+    (`staging.scratch_file`), on either backend, so a run killed outright
+    leaves it where the next run's leftover check finds it. A store with no
+    folder of its own (one in memory) gets an anonymous temporary file.
+
+    Not HDF5: a block writes a few hundred entries into each bucket, and
+    HDF5 reads and rewrites the 64 KB around each such write into a
+    contiguous dataset (its sieve buffer), 32 µs a write against 4.5 µs for
+    a plain one. Nor a Zarr group in the store, where each write rewrote a
+    whole chunk. A full disk is an ordinary error here, never an abort
+    inside HDF5.
+    """
+    store = _store_path(dst_parent)
+    if store is None:
+        with tempfile.TemporaryFile(buffering=0) as handle:
+            yield handle
+        return
+    path = scratch_file(store)
+    try:
+        with open(path, "r+b", buffering=0) as handle:
+            yield handle
+    finally:
+        os.unlink(path)
+
+
+def _store_path(group: Any) -> Optional[Path]:
+    """The file or folder of the store `group` is in, if it has one."""
+    if is_hdf5_group(group):
+        return Path(str(group.file.filename))
+    root = getattr(getattr(group, "store", None), "root", None)
+    return None if root is None else Path(str(root))
+
+
+def _write_at(handle: BinaryIO, data: np.ndarray, offset: int) -> None:
+    """Write all of `data`'s bytes into `handle` at byte `offset`: one
+    `pwrite` where the system has it, a seek and a write elsewhere."""
+    view = memoryview(data)
+    pwrite = getattr(os, "pwrite", None)
+    if pwrite is None:  # pragma: no cover - Windows
+        handle.seek(offset)
+    while view.nbytes:
+        if pwrite is not None:
+            written = pwrite(handle.fileno(), view, offset)
+        else:  # pragma: no cover - Windows
+            written = handle.write(view)
+        if not written:
+            raise OSError("Could not write to a scratch file.")
+        view = view[written:]
+        offset += written
+
+
+def _read_at(handle: BinaryIO, out: np.ndarray, offset: int) -> None:
+    """Fill `out`'s bytes from `handle`, from byte `offset`."""
+    view = memoryview(out)
+    handle.seek(offset)
+    while view.nbytes:
+        got = handle.readinto(view)
+        if not got:
+            raise OSError("A scratch file ended before its entries did.")
+        view = view[got:]
+
+
 class BucketSorter:
     """Scatter (row, column, value) entries into row-range buckets on disk.
 
     `add` takes entries in any order; `runs` gives them back one bucket at a
     time, sorted by row and then column, buckets in row order. Concatenated,
     the runs are the matrix in CSR order.
+
+    Every row's entries are counted before the first arrives (`indptr`), so
+    each bucket is a fixed region of one scratch file (`bucket_scratch`)
+    with a cursor into it, and a block's entries for a bucket are one write
+    there, row, column and value together. Each bucket was three datasets of
+    its own, grown by an append for every block that reached it: (nnz /
+    chunk)² appends, each resizing one of thousands of datasets (F229). A
+    block of a transpose reaches every bucket, so the writes still number
+    blocks times buckets, but each is one plain write of its entries, and
+    the scratch is exactly `record.itemsize` bytes an entry, one file
+    however many buckets.
+
+    `indptr` may count more entries than arrive, as an estimate does
+    (concat's varp): a region is then read only as far as it was filled.
+    More than it counts are refused.
     """
 
-    def __init__(self, scratch: Any, bounds: np.ndarray, value_dtype: Any) -> None:
-        # Looked up through the module rather than imported by name, so a
-        # test that watches `_append` sees every bucket write.
-        from adata.core import subset
-
-        self._subset = subset
+    def __init__(
+        self, scratch: BinaryIO, indptr: np.ndarray, bounds: np.ndarray, value_dtype: Any
+    ) -> None:
+        self.file = scratch
         self.bounds = np.asarray(bounds, dtype=np.int64)
         self.n_buckets = len(self.bounds) - 1
-        self.buckets: List[Tuple[Any, Any, Any]] = [
-            (
-                subset._growable(scratch, f"major{b}", np.int64),
-                subset._growable(scratch, f"minor{b}", np.int64),
-                subset._growable(scratch, f"value{b}", value_dtype),
-            )
-            for b in range(self.n_buckets)
-        ]
+        #: Where each bucket's region starts, in entries, and the last ends.
+        self.starts = np.asarray(indptr, dtype=np.int64)[self.bounds]
+        #: Where each bucket's next entries go.
+        self.cursor = self.starts[:-1].copy()
+        #: One entry on disk.
+        self.record = np.dtype(
+            [("major", np.int64), ("minor", np.int64), ("value", np.dtype(value_dtype))]
+        )
 
     def add(self, major: np.ndarray, minor: np.ndarray, values: np.ndarray) -> None:
         if major.size == 0:
             return
-        which = np.clip(
-            np.searchsorted(self.bounds, major, side="right") - 1,
-            0,
-            self.n_buckets - 1,
-        )
-        # One stable sort by bucket, then a slice per bucket the block
-        # touches, rather than a full-block comparison for every bucket.
-        order = np.argsort(which, kind="stable")
-        starts = np.searchsorted(which[order], np.arange(self.n_buckets + 1))
-        for b in np.flatnonzero(np.diff(starts)):
-            pick = order[starts[b] : starts[b + 1]]
-            majors, minors, vals = self.buckets[b]
-            self._subset._append(majors, major[pick])
-            self._subset._append(minors, minor[pick])
-            self._subset._append(vals, values[pick])
+        first, end = int(self.bounds[0]), int(self.bounds[-1])
+        low, high = int(major.min()), int(major.max())
+        if low < first or high >= end:
+            raise ValueError(
+                f"An entry's row, {low if low < first else high:,}, is outside "
+                f"the {end - first:,} rows its entries were counted in."
+            )
+        which = np.searchsorted(self.bounds, major, side="right") - 1
+        sizes = np.bincount(which, minlength=self.n_buckets)
+        touched = np.flatnonzero(sizes)
+        filled = self.cursor[touched] + sizes[touched]
+        if (filled > self.starts[touched + 1]).any():
+            raise ValueError("More entries arrived for a row than were counted for it.")
+        # One stable sort of the block by bucket; then each bucket it
+        # reaches gets its slice of the sorted block in one write.
+        order = radix_order((which, self.n_buckets))
+        del which
+        records = np.empty(order.size, dtype=self.record)
+        records["major"] = major[order]
+        records["minor"] = minor[order]
+        records["value"] = values[order]
+        del order
+        raw = records.view(np.uint8)
+        width = self.record.itemsize
+        at = 0
+        for offset, nbytes in zip(
+            (self.cursor[touched] * width).tolist(), (sizes[touched] * width).tolist()
+        ):
+            _write_at(self.file, raw[at : at + nbytes], offset)
+            at += nbytes
+        self.cursor[touched] = filled
 
-    def runs(self) -> Iterator[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        for majors, minors, vals in self.buckets:
-            if majors.shape[0] == 0:
+    def runs(self) -> Iterator[Triple]:
+        """Each bucket's entries, sorted by row and then column, buckets in
+        row order."""
+        for b in range(self.n_buckets):
+            lo, hi = self.filled(b)
+            if hi == lo:
                 continue
-            major = np.asarray(majors[...], dtype=np.int64)
-            minor = np.asarray(minors[...], dtype=np.int64)
-            values = np.asarray(vals[...])
-            order = np.lexsort((minor, major))
-            yield major[order], minor[order], values[order]
+            records = self.read(lo, hi)
+            rows = records["major"] - int(self.bounds[b])
+            columns = records["minor"]
+            if int(columns.min()) < 0:  # not columns of a matrix: as they are
+                order = np.lexsort((columns, rows))
+            else:
+                order = radix_order(
+                    (columns, int(columns.max()) + 1),
+                    (rows, int(self.bounds[b + 1] - self.bounds[b])),
+                )
+            del rows, columns
+            run = records["major"][order], records["minor"][order], records["value"][order]
+            # Nothing of this bucket held while the next is read but the run.
+            del records, order
+            yield run
+            del run
+
+    def filled(self, bucket: int) -> Tuple[int, int]:
+        """Where `bucket`'s entries lie in the scratch, `[lo, hi)`."""
+        return int(self.starts[bucket]), int(self.cursor[bucket])
+
+    def read(self, lo: int, hi: int) -> np.ndarray:
+        """Entries `[lo, hi)` of the scratch, as records."""
+        records = np.empty(hi - lo, dtype=self.record)
+        _read_at(self.file, records.view(np.uint8), lo * self.record.itemsize)
+        return records
 
 
 Triple = Tuple[np.ndarray, np.ndarray, np.ndarray]
@@ -387,8 +538,8 @@ def write_runs(
     else:
         indptr = np.concatenate(([0], np.cumsum(counts)))
         bounds = bucket_bounds(indptr, chunk=chunk)
-        with scratch_group(scratch_parent, "__csr_scratch__") as scratch:
-            sorter = BucketSorter(scratch, bounds, value_dtype)
+        with bucket_scratch(scratch_parent) as scratch:
+            sorter = BucketSorter(scratch, indptr, bounds, value_dtype)
             for keys, minors, values in blocks:
                 sorter.add(keys, minors, values)
             consume(sorter.runs())
