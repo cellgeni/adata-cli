@@ -20,7 +20,7 @@ import numpy as np
 from rich.console import Console
 
 from adata.elements import spec
-from adata.elements.read import decode_str_array
+from adata.elements.read import check_text_width, decode_str_array, rows_within, text_width
 from adata.elements.write import set_column_order, write_dense, write_mapping, write_scalar
 from adata.formats.common import _get_encoding_type, _resolve, stdout_reader_may_stop
 from adata.formats.validate import check_target, validate_dimensions
@@ -33,13 +33,20 @@ IMPORT_CHUNK_ELEMENTS = 1 << 20
 
 
 def _row_blocks(
-    shape: Tuple[int, ...], chunk_elements: int, array: Any = None
+    shape: Tuple[int, ...], chunk_elements: int, array: Any = None, row_bytes: int = 0
 ) -> Iterator[Tuple[int, int]]:
     """[start, end) row ranges of about `chunk_elements` elements each; of
-    `array`, rounded to whole chunks of it (`storage.row_bands`)."""
+    `array`, rounded to whole chunks of it (`storage.row_bands`).
+
+    `row_bytes` is a row's width for text stored at a fixed width, which
+    costs that for every value however short: a block then holds no more
+    rows than `TEXT_BYTES` does at it (`read.rows_within`). 100,000 values
+    stored 100,000 bytes wide made a block of 10 GB."""
     n = int(shape[0])
     row = int(np.prod(shape[1:])) if len(shape) > 1 else 1
     step = max(1, int(chunk_elements) // max(1, row))
+    if row_bytes:
+        step = rows_within(row_bytes, step)
     if array is not None:
         yield from row_bands(array, step)
         return
@@ -80,7 +87,7 @@ def _text_width(values: Any, chunk_elements: int) -> int:
     if values.shape == ():
         return _width(decode_str_array(np.asarray(values[()])).item())
     width = 0
-    for start, end in _row_blocks(values.shape, chunk_elements):
+    for start, end in _row_blocks(values.shape, chunk_elements, row_bytes=text_width(values)):
         block = decode_str_array(np.asarray(values[start:end]))
         width = max(width, max(map(_width, block.reshape(-1).tolist()), default=0))
     return width
@@ -138,6 +145,9 @@ def export_npy(
     """
     h5obj = _resolve(root, obj)
     values, mask = _source(h5obj, obj)
+    # Text stored at a fixed width is read as many rows as `TEXT_BYTES`
+    # holds (`_row_blocks`); a row, or a chunk, wider is refused first.
+    check_text_width(values)
     chunk_elements = max(1, int(chunk_elements))
     shape = tuple(values.shape)
 
@@ -195,7 +205,7 @@ def export_npy(
             fh.write(convert(None, None).tobytes())
         else:
             n = shape[0]
-            for start, end in _row_blocks(shape, chunk_elements, values):
+            for start, end in _row_blocks(shape, chunk_elements, values, text_width(values)):
                 if progress:
                     progress.update(f"[magenta]Exporting {literal(obj)}: {start}-{end} of {n}...[/]")
                 fh.write(convert(start, end).tobytes())
@@ -265,7 +275,7 @@ def import_npy(
             chunk_elements = max(
                 chunk_elements, (1 << 17) // max(1, arr.dtype.itemsize)
             )
-        blocks = list(_row_blocks(arr.shape, chunk_elements))
+        blocks = list(_row_blocks(arr.shape, chunk_elements, row_bytes=text_width(arr)))
         rows = max(1, blocks[0][1] - blocks[0][0]) if blocks else 1
         # Zarr's own guess at chunks can span far more rows than a block,
         # and each block would then rewrite whole chunks: a chunk is a block.
