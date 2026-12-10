@@ -25,8 +25,16 @@ from adata.core.scatter import RowScatter
 from adata.elements import spec
 from adata.elements.read import decode_str_array
 from adata.elements.write import create_categorical
-from adata.formats.table import TableScan, column_values, drop_unused, iter_table_blocks, scan_table
-from adata.storage import create_dataset
+from adata.formats.table import (
+    TableScan,
+    as_stored,
+    column_values,
+    create_rows,
+    drop_unused,
+    iter_table_blocks,
+    scan_table,
+)
+from adata.storage import RowWriter, create_dataset
 from adata.util.names import natural_sorted
 
 
@@ -173,22 +181,61 @@ def table_blocks(scan: TableScan) -> Iterator[Tuple[int, Dict[str, List[str]]]]:
         yield len(names), block
 
 
+class _InOrder:
+    """An array filled front to back a block of rows at a time, through
+    `RowWriter`, so that each of its chunks is written once.
+
+    `RowScatter` writes a column's output blocks into it as it would into
+    the array itself, in order, each after the last: its `dtype`, `shape`
+    and slice assignment are the array's. Call `flush` after the last."""
+
+    def __init__(self, dest: Any) -> None:
+        self.dest = dest
+        self.writer = RowWriter(dest)
+
+    @property
+    def dtype(self) -> Any:
+        return self.dest.dtype
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        return tuple(self.dest.shape)
+
+    def write(self, values: Any) -> None:
+        self.writer.write(as_stored(values, self.dest))
+
+    def __setitem__(self, rows: slice, values: Any) -> None:
+        if not isinstance(rows, slice) or rows.start != self.writer.rows:  # pragma: no cover
+            raise ValueError(f"{self.dest.name}: rows are written in order, each block after the last.")
+        self.write(values)
+
+    def flush(self) -> None:
+        self.writer.flush()
+
+
 def write_rows(
     blocks: Iterable[Tuple[int, Dict[str, Any]]], join: Join, sinks: Sequence[Sink], scratch_parent: Any
 ) -> None:
-    """Fill each sink from one read of a table's `blocks`, in the matrix's order."""
+    """Fill each sink from one read of a table's `blocks`, in the matrix's order.
+
+    Each sink is written through `RowWriter`, a whole chunk at a time, in
+    either case: a block of the table written straight into the array
+    encoded the chunk it landed in once a block, Xenium's `obsm/spatial`
+    3.2 times over, and `RowScatter`'s output blocks did the same (F228).
+    """
+    outputs = [_InOrder(sink.dest) for sink in sinks]
     if join.target is None:
-        lo = 0
-        for n, block in blocks:
-            for sink in sinks:
-                sink.dest[lo : lo + n] = sink.values(block)
-            lo += n
-        return
-    with RowScatter(join.target, join.n_out, scratch_parent) as scatter:
-        columns = [scatter.column(sink.dest, sink.fill) for sink in sinks]
         for _, block in blocks:
-            for column, sink in zip(columns, sinks):
-                column.add(sink.values(block))
+            for output, sink in zip(outputs, sinks):
+                output.write(sink.values(block))
+    else:
+        with RowScatter(join.target, join.n_out, scratch_parent) as scatter:
+            columns = [scatter.column(output, sink.fill) for output, sink in zip(outputs, sinks)]
+            for _, block in blocks:
+                for column, sink in zip(columns, sinks):
+                    column.add(sink.values(block))
+    for output in outputs:
+        output.flush()
 
 
 def require_numeric(scan: TableScan, names: Sequence[str]) -> None:
@@ -392,7 +439,7 @@ def _write_projection(root: Any, key: str, table: Table) -> None:
     """An analysis projection (UMAP, PCA) into obsm, NaN for a cell it lacks."""
     scan, join = table.scan, table.join
     names = [c.name for c in scan.columns]
-    out = create_dataset(root["obsm"], key, shape=(join.n_out, len(names)), dtype=np.float64)
+    out = create_rows(root["obsm"], key, (join.n_out, len(names)), np.float64)
     spec.set_encoding(out, spec.ARRAY)
     write_rows(
         table_blocks(scan), join,

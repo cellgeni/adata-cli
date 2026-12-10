@@ -392,6 +392,11 @@ the absence of one: an uncompressed array stays uncompressed, on v2 as on v3
 HDF5 dataset written to Zarr gets zarr-python's default codec, and a
 compressed Zarr array written to HDF5 becomes a gzip dataset at level 4
 (h5py's default). An array that was not compressed stays uncompressed.
+Text is compressed too, as anndata's `write_h5ad(compression="gzip")`
+compresses it: an HDF5 dataset of variable-length strings keeps a 16-byte
+pointer into the file's heap for each value, and gzip compresses those
+pointers, not the heap. Until 0.17.13 text was left uncompressed, and the
+pointers of 200,000 barcodes took 3.2 MB where anndata's took 0.46.
 
 Note also that `zarr-python` flags both `NullTerminatedBytes` (what `dtype="S"`
 produces) and `FixedLengthUTF32` (what `<U` produces) as having no v3

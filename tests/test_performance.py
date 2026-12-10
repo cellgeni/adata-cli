@@ -1158,9 +1158,12 @@ def test_mudata_import_work_grows_linearly(tmp_path, monkeypatch):
     order too (atac's cells are reversed), and its graph through buckets."""
     from adata.commands.convert import convert_store
     from adata.conversion import mudata
+    from adata.core import subset
     from tests.conftest import write_h5mu
 
     monkeypatch.setattr(mudata, "ROW_BLOCK", 16)
+    # The graph's blocks are entries now, as subset's are: 16 of them.
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", 16 * 8)
 
     def measure(n: int) -> int:
         source = write_h5mu(tmp_path / f"mu{n}.h5mu", n_cells=n).path

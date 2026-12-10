@@ -824,6 +824,19 @@ whole one at a time:
   groups their shards and chunks are cut further. A Zarr output of a store
   with no chunks of its own (a contiguous h5ad X) takes zarr's own chunks,
   cut the same way.
+- `convert` and `import` write what they build a block at a time the same
+  way: the obs index of every format, the columns of `import dataframe`,
+  Parse, Visium and Xenium, MuData's arrays, and `--dense` X from a text
+  matrix (a loom's attributes and a SCope loom's clusterings and
+  embeddings are still written a block at a time straight into zarr's
+  chunks). An array they make takes zarr's own chunks, cut the same way;
+  one they take from a source, such as a MuData's, keeps the source's, or
+  takes zarr's own where the source has none, cut the same way. A table's
+  columns share 128 MiB among them, as `split`'s outputs do, a text value
+  reckoned at its mean width (64 bytes at least). A text matrix's dense X
+  takes chunks of whole rows, 8 MiB at most; with `--transpose` it takes
+  zarr's own chunks, and is contiguous in an h5ad. An h5ad's columns are
+  written contiguous, as anndata writes them uncompressed.
 - Zarr v2 has no shards: written from a sharded store, a shard becomes the
   chunk. An HDF5 output of a sharded store lets HDF5 choose its chunks,
   rather than taking the shard's inner chunk.
@@ -837,6 +850,9 @@ whole one at a time:
 - A sparse matrix in `subset` and `split` is read about as many entries a
   block as `--chunk` rows hold on average, in either layout; a column of a
   CSC matrix holding more, a gene expressed in every cell, is read in parts.
+  A MuData conversion, which has no `--chunk`, reads 32 MiB of `data` and
+  `indices` a block, the least `subset` reads (or a row's entries, if a
+  row holds more on average).
 - A Zarr v3 shard's index is read once per command, not once a read.
 
 ## Zarr format selection
