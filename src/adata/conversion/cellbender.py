@@ -53,7 +53,7 @@ from adata.core.recast import Matrix
 from adata.core.scatter import RowScatter
 from adata.core.subset import fan_out_sparse_matrix
 from adata.elements import spec
-from adata.elements.read import decode_str_array
+from adata.elements.read import decode_str_array, text_rows
 from adata.elements.write import (
     ensure_anndata_skeleton,
     set_column_order,
@@ -260,23 +260,24 @@ class _Raw:
 
 
 def _barcode_blocks(
-    dataset: h5py.Dataset, rows: Optional[np.ndarray] = None
+    dataset: h5py.Dataset, rows: Optional[np.ndarray] = None, step: int = STRING_STEP
 ) -> Iterator[np.ndarray]:
-    """The barcodes, or those at `rows` (ascending), a block of the column at a time.
+    """The barcodes, or those at `rows` (ascending), a block of the column at
+    a time: `step` of them, or fewer where so many would hold more than
+    `TEXT_BYTES` at their stored width (`tenx.barcode_blocks`); read 262,144
+    a block whatever their width, they cost that width for every one.
 
     Rows are picked out of contiguous reads. h5py's fancy indexing pays per
     index selected: 65,536 scattered rows read some 500 times slower than a
     slice of the whole column.
     """
-    n = dataset.shape[0]
-    for lo in range(0, n, STRING_STEP):
-        hi = min(lo + STRING_STEP, n)
+    for lo, block in tenx.barcode_blocks(dataset, step):
         if rows is None:
-            yield tenx.decode_text(np.asarray(dataset[lo:hi]))
+            yield tenx.decode_text(block)
             continue
-        first, last = np.searchsorted(rows, (lo, hi))
+        first, last = np.searchsorted(rows, (lo, lo + len(block)))
         if first < last:
-            yield tenx.decode_text(np.asarray(dataset[lo:hi])[rows[first:last] - lo])
+            yield tenx.decode_text(block[rows[first:last] - lo])
 
 
 def _plan_raw(
@@ -311,10 +312,12 @@ def _plan_raw(
         to_output = np.full(raw.n_barcodes, -1, dtype=np.int64)
 
         # The full output.h5 lists the raw file's barcodes in its own order:
-        # compare block by block before building a lookup of them all.
+        # compare block by block before building a lookup of them all, in
+        # blocks of one size, which each file's width allows.
+        step = min(text_rows(raw_barcodes, STRING_STEP), text_rows(barcodes, STRING_STEP))
         if out_rows is None and raw.n_barcodes == barcodes.shape[0] and all(
             np.array_equal(a, b)
-            for a, b in zip(_barcode_blocks(raw_barcodes), _barcode_blocks(barcodes))
+            for a, b in zip(_barcode_blocks(raw_barcodes, step=step), _barcode_blocks(barcodes, step=step))
         ):
             to_output[:] = np.arange(raw.n_barcodes)
         elif n_out:

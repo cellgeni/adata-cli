@@ -59,7 +59,14 @@ from adata.conversion.features import (
 )
 from adata.core.csr_build import CsrAppender
 from adata.core.recast import describe
-from adata.elements.read import element_len, read_str_all, read_str_chunk, resolve_index
+from adata.elements.read import (
+    VALUE_BYTES,
+    check_held,
+    element_len,
+    read_str_all,
+    read_str_chunk,
+    resolve_index,
+)
 from adata.elements.write import (
     ensure_anndata_skeleton,
     set_column_order,
@@ -67,6 +74,8 @@ from adata.elements.write import (
     write_scalar,
 )
 from adata.formats.mtx import (
+    METADATA_BYTES,
+    METADATA_COMMENT,
     EntryMap,
     MtxHeader,
     check_sparse,
@@ -84,6 +93,7 @@ from adata.formats.textio import (
     count_lines,
     create_binary,
     iter_first_column,
+    measure_lines,
     read_tsv,
 )
 from adata.storage import COMPRESSIONS, GZIP_LEVEL, is_dataset, open_store
@@ -96,7 +106,6 @@ VELOCYTO = ("spliced", "unspliced", "ambiguous")
 #: What `--compression` may be for an exported folder.
 EXPORT_COMPRESSIONS = ("gzip", "none")
 
-_METADATA = "%metadata_json:"
 
 
 # ---------------------------------------------------------------------------
@@ -271,14 +280,13 @@ def locate(path: Path, genome: Optional[str]) -> _Folder:
 
 def _metadata(header: MtxHeader) -> Dict[str, Any]:
     """Cell Ranger's `%metadata_json` comment, if the matrix has one."""
-    for comment in header.comments:
-        if comment.startswith(_METADATA):
-            try:
-                value = json.loads(comment[len(_METADATA):])
-            except ValueError:
-                return {}
-            return value if isinstance(value, dict) else {}
-    return {}
+    if header.metadata is None:
+        return {}
+    try:
+        value = json.loads(header.metadata)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +338,22 @@ class MtxImport(Converter):
             )
         (n_features, n_barcodes), = shapes
 
-        rows = read_tsv(folder.features)
+        # Measured a block at a time before any of it is held: read whole
+        # first, a features.tsv.gz inflating to gigabytes was held whole.
+        # var holds it whole, so it is bounded as a 10x matrix's features
+        # are: by `TEXT_BYTES`, and by what the file stores of it.
+        measured = measure_lines(folder.features)
+        if measured.lines != n_features:
+            raise ValueError(
+                f"{folder.features.name} lists {measured.lines:,} features, but the "
+                f"matrix has {n_features:,} rows."
+            )
+        check_held(
+            folder.features.name,
+            held=measured.bytes + (measured.lines + measured.fields) * VALUE_BYTES,
+            raw=measured.bytes, stored=folder.features.stat().st_size,
+        )
+        rows = read_tsv(folder.features, max_rows=n_features)
         widths = {len(row) for row in rows}
         if not rows or min(widths) < 2 or len(widths) > 1:
             raise ValueError(
@@ -380,6 +403,13 @@ class MtxImport(Converter):
             warnings.append(
                 f"{folder.features.name} has {width} columns; only the first "
                 "three (id, name, type) are read, as scanpy reads them."
+            )
+        first = next(iter(headers.values()))
+        if first.metadata_dropped:
+            warnings.append(
+                f"Not kept: {first.path.name}'s %metadata_json comment, "
+                f"{first.metadata_dropped:,} bytes long, more than the "
+                f"{METADATA_BYTES:,} adata keeps of it."
             )
         if folder.ignored:
             warnings.append(
@@ -710,4 +740,4 @@ def _metadata_comment(root: Any) -> List[str]:
                 values[key] = strings[0]
     if not values:
         return []
-    return [f"{_METADATA} {json.dumps(values, sort_keys=True)}"]
+    return [f"{METADATA_COMMENT} {json.dumps(values, sort_keys=True)}"]

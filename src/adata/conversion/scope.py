@@ -36,6 +36,7 @@ import h5py
 import numpy as np
 
 from adata.elements import spec
+from adata.elements.read import TEXT_BYTES
 from adata.elements.write import (
     create_categorical,
     write_dataframe_header,
@@ -56,10 +57,12 @@ CLUSTERINGS = "Clusterings"
 #: mapping per regulon, stays in the metadata text.
 THRESHOLD_COLUMNS = ("defaultThresholdValue", "defaultThresholdName", "motifData")
 
-#: The most bytes compressed `MetaData` may inflate to. pySCENIC's run to
-#: a few thousand regulons stays under a megabyte; past this the attribute
-#: is malformed, and kept as the text it came as.
-MAX_METADATA_BYTES = 64 << 20
+#: The most bytes compressed `MetaData` may inflate to, and a loom's global
+#: attribute may hold once read: the budget every text read is held to
+#: (`elements.read.TEXT_BYTES`), so the two agree. pySCENIC's run to a few
+#: thousand regulons stays under a megabyte; past this the attribute is
+#: malformed, and kept as the text it came as.
+MAX_METADATA_BYTES = TEXT_BYTES
 
 
 def is_scope(global_attrs: Iterable[str], col_attrs: Iterable[str]) -> bool:

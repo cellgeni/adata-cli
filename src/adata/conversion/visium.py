@@ -53,7 +53,7 @@ from rich.console import Console
 from adata.conversion import tenx
 from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
-from adata.conversion.features import STRING_STEP, Target, describe_import, write_obs_index, write_var
+from adata.conversion.features import Target, describe_import, write_obs_index, write_var
 from adata.conversion.spatial import (
     Analysis,
     BarcodeJoin,
@@ -596,8 +596,8 @@ def _cell_ids(barcodes: Any, path: Path) -> np.ndarray:
     which is what the polygons are keyed by."""
     n = barcodes.shape[0]
     ids = np.empty(n, dtype=np.int64)
-    for lo in range(0, n, STRING_STEP):
-        for i, barcode in enumerate(decode_str_array(np.asarray(barcodes[lo : lo + STRING_STEP])), lo):
+    for lo, block in tenx.barcode_blocks(barcodes):
+        for i, barcode in enumerate(decode_str_array(block), lo):
             match = _CELL_BARCODE.fullmatch(str(barcode))
             if match is None:
                 raise ValueError(
@@ -630,13 +630,9 @@ def _measure(path: Path, ids: np.ndarray, microns_per_pixel: float, *, centroids
 
 def _write_index(root: Any, group: h5py.Group) -> Any:
     barcodes = group["barcodes"]
-    n = barcodes.shape[0]
     obs = write_obs_index(
-        root, n,
-        (
-            [str(v) for v in decode_str_array(np.asarray(barcodes[lo : lo + STRING_STEP]))]
-            for lo in range(0, n, STRING_STEP)
-        ),
+        root, barcodes.shape[0],
+        ([str(v) for v in decode_str_array(block)] for _, block in tenx.barcode_blocks(barcodes)),
     )
     ensure_anndata_skeleton(root)
     return obs

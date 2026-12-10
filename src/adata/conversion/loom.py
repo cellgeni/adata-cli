@@ -72,10 +72,17 @@ from adata.core.csr_build import CsrAppender, count_keys, scratch_group, write_r
 from adata.core.recast import Matrix, describe, transpose_sparse_streaming
 from adata.elements import spec
 from adata.elements.read import (
+    check_chunks,
+    check_held_whole,
+    check_row_width,
+    check_text_width,
+    chunk_bytes,
     dataframe_columns,
     element_len,
     read_str_chunk,
+    location,
     resolve_index,
+    text_rows,
 )
 from adata.elements.strings import string_dtype_for
 from adata.elements.write import (
@@ -158,16 +165,15 @@ def decode(values: Any) -> Any:
     return out if arr.ndim else out[()]
 
 
-def _version(handle: h5py.File) -> str:
-    value = None
-    if isinstance(handle.get("attrs"), h5py.Group) and "LOOM_SPEC_VERSION" in handle["attrs"]:
-        value = handle["attrs"]["LOOM_SPEC_VERSION"][()]
-    elif "LOOM_SPEC_VERSION" in handle.attrs:
-        value = handle.attrs["LOOM_SPEC_VERSION"]
-    if value is None:
-        return "pre-2"
+def _version(attrs: Dict[str, Any]) -> str:
+    """The loom spec's version, from the global attributes as
+    `_global_attrs` reads them: spec 3's dataset before the root attribute,
+    and the root attribute, if any, where the dataset holds more than
+    `scope.MAX_METADATA_BYTES`, which it was read whole beyond."""
+    value = attrs.get("LOOM_SPEC_VERSION")
     # R's LoomExperiment writes it as a one-element array.
-    return str(np.asarray(decode(value), dtype=object).reshape(-1)[0])
+    values = np.asarray(decode(value), dtype=object).reshape(-1) if value is not None else []
+    return str(values[0]) if len(values) else "pre-2"
 
 
 @dataclass
@@ -190,7 +196,19 @@ def _field_readable(dtype: np.dtype) -> bool:
     )
 
 
-def _axis(group: Any, n: int, what: str) -> _Axis:
+def _axis(group: Any, n: int, what: str, *, whole: bool = False) -> _Axis:
+    """Sort one axis's attributes by where they go, refusing one the reads
+    cannot bound before anything is written.
+
+    Text is stored at a fixed width, and costs that width for every value
+    read, however short the value or compressed the dataset: a column wider
+    than `TEXT_BYTES` a value is refused, and with `whole` (the genes', which
+    var holds whole) the text columns together when they would hold more
+    than `TEXT_BYTES` once read and more than `STORED_RATIO` times what the
+    file stores of them (`check_held_whole`). So is a record or matrix
+    wider than `TEXT_BYTES` a row, or any attribute stored in chunks that
+    hold more, since a read unpacks whole chunks.
+    """
     axis = _Axis(n)
     for name, ds in group.items():
         if not isinstance(ds, h5py.Dataset) or ds.ndim == 0:
@@ -208,13 +226,22 @@ def _axis(group: Any, n: int, what: str) -> _Axis:
                 f"matrix has {n:,} {'cells' if what == 'Column' else 'genes'}."
             )
         if compound:
+            # Its text fields too are stored at a fixed width.
+            check_row_width(ds)
             axis.tables[name] = list(ds.dtype.names)
         elif ds.ndim == 1 or (ds.ndim == 2 and ds.shape[1] == 1):
+            if ds.dtype.kind in "SU":
+                check_text_width(ds)
+            else:
+                check_chunks(ds)
             axis.columns.append(name)
         elif ds.ndim == 2 and ds.dtype.kind in "biuf":
+            check_row_width(ds)
             axis.matrices.append(name)
         else:
             axis.skipped.append(name)
+    if whole:
+        check_held_whole([group[name] for name in axis.columns], location(group))
     return axis
 
 
@@ -337,7 +364,7 @@ class LoomImport(Converter):
 
             empty: Dict[str, Any] = {}
             obs = _axis(handle.get("col_attrs", empty), n_cells, "Column")
-            var = _axis(handle.get("row_attrs", empty), n_genes, "Row")
+            var = _axis(handle.get("row_attrs", empty), n_genes, "Row", whole=True)
             obs.names = _pick(obs, options.obs_names_attr, OBS_NAMES, "--obs-names-attr")
             if obs.names is None:
                 warnings.append(
@@ -415,7 +442,7 @@ class LoomImport(Converter):
                     f"float16 graph weights become float32: {', '.join(half_weights)}. "
                     "A graph is a sparse matrix, and scipy's, so anndata's, have no float16."
                 )
-            version = _version(handle)
+            version = _version(attrs)
             velocyto = any(
                 key.startswith("velocyto") for key in attrs
             ) or {"spliced", "unspliced"} <= set(layers)
@@ -514,8 +541,9 @@ def _global_attrs(handle: h5py.File, skipped: Optional[List[str]] = None) -> Dic
 
     A dataset is read only if it holds at most `scope.MAX_METADATA_BYTES`
     once read: one compressed, or never written, can hold far more than
-    the file does. (A root attribute cannot be compressed.) Those that
-    hold more are left out, their names added to `skipped`.
+    the file does. So may its chunks, which a read unpacks whole and the
+    file sizes as it likes. (A root attribute cannot be compressed.) Those
+    that hold more are left out, their names added to `skipped`.
     """
     found: Dict[str, Any] = {key: value for key, value in handle.attrs.items()}
     attrs = handle.get("attrs")
@@ -523,7 +551,7 @@ def _global_attrs(handle: h5py.File, skipped: Optional[List[str]] = None) -> Dic
         for key, ds in attrs.items():
             if not isinstance(ds, h5py.Dataset):
                 continue
-            if ds.size * ds.dtype.itemsize > scope.MAX_METADATA_BYTES:
+            if max(ds.size * ds.dtype.itemsize, chunk_bytes(ds)) > scope.MAX_METADATA_BYTES:
                 if skipped is not None:
                     skipped.append(key)
                 continue
@@ -532,8 +560,12 @@ def _global_attrs(handle: h5py.File, skipped: Optional[List[str]] = None) -> Dic
 
 
 def _obs_names(group: h5py.Group, axis: _Axis, step: int) -> Iterator[List[str]]:
-    """The cells' names, `step` at a time: the names attribute's, or numbers."""
+    """The cells' names, `step` at a time, or fewer where the names attribute
+    is stored so wide that `step` of them would pass `TEXT_BYTES`: the
+    names attribute's, or numbers."""
     n = axis.n
+    if axis.names is not None:
+        step = text_rows(group[axis.names], step)
     for lo in range(0, n, step):
         if axis.names is None:
             yield [str(i) for i in range(lo, min(lo + step, n))]
@@ -554,11 +586,15 @@ def _write_obs(root: Any, group: h5py.Group, axis: _Axis, found: Optional[scope.
 
 
 def _write_column(parent: Any, name: str, ds: h5py.Dataset, n: int) -> None:
-    """One attribute as a dataframe column, a block of rows at a time."""
+    """One attribute as a dataframe column, a block of rows at a time: text
+    as many rows as `TEXT_BYTES` holds at its stored width. 262,144 rows
+    of a compressed `S100000` column took 26 GB a block."""
     if ds.dtype.kind in "SOU":
+        step = text_rows(ds, STRING_STEP)
+
         def blocks() -> Iterator[List[str]]:
-            for lo in range(0, n, STRING_STEP):
-                yield [str(v) for v in decode(ds[lo : lo + STRING_STEP]).reshape(-1)]
+            for lo in range(0, n, step):
+                yield [str(v) for v in decode(ds[lo : lo + step]).reshape(-1)]
 
         write_text_column(parent, name, n, blocks)
         return
@@ -685,12 +721,15 @@ def _values_writer(
 
 
 def _copy_rows(ds: h5py.Dataset, parent: Any, name: str) -> None:
-    """A 2-D attribute as obsm/varm, a block of rows at a time."""
+    """A 2-D attribute as obsm/varm, a block of rows at a time: as many as
+    `SLAB_BYTES` holds across the row, however many columns it declares."""
     n = ds.shape[0]
     target = create_dataset(parent, name, shape=ds.shape, dtype=ds.dtype)
     spec.set_encoding(target, spec.ARRAY)
-    for lo in range(0, n, STRING_STEP):
-        target[lo : lo + STRING_STEP] = ds[lo : lo + STRING_STEP]
+    row = ds.dtype.itemsize * int(np.prod(ds.shape[1:]))
+    step = max(1, min(STRING_STEP, SLAB_BYTES // max(1, row)))
+    for lo in range(0, n, step):
+        target[lo : lo + step] = ds[lo : lo + step]
 
 
 def _plan_graphs(group: h5py.Group, kind: str) -> List[str]:

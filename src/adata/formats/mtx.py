@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -37,14 +37,33 @@ from adata.core.csr_build import (
 from adata.core.recast import DEFAULT_CHUNK, Matrix
 from adata.elements import spec
 from adata.formats.textio import (
+    MAX_LINE_BYTES,
     TEXT_BLOCK_BYTES,
+    LineTooLong,
     format_rows,
+    is_gzip,
     iter_line_blocks,
+    line_too_long,
     open_binary,
 )
 
 BANNER = "%%MatrixMarket"
 FIELDS = ("integer", "real", "pattern")
+
+#: The one comment kept from a header: Cell Ranger's record of the run.
+METADATA_COMMENT = "%metadata_json:"
+
+#: The most a byte of deflate inflates to, so a gzip file's limit on what
+#: it holds once inflated: 1,032 times its size.
+GZIP_RATIO = 1032
+
+#: The largest size a header may give: what an int64 index holds.
+_MAX_SIZE = np.iinfo(np.int64).max
+
+#: The longest `%metadata_json` comment kept. Cell Ranger's is under a
+#: hundred bytes; a longer one is left out, with a warning, rather than
+#: parsed and written into uns a value at a time.
+METADATA_BYTES = 1 << 16
 
 #: Entries read from a stored matrix per block, when writing one out.
 EXPORT_BLOCK_ENTRIES = 1 << 20
@@ -58,7 +77,11 @@ class MtxHeader:
     n_rows: int
     n_cols: int
     nnz: int
-    comments: Tuple[str, ...] = ()
+    #: The JSON of Cell Ranger's `%metadata_json` comment: the one comment
+    #: kept, if it is at most `METADATA_BYTES` long.
+    metadata: Optional[str] = None
+    #: The length of a `%metadata_json` comment too long to keep, else 0.
+    metadata_dropped: int = 0
 
     @property
     def columns(self) -> int:
@@ -66,30 +89,45 @@ class MtxHeader:
         return 2 if self.field == "pattern" else 3
 
 
-def _skip_header(fh: BinaryIO) -> Tuple[str, List[str], str, int]:
-    """The banner, the comment lines and the size line, read from `fh`, and
-    the lines read, blank ones too."""
-    banner = fh.readline().decode("utf-8", "replace").strip()
-    comments: List[str] = []
+def _line(fh: BinaryIO, path: Path, number: int) -> bytes:
+    """Line `number` of a header, refused if longer than `MAX_LINE_BYTES`:
+    read whole, a comment that gzip inflates to gigabytes was held twice."""
+    line = fh.readline(MAX_LINE_BYTES + 1)
+    if len(line) > MAX_LINE_BYTES:
+        raise line_too_long(path, number, MAX_LINE_BYTES)
+    return line
+
+
+def _skip_header(fh: BinaryIO, path: Path) -> Tuple[str, Optional[str], int, str, int]:
+    """The banner, the `%metadata_json` comment's JSON and its length, the
+    size line, and the lines read, blank ones too, from `fh`. Every other
+    comment is read a line at a time and let go."""
+    banner = _line(fh, path, 1).decode("utf-8", "replace").strip()
+    metadata: Optional[str] = None
+    length = 0
     read = 1
     while True:
-        line = fh.readline()
+        line = _line(fh, path, read + 1)
         if not line:
-            raise ValueError("The MTX file ends before its size line.")
+            raise ValueError(f"{Path(path).name} ends before its size line.")
         read += 1
         text = line.decode("utf-8", "replace").strip()
         if text.startswith("%"):
-            comments.append(text)
+            if metadata is None and not length and text.startswith(METADATA_COMMENT):
+                length = len(line)
+                if length <= METADATA_BYTES:
+                    metadata = text[len(METADATA_COMMENT):]
             continue
         if text:
-            return banner, comments, text, read
+            return banner, metadata, length, text, read
 
 
 def read_header(path: Path) -> MtxHeader:
     """Parse and check a Matrix Market header; refuse what this cannot read."""
     path = Path(path)
     with open_binary(path) as fh:
-        banner, comments, size, _ = _skip_header(fh)
+        banner, metadata, length, size, _ = _skip_header(fh, path)
+        offset = fh.tell()
 
     parts = banner.split()
     if not parts or parts[0] != BANNER:
@@ -125,7 +163,60 @@ def read_header(path: Path) -> MtxHeader:
             f"{path.name}: the size line should be 'rows columns entries', "
             f"not {size!r}."
         ) from None
-    return MtxHeader(path, fld, n_rows, n_cols, nnz, tuple(comments))
+    if min(n_rows, n_cols, nnz) < 0 or max(n_rows, n_cols, nnz) > _MAX_SIZE:
+        raise ValueError(
+            f"{path.name}: the size line {size!r} gives a size below 0 or "
+            f"above {_MAX_SIZE:,}."
+        )
+    header = MtxHeader(
+        path, fld, n_rows, n_cols, nnz, metadata,
+        length if metadata is None else 0,
+    )
+    _check_entries(header, offset)
+    return header
+
+
+def _check_entries(header: MtxHeader, offset: int) -> None:
+    """Refuse a size line that claims more entries than the file can hold.
+
+    An entry line takes four bytes at least (`1 1`, and its newline), and
+    gzip inflates a byte to at most `GZIP_RATIO`: so the file's size bounds
+    the entries, where the size line is only a claim, which an import then
+    bounds a matrix's rows by (`check_rows`). Four, not six for a line with
+    a value: a line a field short is refused as that, by its number.
+    """
+    size = header.path.stat().st_size
+    gzipped = is_gzip(header.path)
+    room = size * GZIP_RATIO if gzipped else max(0, size - offset)
+    most = (room + 1) // 4
+    if header.nnz > most:
+        raise ValueError(
+            f"{header.path.name}: its size line gives {header.nnz:,} entries, more than "
+            f"the {most:,} its {size:,} bytes can hold"
+            + (f", inflating {GZIP_RATIO:,} times at most" if gzipped else "") + "."
+        )
+
+
+def check_rows(header: MtxHeader, axes: Mapping[str, int]) -> None:
+    """Refuse a matrix with more rows than its entries and than every one
+    of `axes`, a store's axes by name (`obs`, `var`, `raw/var`).
+
+    Its first pass, and the matrix it builds, keep a count per row, sized
+    by the size line before any entry is read. A path aligned to an axis
+    has its rows checked against that axis, which this then passes; under
+    any other (uns) nothing bounded them, and a 62-byte file claiming 25
+    million rows took 705 MB. A matrix there with empty rows still imports
+    while its rows fit its entries or an axis.
+    """
+    if header.n_rows <= max([header.nnz, *axes.values()]):
+        return
+    named = ", ".join(f"{axis} {n:,}" for axis, n in axes.items()) or "none"
+    raise ValueError(
+        f"{header.path.name}: its size line gives {header.n_rows:,} rows, more "
+        f"than its {header.nnz:,} entries and than every axis of the store "
+        f"({named}): under a path with no axis to match, a matrix may have no "
+        "more rows than its entries or one of the store's axes."
+    )
 
 
 def spaces(buffer: np.ndarray) -> np.ndarray:
@@ -207,8 +298,15 @@ def iter_entries(
     """
     seen = 0
     with open_binary(header.path) as fh:
-        line = _skip_header(fh)[3] + 1
-        for block in iter_line_blocks(fh, block_bytes):
+        line = _skip_header(fh, header.path)[4] + 1
+        blocks = iter_line_blocks(fh, block_bytes, MAX_LINE_BYTES)
+        while True:
+            try:
+                block = next(blocks, None)
+            except LineTooLong:
+                raise line_too_long(header.path, line, MAX_LINE_BYTES) from None
+            if block is None:
+                break
             table = _parse(block, header, line)
             n = table.shape[0]
             line += block.count(b"\n")

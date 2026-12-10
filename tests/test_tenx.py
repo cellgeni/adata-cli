@@ -388,6 +388,192 @@ def test_an_entry_outside_the_features_is_refused(tenx, tmp_path, bad, extra):
     assert sorted(p.name for p in tmp_path.iterdir()) == [tenx.name]
 
 
+def _widen(path: Path, dataset: str, values, width: int) -> None:
+    """Rewrite `dataset` as gzip'd text stored `width` bytes wide."""
+    with h5py.File(path, "a") as f:
+        del f[dataset]
+        f.create_dataset(
+            dataset, data=np.array(values, dtype=f"S{width}"), compression="gzip", chunks=(1,)
+        )
+
+
+@pytest.mark.parametrize("layout", ["v3", "v2"])
+def test_feature_text_holding_more_than_the_budget_is_refused(tmp_path, layout):
+    """F219, as the audit built it: a 10x matrix's features are read whole
+    and were decoded into a numpy `<U` array, so 40 gzip'd names stored
+    2,000,000 bytes wide, a 90 KB file, made convert add 491 MB. Features
+    that would hold more than `TEXT_BYTES` once read, and more than
+    `STORED_RATIO` times what the file stores of them, are refused while
+    planning, before they are read or anything is written."""
+    from adata.elements.read import STORED_RATIO, TEXT_BYTES
+    from tests.perf_counters import count_io
+
+    n, width = 40, 2_000_000
+    counts = _counts(n_cells=3, n_features=n)
+    barcodes, ids = ["A", "B", "C"], [f"g{i}" for i in range(n)]
+    if layout == "v3":
+        path = write_10x_h5(tmp_path / "crafted.h5", counts, barcodes=barcodes, ids=ids,
+                            names=ids, types=["Gene Expression"] * n)
+        name, holder = "matrix/features/name", "matrix/features"
+    else:
+        path = write_10x_v2_h5(tmp_path / "crafted.h5", {"hg19": (counts, barcodes, ids, ids)})
+        name, holder = "hg19/gene_names", "hg19"
+    _widen(path, name, [b"N" * width] * n, width)
+    assert path.stat().st_size < 1e6
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        result = _convert(path, "-o", out)
+    assert result.exit_code == 1
+    assert re.search(
+        rf"{holder} in crafted.h5 would hold 80,0\d\d,\d{{3}} bytes of text once read, from "
+        rf"[\d,]+ bytes stored: more than the {TEXT_BYTES:,} bytes of text adata reads whole, "
+        rf"and than {STORED_RATIO} times what the file stores", _out(result),
+    ), _out(result)
+    assert f"/{name}" not in io.largest_by_name, "refused before it was read"
+    assert not out.exists()
+
+    # Within the budget, wide names read as h5py reads them.
+    _widen(path, name, [f"name{i}".encode() for i in range(n)], 100_000)
+    _ok(path, "-o", out, "--var-names", "gene_symbols")
+    assert list(_read(out).var_names) == [f"name{i}" for i in range(n)]
+
+
+def test_wide_features_are_refused_only_past_what_the_file_stores(tmp_path, monkeypatch):
+    """F219, found in review: each feature dataset was refused on its
+    declared size alone, past `TEXT_BYTES` however much of it the file
+    really stored, so an honest 10x file (2.3M ATAC peak ids stored 30
+    bytes wide declare 69 MB, from some 15 MB gzip'd) could not convert.
+    Past the budget, features are refused only when they would also hold
+    more than `STORED_RATIO` times what the file stores of them, as only a
+    crafted file does. With the budget at 1 MiB, 60,000 honest peak ids,
+    each dataset declaring more than the budget, convert, read back as h5py
+    stores them; the same width filled with one letter is refused."""
+    from adata.elements import read as er
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 1 << 20)
+    n = 60_000
+    rng = np.random.default_rng(0)
+    starts = rng.integers(0, 10**8, n)
+    peaks = [f"chr{1 + i % 22}:{s}-{s + int(w)}" for i, (s, w) in enumerate(zip(starts, rng.integers(200, 2000, n)))]
+    counts = np.zeros((3, n), dtype=np.int64)
+    counts[0, :5] = 1
+
+    def file(name, values):
+        path = write_10x_h5(tmp_path / name, counts, barcodes=["A", "B", "C"], ids=peaks,
+                            names=peaks, types=["Peaks"] * n)
+        with h5py.File(path, "a") as f:  # every one gzip'd, as Cell Ranger stores them
+            for key in ("id", "name", "feature_type", "genome"):
+                data = values if key in ("id", "name") else f[f"matrix/features/{key}"][...]
+                del f[f"matrix/features/{key}"]
+                f["matrix/features"].create_dataset(key, data=data, compression="gzip")
+        return path
+
+    honest = file("honest.h5", np.array([p.encode() for p in peaks]))
+    with h5py.File(honest) as f:
+        declared = sum(f[f"matrix/features/{k}"].size * f[f"matrix/features/{k}"].dtype.itemsize for k in ("id", "name"))
+        stored = sum(f[f"matrix/features/{k}"].id.get_storage_size() for k in ("id", "name"))
+    assert declared > 2 << 20 and declared < er.STORED_RATIO * stored  # each past the budget, honestly
+    out = tmp_path / "honest.h5ad"
+    _ok(honest, "-o", out, "--var-names", "gene_symbols")
+    assert list(_read(out).var_names) == peaks
+
+    width = max(map(len, peaks))
+    crafted = file("crafted.h5", np.full(n, b"N" * width, dtype=f"S{width}"))
+    result = _convert(crafted, "-o", tmp_path / "crafted.h5ad")
+    assert result.exit_code == 1
+    assert "matrix/features in crafted.h5 would hold" in _out(result)
+    assert not (tmp_path / "crafted.h5ad").exists()
+
+
+@pytest.mark.perf
+def test_barcodes_are_read_a_byte_budget_at_a_time(tmp_path, monkeypatch):
+    """F219, the barcodes' side: they were read 262,144 a block whatever
+    their stored width, as fixed-width text that every value costs in full.
+    They are read as many at a time as `TEXT_BYTES` holds, and anndata
+    reads back the names h5py reads from the file."""
+    from adata.elements import read as er
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 64 << 10)
+    n = 3000
+    barcodes = [f"AAAC{i:06d}-1" for i in range(n)]
+    path = write_10x_h5(tmp_path / "wide.h5", _counts(n_cells=n), barcodes=barcodes,
+                        ids=IDS, names=NAMES, types=TYPES)
+    _widen(path, "matrix/barcodes", [b.encode() for b in barcodes], 1000)
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        _ok(path, "-o", out)
+    assert 0 < io.largest_by_name["/matrix/barcodes"] <= 64 << 10
+    assert list(_read(out).obs_names) == barcodes
+
+    # A barcode wider than the budget cannot be read within it: refused.
+    monkeypatch.setattr(er, "TEXT_BYTES", 999)
+    result = _convert(path, "-o", tmp_path / "refused.h5ad")
+    assert result.exit_code == 1
+    assert "matrix/barcodes in wide.h5 stores text 1,000 bytes wide a row" in _out(result)
+    assert not (tmp_path / "refused.h5ad").exists()
+
+
+def test_barcodes_stored_in_chunks_past_the_budget_are_refused(tmp_path):
+    """F219, found in review: a read unpacks whole chunks, and the file
+    chooses their shape, larger than the dataset if it likes, so three
+    barcodes stored 100,000 bytes wide in gzip'd chunks of 5,000 (a 507 KB
+    file) made convert take 593 MB. They are refused before they are read,
+    naming the dataset and the limit."""
+    from adata.elements.read import TEXT_BYTES
+    from tests.perf_counters import count_io
+
+    path = write_10x_h5(tmp_path / "chunked.h5", _counts(n_cells=3), barcodes=["A", "B", "C"],
+                        ids=IDS, names=NAMES, types=TYPES)
+    with h5py.File(path, "a") as f:
+        del f["matrix/barcodes"]
+        f["matrix"].create_dataset(
+            "barcodes", data=np.array([b"A", b"B", b"C"], dtype="S100000"), chunks=(5000,),
+            maxshape=(None,), compression="gzip",
+        )
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        result = _convert(path, "-o", out)
+    assert result.exit_code == 1
+    assert (
+        "matrix/barcodes in chunked.h5 is stored in chunks of 500,000,000 bytes, more than "
+        f"the {TEXT_BYTES:,} bytes adata reads at once"
+    ) in _out(result)
+    assert "/matrix/barcodes" not in io.largest_by_name
+    assert not out.exists()
+
+
+def test_features_never_written_are_refused_however_narrow(tmp_path):
+    """F219, found in review: only fixed-width text was measured, so
+    features held as variable-length text and never written (5,000,000
+    rows each, a 17 KB file) made convert take 606 MB: a value costs its
+    Python str whatever its width. The features together may hold no more
+    than `TEXT_BYTES` once read, each value's cost counted, and
+    `STORED_RATIO` times what the file stores of them."""
+    from tests.perf_counters import count_io
+
+    n = 5_000_000
+    path = tmp_path / "vlen.h5"
+    with h5py.File(path, "w") as f:
+        m = f.create_group("matrix")
+        m["data"] = np.array([1], dtype=np.int32)
+        m["indices"] = np.array([0], dtype=np.int64)
+        m["indptr"] = np.array([0, 1, 1, 1], dtype=np.int64)
+        m["shape"] = np.array([n, 3], dtype=np.int64)
+        m["barcodes"] = np.array([b"A", b"B", b"C"])
+        features = m.create_group("features")
+        for key in ("id", "name", "feature_type"):
+            features.create_dataset(key, shape=(n,), dtype=h5py.string_dtype(), chunks=(1 << 16,), compression="gzip")
+    assert path.stat().st_size < 1e6
+    out = tmp_path / "out.h5ad"
+    with count_io() as io:
+        result = _convert(path, "-o", out)
+    assert result.exit_code == 1
+    assert "matrix/features in vlen.h5 would hold 1,080,000,000 bytes of text once read, from 0 bytes stored" in _out(result)
+    assert not [name for name in io.largest_by_name if name.startswith("/matrix/features")]
+    assert not out.exists()
+
+
 def test_a_feature_type_absent_from_the_genome_is_refused(tmp_path):
     """F101: --genome G with --feature-type T, where T exists but not in G,
     wrote an output of no features at all."""
@@ -584,6 +770,46 @@ def test_export_writes_any_matrix_layout_as_cell_ranger_does(tmp_path, layout, c
     assert list(got.var["gene_symbols"]) == NAMES
     assert list(got.var["feature_types"]) == TYPES
     assert list(got.obs_names) == _barcodes()
+
+
+@pytest.mark.perf
+def test_export_writes_wide_names_a_byte_budget_at_a_time(tmp_path, monkeypatch):
+    """F219, found in review: the export writes text at a fixed width, as
+    wide as the longest value, and did so 262,144 rows a block and 65,536
+    a chunk, so one name of 100,000 characters among 5,000 cells made
+    `--to 10x-h5` take 1.09 GB, and a chunk past 4 GiB which HDF5 refuses.
+    Blocks and chunks hold at most `TEXT_BYTES`; the names read back as
+    anndata reads them from the source."""
+    from adata.elements import read as er
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(er, "TEXT_BYTES", 64 << 10)
+    n_cells, n_genes = 3000, 200
+    barcodes = [f"AAAC{i:06d}-1" for i in range(n_cells)]
+    barcodes[7] = "B" * 1000
+    genes = [f"G{i}" for i in range(n_genes)]
+    genes[3] = "N" * 1000
+    source = tmp_path / "in.h5ad"
+    ad.AnnData(
+        X=sparse.random(n_cells, n_genes, density=0.01, format="csr", random_state=0, dtype=np.float32),
+        obs=pd.DataFrame(index=barcodes),
+        var=pd.DataFrame({"gene_ids": genes, "feature_types": ["Gene Expression"] * n_genes}, index=genes),
+    ).write_h5ad(source)
+    out = tmp_path / "out.h5"
+    with count_io() as io:
+        _ok(source, "-o", out)
+    for name in ("/matrix/barcodes", "/matrix/features/name", "/matrix/features/id"):
+        assert 0 < io.written_by_name[name], name
+    assert io.largest_write <= 64 << 10, f"a write of {io.largest_write:,} bytes"
+    with h5py.File(out) as f:
+        for key in ("barcodes", "features/name"):
+            dataset = f["matrix"][key]
+            assert dataset.chunks[0] * dataset.dtype.itemsize <= 64 << 10, key
+        got = [v.decode() for v in f["matrix/barcodes"][...]]
+        names = [v.decode() for v in f["matrix/features/name"][...]]
+    expected = ad.read_h5ad(source)
+    assert got == list(expected.obs_names)
+    assert names == list(expected.var_names)
 
 
 def _ok_import(h5: Path, tmp_path: Path) -> Path:

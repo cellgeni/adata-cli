@@ -15,45 +15,256 @@ a dataset fails outright on any recent file.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from adata.elements import spec
 from adata.storage import is_dataset, is_group, is_hdf5_dataset, refuse_outside_data
 
+#: Bytes of text a read of a store's array holds at once: the one budget
+#: every such read is sized by. Text stored at a fixed width costs that
+#: width for every row read, however short its values, and a compressed
+#: dataset reads back as wide as it says, so such a dataset is read as many
+#: rows at a time as this holds (`text_rows`, which caps a block and never
+#: grows one), and one whose single row is wider is refused. A loom's
+#: global attributes may hold no more than this once read
+#: (`conversion.scope.MAX_METADATA_BYTES` is this); other text a converter
+#: holds whole (a loom's gene attributes, a 10x matrix's features) is
+#: refused past this only when it also holds more than `STORED_RATIO`
+#: times what the file stores of it (`check_held`).
+#:
+#: Not `formats.textio.TEXT_BLOCK_BYTES`: that is the 16 MiB block raw text
+#: files (MTX, TSV, CSV) are read in, and the longest line their Matrix
+#: Market readers take (`MAX_LINE_BYTES`).
+TEXT_BYTES = 64 << 20
+
+#: What a value of text costs once read beyond its own bytes: its Python
+#: str's header and its slot in an object array. Text held whole costs it
+#: for every value, however short, or never written, the values are.
+VALUE_BYTES = 64
+
+#: How many times what a file stores of text held whole that text may
+#: hold once read, past `TEXT_BYTES`. Text compresses a few times, some ten
+#: at most in what Cell Ranger and loompy write; a crafted file a thousand.
+STORED_RATIO = 64
+
+#: The dtype kinds that hold text: bytes and unicode at a fixed width, and
+#: variable-length text, as Python objects or numpy's StringDType ("T"),
+#: which zarr-python 3 reports for VariableLengthUTF8 (v3) and VLenUTF8 (v2).
+TEXT_KINDS = "SUOT"
+
+
+def _object_array(values: List[str], shape: Tuple[int, ...]) -> np.ndarray:
+    """`values` as an object array of `shape`, each its own Python str."""
+    out = np.empty(len(values), dtype=object)
+    out[:] = values
+    return out.reshape(shape)
+
 
 def decode_str_array(array: np.ndarray) -> np.ndarray:
-    """Decode an array of bytes/objects to a numpy array of str."""
+    """Decode an array of bytes, text or numbers to an object array of str.
+
+    Each value costs its own length. A numpy `<U` array is as wide as its
+    longest value in every row, so one long value made a block of short ones
+    cost the block's rows times that value: a 100,000-character note made
+    a 10,000-row block of an obs column take 4 GB.
+    """
     arr = np.asarray(array)
-
-    if np.issubdtype(arr.dtype, np.bytes_):
-        flat = arr.reshape(-1)
-        decoded = [
-            (
-                b.decode("utf-8", errors="replace")
-                if isinstance(b, (bytes, np.bytes_))
-                else str(b)
-            )
-            for b in flat
-        ]
-        return np.asarray(decoded, dtype=str).reshape(arr.shape)
-
-    # "T" is numpy's StringDType, which zarr-python 3 reports for both
-    # VariableLengthUTF8 (v3) and VLenUTF8 (v2); it refuses a direct astype(str).
-    if arr.dtype.kind in ("O", "T"):
-        flat = arr.reshape(-1)
+    kind = arr.dtype.kind
+    if kind in ("S", "O", "T"):
         decoded = [
             (
                 v.decode("utf-8", errors="replace")
                 if isinstance(v, (bytes, np.bytes_))
                 else str(v)
             )
-            for v in flat
+            for v in arr.reshape(-1)
         ]
-        return np.asarray(decoded, dtype=str).reshape(arr.shape)
+    elif kind == "U":
+        decoded = arr.reshape(-1).tolist()
+    else:
+        # Numbers as numpy writes them: a float32 0.1 as "0.1", not as the
+        # float64 it widens to. A number's text is never long.
+        decoded = arr.astype(str).reshape(-1).tolist()
+    return _object_array(decoded, arr.shape)
 
-    return arr.astype(str)
+
+def location(obj: Any) -> str:
+    """An element's path, and the file that holds it where that is known,
+    for a refusal to name: `row_attrs/Gene in pbmc.loom`."""
+    name = str(getattr(obj, "name", None) or "?").lstrip("/") or "/"
+    file = getattr(obj, "file", None)  # h5py
+    if file is not None:
+        filename = getattr(file, "filename", None)
+    else:  # zarr, its store perhaps wrapped (a WrapperStore keeps it as `_store`)
+        store = getattr(getattr(obj, "store_path", None), "store", None)
+        while store is not None and not hasattr(store, "root") and hasattr(store, "_store"):
+            store = store._store
+        filename = getattr(store, "root", None)
+    return f"{name} in {Path(str(filename)).name}" if filename else name
+
+
+def text_width(obj: Any) -> int:
+    """The bytes one row of a fixed-width text dataset takes, as stored and
+    as read: 0 for numbers and variable-length text, whose rows take what
+    their values hold."""
+    dtype = np.dtype(getattr(obj, "dtype", np.float64))
+    if dtype.kind not in "SU":
+        return 0
+    shape = tuple(getattr(obj, "shape", ()) or ())
+    return dtype.itemsize * int(np.prod(shape[1:], dtype=np.int64))
+
+
+def chunk_bytes(obj: Any) -> int:
+    """Bytes one of a dataset's chunks holds: what a read of any row of it
+    unpacks, since a compressed chunk is decompressed whole, whatever the
+    read takes of it. 0 for a dataset stored whole. The chunk's shape is
+    the file's to say: it can be larger than the dataset."""
+    chunks = getattr(obj, "chunks", None)
+    if not chunks:
+        return 0
+    return np.dtype(obj.dtype).itemsize * int(np.prod(chunks, dtype=np.int64))
+
+
+def check_chunks(obj: Any) -> None:
+    """Refuse a dataset whose chunks hold more than `TEXT_BYTES`: no read
+    of it, however few rows, holds less."""
+    size = chunk_bytes(obj)
+    if size > TEXT_BYTES:
+        raise ValueError(
+            f"{location(obj)} is stored in chunks of {size:,} bytes, more than the "
+            f"{TEXT_BYTES:,} bytes adata reads at once: a read of any row of it "
+            "unpacks a whole chunk."
+        )
+
+
+def check_row_width(obj: Any) -> int:
+    """Refuse a dataset of any dtype one row of which, or one chunk of
+    which, holds more than `TEXT_BYTES`, so that no block read of it need;
+    return the row's width. For records holding text, and matrices, which
+    are read a whole number of rows at a time."""
+    shape = tuple(getattr(obj, "shape", ()) or ())
+    width = np.dtype(obj.dtype).itemsize * int(np.prod(shape[1:], dtype=np.int64))
+    if width > TEXT_BYTES:
+        raise ValueError(
+            f"{location(obj)} stores {width:,} bytes a row, more than the "
+            f"{TEXT_BYTES:,} bytes adata reads at once."
+        )
+    check_chunks(obj)
+    return width
+
+
+def check_text_width(obj: Any) -> int:
+    """Refuse a fixed-width text dataset one row of which, or one chunk of
+    which (`check_chunks`), holds more than `TEXT_BYTES`, so that no read of
+    it can hold less; return its row's width. What text held whole holds
+    once read is `check_held_whole`'s to bound."""
+    width = text_width(obj)
+    if width > TEXT_BYTES:
+        raise ValueError(
+            f"{location(obj)} stores text {width:,} bytes wide a row, more than "
+            f"the {TEXT_BYTES:,} bytes of text adata reads at once."
+        )
+    if width:
+        check_chunks(obj)
+    return width
+
+
+def stored_bytes(obj: Any) -> int:
+    """Bytes a file stores of a dataset, compressed as it is: HDF5's
+    allocated storage, 0 for one never written. Where that cannot be told,
+    the dataset as read, which then bounds nothing."""
+    get = getattr(getattr(obj, "id", None), "get_storage_size", None)
+    if get is not None:
+        return int(get())
+    shape = tuple(getattr(obj, "shape", ()) or ())
+    return np.dtype(obj.dtype).itemsize * int(np.prod(shape, dtype=np.int64))
+
+
+def check_held(where: str, *, held: int, raw: int, stored: int) -> None:
+    """Refuse text held whole that would hold `held` bytes once read, each
+    value's cost included, from `raw` bytes as read and `stored` bytes in
+    the file: more than `TEXT_BYTES`, and more than `STORED_RATIO` times
+    what the file stores, which only a crafted file inflates to."""
+    if held > TEXT_BYTES and raw > STORED_RATIO * stored:
+        raise ValueError(
+            f"{where} would hold {held:,} bytes of text once read, from {stored:,} "
+            f"bytes stored: more than the {TEXT_BYTES:,} bytes of text adata reads "
+            f"whole, and than {STORED_RATIO} times what the file stores."
+        )
+
+
+def check_held_whole(datasets: Sequence[Any], where: str) -> None:
+    """Refuse text a converter holds whole together, as var holds a loom's
+    gene attributes or a 10x matrix's features, by `check_held`: past
+    `TEXT_BYTES` once read, and past `STORED_RATIO` times what the file
+    stores of it.
+
+    Together, since each dataset under a bound left their sum unbounded:
+    16 gene attributes, each 60 MB once read, took 1.2 GB from a 985 KB
+    loom. And against what the file stores, never declared sizes alone,
+    which refused honest files: 2.3M ATAC peak ids stored 30 bytes wide
+    declare 69 MB, from some 15 MB gzip'd. A value costs its str's header
+    too (`VALUE_BYTES`), so text of short values, or of none
+    (variable-length text never written), costs memory no width shows:
+    5,000,000 unwritten names took 606 MB from a 17 KB file. Only text is
+    counted: `datasets` may hold numbers too.
+    """
+    texts = [ds for ds in datasets if np.dtype(ds.dtype).kind in TEXT_KINDS]
+    values = [int(np.prod(tuple(ds.shape or ()), dtype=np.int64)) for ds in texts]
+    raw = sum(n * np.dtype(ds.dtype).itemsize for n, ds in zip(values, texts))
+    check_held(
+        where, held=raw + sum(values) * VALUE_BYTES, raw=raw,
+        stored=sum(stored_bytes(ds) for ds in texts),
+    )
+
+
+def rows_within(width: int, most: int) -> int:
+    """Rows `width` bytes wide that `TEXT_BYTES` holds, at most `most` and
+    one at least: the budget caps a block, and never grows one."""
+    return max(1, min(int(most), TEXT_BYTES // max(1, width)))
+
+
+def text_rows(obj: Any, rows: int) -> int:
+    """Rows of `obj` to read at once, at most `rows` and one at least: as
+    many as `TEXT_BYTES` holds at its stored width, if it is fixed-width
+    text (`check_text_width` refuses a row wider than that)."""
+    width = check_text_width(obj)
+    return rows_within(width, rows) if width else max(1, int(rows))
+
+
+def read_block(obj: Any, start: int, end: int) -> np.ndarray:
+    """Rows [start, end) of a dataset: numbers as stored, and text as an
+    object array of str (`decode_str_array`).
+
+    Fixed-width text is read `text_rows` rows at a time and decoded block
+    by block, so it holds at most `TEXT_BYTES` at its stored width whatever
+    the caller asks for: a compressed `S100000` column read 262,144 rows at
+    once took 26 GB.
+    """
+    if np.dtype(obj.dtype).kind not in TEXT_KINDS:
+        return np.asarray(obj[start:end])
+    step = text_rows(obj, end - start)
+    if end - start <= step:
+        return decode_str_array(np.asarray(obj[start:end]))
+    return np.concatenate(
+        [
+            decode_str_array(np.asarray(obj[lo : min(lo + step, end)]))
+            for lo in range(start, end, step)
+        ]
+    )
+
+
+def read_whole(obj: Any) -> np.ndarray:
+    """A whole dataset, as `read_block` reads its rows; a scalar as a 0-d
+    array."""
+    shape = tuple(getattr(obj, "shape", ()) or ())
+    if shape:
+        return read_block(obj, 0, shape[0])
+    value = np.asarray(obj[()])
+    return decode_str_array(value) if value.dtype.kind in TEXT_KINDS else value
 
 
 def element_len(obj: Any) -> int:
@@ -199,8 +410,9 @@ def categories_dataset(col: Any, parent_group: Any | None = None) -> Any:
 
 
 def read_categories(col: Any, parent_group: Any | None = None) -> np.ndarray:
-    """Read the category labels of a categorical column, modern or legacy."""
-    return np.asarray(decode_str_array(categories_dataset(col, parent_group)[...]), dtype=str)
+    """Read the category labels of a categorical column, modern or legacy,
+    as an object array of str: numeric categories as numpy writes them."""
+    return decode_str_array(read_whole(categories_dataset(col, parent_group))).reshape(-1)
 
 
 def is_ordered(col: Any, parent_group: Any | None = None) -> bool:
@@ -265,7 +477,7 @@ def read_masked_column(
 
     A True mask marks a missing entry, rendered as `na_repr`.
     """
-    values = col["values"][start:end]
+    values = read_block(col["values"], start, end)
     mask = np.asarray(col["mask"][start:end], dtype=bool)
     rendered = _format_values(values)
     return [na_repr if m else v for v, m in zip(rendered, mask)]
@@ -290,8 +502,7 @@ def read_str_chunk(
     if is_dataset(obj):
         if "categories" in obj.attrs:
             return read_categorical_column(obj, start, end, cache, parent_group)
-        chunk = obj[start:end]
-        arr = np.asarray(chunk)
+        arr = read_block(obj, start, end)
         if arr.ndim != 1:
             arr = arr.reshape(-1)
         return _format_values(arr)

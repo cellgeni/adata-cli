@@ -38,6 +38,7 @@ from adata.elements.read import (
     decode_str_array,
     read_str_all,
     read_str_chunk,
+    read_whole,
     is_ordered,
     resolve_index,
 )
@@ -477,8 +478,10 @@ def _codes(col: Any) -> Any:
 
 def _categories(col: Any, frame: Any = None) -> np.ndarray:
     """A categorical's categories in their stored dtype: numbers stay numbers,
-    and text is decoded to str, whichever backend spelled it."""
-    values = np.asarray(categories_dataset(col, frame)[...])
+    and text is decoded to str, whichever backend spelled it. Read through
+    `read_whole`, which reads text stored at a fixed width a byte budget at
+    a time, as every text column here is read."""
+    values = read_whole(categories_dataset(col, frame))
     if is_string_dtype(values.dtype):
         return np.asarray(decode_str_array(values).tolist(), dtype=object)
     return values
@@ -667,9 +670,11 @@ def _text(col: Any, frame: Any) -> Tuple[np.ndarray, np.ndarray]:
         table = np.append(labels.astype(object), "")
         return table[np.where(missing, len(labels), codes)], missing
     if kind == "masked":
-        values = decode_str_array(np.asarray(col["values"][...])).astype(object)
+        values = decode_str_array(read_whole(col["values"])).astype(object)
         return values, np.asarray(col["mask"][...], dtype=bool)
-    values = decode_str_array(np.asarray(col[...])).astype(object)
+    # Whole, but at a fixed width a budget at a time: a column stored
+    # 100,000 bytes wide, its values however short, cost that for every row.
+    values = decode_str_array(read_whole(col)).astype(object)
     return values, np.zeros(len(values), dtype=bool)
 
 
@@ -1470,7 +1475,7 @@ def _varm_snapshot(obj: Any, where: np.ndarray, block_rows: int) -> Any:
             columns.append((name, "categorical", hasher.digest()))
         elif kind == "masked":
             _digest(hasher, np.asarray(column["mask"][...], dtype=bool)[where])
-            _digest(hasher, np.asarray(column["values"][...])[where])
+            _digest(hasher, read_whole(column["values"])[where])
             columns.append((name, "masked", hasher.digest()))
         else:
             _digest(hasher, np.asarray(read_str_all(column), dtype=object)[where])
@@ -2354,7 +2359,7 @@ def _write_var_column(
     if kind == "masked":
         enc = _masked_encoding(column)
         mask = on_target(np.asarray(column["mask"][...], dtype=bool), True)
-        raw_values = np.asarray(column["values"][...])
+        raw_values = read_whole(column["values"])
         if enc == spec.NULLABLE_STRING_ARRAY:
             values = on_target(decode_str_array(raw_values).astype(object), "").tolist()
         else:
