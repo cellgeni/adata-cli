@@ -555,14 +555,16 @@ class TenxImport(Converter):
                 )
 
 
-def barcode_blocks(barcodes: h5py.Dataset) -> Iterator[Tuple[int, np.ndarray]]:
+def barcode_blocks(
+    barcodes: h5py.Dataset, step: int = STRING_STEP
+) -> Iterator[Tuple[int, np.ndarray]]:
     """A 10x matrix's barcodes as stored, a block at a time, each with the
-    row it starts at: `STRING_STEP` of them, or fewer where so many, at the
-    width they are stored at, would hold more than `TEXT_BYTES`. The budget
-    caps a block and never grows one. Read 262,144 a block whatever their
-    width, fixed-width barcodes cost that width for every one."""
+    row it starts at: `step` of them, or fewer where so many, at the width
+    they are stored at, would hold more than `TEXT_BYTES`. The budget caps
+    a block and never grows one. Read 262,144 a block whatever their width,
+    fixed-width barcodes cost that width for every one."""
     n = barcodes.shape[0]
-    step = text_rows(barcodes, STRING_STEP)
+    step = text_rows(barcodes, step)
     for lo in range(0, n, step):
         yield lo, np.asarray(barcodes[lo : lo + step])
 
