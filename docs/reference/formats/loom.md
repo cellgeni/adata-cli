@@ -69,10 +69,12 @@ of the three is no graph, and is left out. An edge whose vertex lies
 outside the cells (or genes) can only be seen in the data, so it is
 refused as the graph is copied, and the output is not kept.
 
-Text attributes are stored at a fixed width, which every value read costs
-however short it is or well the file compressed it. A cell's attribute is
-read as many values at a time as 64 MiB holds at its width, and one stored
-wider than 64 MiB a value is refused. var holds the genes' attributes whole,
+Text attributes may be stored at a fixed width (as loompy before spec 3
+wrote them), which every value read costs however short it is or well
+the file compressed it. A cell's attribute is read as many values at a time
+as 64 MiB holds at its width, and one stored wider than 64 MiB a value is
+refused. (A column that repeats a value becomes a categorical, whose
+distinct values, up to 65,536 of them, are held while it is written.) var holds the genes' attributes whole,
 so a gene's text attribute that would hold more than 64 MiB once read, its
 width times the genes, is refused, as a global attribute holding more is not
 read. So are the genes' text attributes together when they would hold more

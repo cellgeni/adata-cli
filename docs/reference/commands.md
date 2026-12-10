@@ -26,12 +26,17 @@ Python's own warnings included.
 
 Text is read a block at a time, as everything else is, and each value costs
 its own length, not that of the longest value in its block. Text a file
-stores at a fixed width (bytes of one declared length, as Cell Ranger and
-loompy write it) costs that width for every value read, however short the
-value or well the file compressed it: it is read as many rows at a time as
-64 MiB (67,108,864 bytes) holds at its width, and a dataset stored wider
-than that a row, or in chunks holding more (a read unpacks a whole chunk,
-whose shape the file chooses), is refused, naming it and its file.
+stores at a fixed width (bytes of one declared length, as Cell Ranger writes
+it) costs that width for every value read, however short the value or well
+the file compressed it. `export dataframe`, `export array`, `concat`, the
+queries and labels of `subset` and `split`, and `convert` read such text as
+many rows at a time as 64 MiB (67,108,864 bytes) holds at that width, and
+refuse a dataset stored wider than that a row, or in chunks holding more (a
+read unpacks a whole chunk, whose shape the file chooses), naming it and its
+file. Two reads still go by rows alone: `subset` and `split` copying such a
+column into their outputs read `--chunk` rows of it at a time, and `export
+dict` reads each array whole, up to `--max-elements`. anndata writes text
+at variable length, which none of this concerns.
 
 Run `adata <command> --help` for the authoritative flag list. Each format
 `convert` reads or writes has its own page under [Formats](formats/index.md).
