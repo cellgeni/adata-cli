@@ -188,15 +188,18 @@ def bucket_scratch(dst_parent: Any) -> Iterator[BinaryIO]:
 
     Beside the store `dst_parent` is in and named after it
     (`staging.scratch_file`), on either backend, so a run killed outright
-    leaves it where the next run's leftover check finds it. A store with no
-    folder of its own (one in memory) gets an anonymous temporary file.
+    leaves it where the next run's leftover check finds it. A Zarr store
+    with no folder of its own (one in memory) gets an anonymous temporary
+    file.
 
     Not HDF5: a block writes a few hundred entries into each bucket, and
     HDF5 reads and rewrites the 64 KB around each such write into a
     contiguous dataset (its sieve buffer), 32 µs a write against 4.5 µs for
     a plain one. Nor a Zarr group in the store, where each write rewrote a
     whole chunk. A full disk is an ordinary error here, never an abort
-    inside HDF5.
+    inside HDF5. The file is not compressed: 16 bytes and the value an
+    entry, which for a Zarr output is several times what the compressed
+    group in the store took, where that group finished at all.
     """
     store = _store_path(dst_parent)
     if store is None:
@@ -219,6 +222,11 @@ def _store_path(group: Any) -> Optional[Path]:
     return None if root is None else Path(str(root))
 
 
+#: The most one `pwrite` is given. macOS refuses a count over 2 GiB outright
+#: (EINVAL) rather than writing part of it, and Python passes it on.
+_WRITE_MAX = 1 << 30
+
+
 def _write_at(handle: BinaryIO, data: np.ndarray, offset: int) -> None:
     """Write all of `data`'s bytes into `handle` at byte `offset`: one
     `pwrite` where the system has it, a seek and a write elsewhere."""
@@ -228,7 +236,7 @@ def _write_at(handle: BinaryIO, data: np.ndarray, offset: int) -> None:
         handle.seek(offset)
     while view.nbytes:
         if pwrite is not None:
-            written = pwrite(handle.fileno(), view, offset)
+            written = pwrite(handle.fileno(), view[:_WRITE_MAX], offset)
         else:  # pragma: no cover - Windows
             written = handle.write(view)
         if not written:
@@ -414,7 +422,9 @@ class DuplicateSummer:
                 self.summed += int(rows.size - starts.size)
                 values = np.add.reduceat(values, starts)
                 rows, cols = rows[starts], cols[starts]
+            del same
             yield rows, cols, values
+            del rows, cols, values  # not held while the next run is read
 
 
 class CsrAppender:
@@ -532,6 +542,10 @@ def write_runs(
                     rows, cols, vals = keys, minors, values
                 for appender in destinations[int(t)]:
                     appender.append(rows, cols, vals)
+                del rows, cols, vals
+            # A run is let go before the next is read: held over, a bucket
+            # sat beside the next one.
+            del keys, minors, values, targets
 
     if grouped:
         consume(grouped_runs(blocks, sort=not canonical))

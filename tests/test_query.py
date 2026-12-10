@@ -344,12 +344,19 @@ class _Counted(np.ndarray):
 
 
 @pytest.mark.perf
-def test_a_list_of_numbers_compares_the_column_once_not_once_a_value():
+def test_a_list_of_numbers_compares_the_column_once_not_once_a_value(monkeypatch):
     """F231: `x in (...)` on a number column compared the whole column with
-    each value of the list in turn: 10,000 values over 2,000,000 rows took
-    6.4 s, 644 times `np.isin`. The list is parsed once and matched in one
-    pass, so a list 100 times longer makes no more comparisons of the
-    column. pandas' `isin` checks the rows."""
+    each value of the list in turn, parsing the value again for every
+    chunk: 10,000 values over 2,000,000 rows took 6.4 s, 644 times
+    `np.isin`. The list is parsed once, however many chunks it meets, and
+    matched in one pass, so a list 100 times longer makes no more
+    comparisons of the column. pandas' `isin` checks the rows."""
+    import adata.core.query as query_module
+
+    parsed = []
+    number = query_module._number
+    monkeypatch.setattr(query_module, "_number",
+                        lambda text: parsed.append(text) or number(text))
     rng = np.random.default_rng(0)
     values = rng.integers(0, 50_000, 200_000)
     missing = rng.random(values.size) < 0.01
@@ -361,9 +368,13 @@ def test_a_list_of_numbers_compares_the_column_once_not_once_a_value():
         wanted = rng.choice(50_000, k, replace=False)
         query = compile_query("x in (" + ", ".join(map(str, wanted)) + ")")
         _Counted.comparisons = 0
+        parsed.clear()
         got = query({"x": column})
         made[k] = _Counted.comparisons
         assert got.tolist() == expected.isin(wanted).fillna(False).tolist()
+        # A second chunk of the same column parses nothing again.
+        query({"x": Column(values[:100].view(_Counted), missing=missing[:100])})
+        assert len(parsed) == k, f"{len(parsed)} values parsed for a list of {k}"
     assert made[1_000] == made[10] <= 1, made
 
 

@@ -634,11 +634,14 @@ class _SparseOutput:
         # GB at a million cells and 300 groups (F230), where every other
         # thing an output holds is set by --chunk and its share. A major
         # read in parts stays open until a later major's block, or the end,
-        # closes it. An eighth of the share: the pointers are few beside
-        # the entries, and a unit of them is all an output holds.
+        # closes it. Its unit is cut to half the share, as each of `data`
+        # and `indices` is about: a lone output keeps the 4 MiB unit
+        # `_sparse_dataset` gives by default, and up to 16 outputs the
+        # source's unit as before. A pass then holds at most one and a half
+        # times `WRITE_BUFFER_BYTES` across its outputs, whatever the groups.
         self.n_out = len(major_idx) if major_idx is not None else n_major
         pointers = np.dtype(self.indptr_template.dtype)
-        budget = max(1, share // 8)
+        budget = max(1, share // 2)
         self.indptr = RowWriter(
             _sparse_dataset(
                 self.group, "indptr", pointers, self.n_out + 1, self.indptr_template,
@@ -937,7 +940,7 @@ def _sparse_dataset(
     template: Any,
     *,
     compression: Optional[str] = None,
-    unit_bytes: int = WRITE_UNIT_BYTES // 2,
+    unit_bytes: Optional[int] = None,
 ) -> Any:
     """A 1-D dataset of `n` elements laid out like `template`.
 
@@ -948,8 +951,11 @@ def _sparse_dataset(
     times the source, from a conversion asked for to halve it.
 
     Its unit (shard, or chunk) holds at most `unit_bytes`, what a writer
-    filling it through `RowWriter` holds.
+    filling it through `RowWriter` holds: by default half of
+    `WRITE_UNIT_BYTES`.
     """
+    if unit_bytes is None:
+        unit_bytes = WRITE_UNIT_BYTES // 2
     backend = _target_backend(group)
     kw = dataset_create_kwargs(template, target_backend=backend, dst_parent=group)
     itemsize = np.dtype(dtype).itemsize
