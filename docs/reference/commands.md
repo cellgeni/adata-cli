@@ -174,7 +174,7 @@ adata convert splitpipe_out -o parse.h5ad
 adata convert velocyto.loom -o velocyto.h5ad
 adata convert counts.h5ad -o counts.loom
 adata convert GSE123_counts.txt.gz -o counts.h5ad --transpose
-adata convert matrix.hdf5 -o matrix.h5ad --key data/counts
+adata convert matrix.hdf5 -o matrix.h5ad --dataset-key data/counts
 adata convert cistopic_obj.pkl -o atac.h5ad
 adata convert multiome.h5mu -o multiome.h5ad
 adata convert multiome.h5ad -o multiome.h5mu
@@ -187,9 +187,10 @@ adata convert multiome.h5ad -o multiome.h5mu
 | `--to` | Output format, if the extension does not say: one the Write column below allows |
 | `--zarr-format` | Zarr version to write; defaults to the source's, else 3 |
 | `--compression` | `none`, `gzip` or `lzf` for h5ad; `none`, `gzip`, `zstd` or `blosc` for Zarr; `gzip` (default) or `none` for an MTX folder |
-| `--sample-key` | Sample name for `--index-unique` and `--label`; independent of HDF5's `--key` |
-| `--index-unique` | Append this delimiter and `--sample-key` to obs names; an empty delimiter is allowed |
-| `--label` | Add an unordered categorical obs column holding `--sample-key` |
+| `--key` | Sample name for `--index-unique` and `--label` |
+| `--dataset-key` | Plain HDF5 input: the 2-D dataset that becomes X |
+| `--index-unique` | Append this delimiter and `--key` to obs names; an empty delimiter is allowed |
+| `--label` | Add an unordered categorical obs column holding `--key` |
 | `--keep-obs-names` | Preserve the original index as this obs column; may be used alone |
 | `--overwrite` | Replace an existing output |
 | `--force` | Convert despite a lossy, inflating or placeholder result |
@@ -226,15 +227,19 @@ anndata 0.7 keeps its legacy layout.
 Give every sample its final cell names before analysis or pooling:
 
 ```bash
-adata convert filtered_feature_bc_matrix.h5 -o s1.h5ad --sample-key s1 --index-unique _ --label sample --keep-obs-names barcode
-adata convert received.h5ad -o named.h5ad --sample-key s1 --index-unique _ --label sample
+adata convert filtered_feature_bc_matrix.h5 -o s1.h5ad --key s1 --index-unique _ --label sample --keep-obs-names barcode
+adata convert received.h5ad -o named.h5ad --key s1 --index-unique _ --label sample
 ```
 
 These options apply to every AnnData output, including same-format copies
 and conversions producing several outputs. `--index-unique` and `--label`
-require `--sample-key`; a key without either operation is refused. `--key`
-continues to select a dataset in a plain HDF5 input, and Parse's `--sample`
-continues to select a sample folder. No sample name is inferred from a path.
+require `--key`; a sample key without either operation is refused. Plain
+HDF5 inputs use `--dataset-key` to select the matrix. For compatibility until
+1.0.0, a plain HDF5 conversion with `--key` but no `--dataset-key`,
+`--index-unique` or `--label` treats that key as the dataset, with a warning.
+To name a sample from HDF5, pass both `--dataset-key counts` and `--key s1`.
+Parse's `--sample` continues to select a sample folder. No sample name is
+inferred from a path.
 
 The resulting names are the original name, delimiter and sample key joined
 in that order. Distinct sample keys separate samples; repeated barcodes

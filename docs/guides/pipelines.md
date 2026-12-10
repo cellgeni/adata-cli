@@ -234,8 +234,8 @@ Use the same cell names in individual sample analyses and in the pooled
 object. Keep the original barcode for fragments or metadata that still use it:
 
 ```bash
-adata convert sample1/filtered_feature_bc_matrix.h5 -o s1.h5ad --sample-key s1 --index-unique _ --label sample --keep-obs-names barcode
-adata convert sample2/filtered_feature_bc_matrix.h5 -o s2.h5ad --sample-key s2 --index-unique _ --label sample --keep-obs-names barcode
+adata convert sample1/filtered_feature_bc_matrix.h5 -o s1.h5ad --key s1 --index-unique _ --label sample --keep-obs-names barcode
+adata convert sample2/filtered_feature_bc_matrix.h5 -o s2.h5ad --key s2 --index-unique _ --label sample --keep-obs-names barcode
 adata concat s1.h5ad s2.h5ad -o pooled.h5ad
 ```
 

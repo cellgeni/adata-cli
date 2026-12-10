@@ -54,7 +54,7 @@ def _source(tmp_path, family):
     if family == "scope":
         return write_scope_loom(tmp_path / "in.loom").path, {}
     if family == "hdf5":
-        return write_hdf5_matrix(tmp_path / "plain.h5").path, {"key": "data/matrix"}
+        return write_hdf5_matrix(tmp_path / "plain.h5").path, {"dataset_key": "data/matrix"}
     if family == "text":
         return write_text_matrix(tmp_path / "in.csv").path, {}
     if family == "parse":
@@ -86,7 +86,7 @@ def test_every_import_can_attach_sample_identity_without_changing_existing_value
     baseline = convert_store(source, tmp_path / ("base" + suffix), QUIET,
                              src_format=src, options=Options(**options))
     results = convert_store(source, tmp_path / ("sample" + suffix), QUIET,
-                            src_format=src, options=Options(**options, sample_key="sα", index_unique="::",
+                            src_format=src, options=Options(**options, key="sα", index_unique="::",
                                                           label="ingest_sample", keep_obs_names="original_barcode"))
     assert len(results) == len(baseline)
     for path, original in zip(results, baseline):
@@ -106,14 +106,14 @@ def test_every_import_can_attach_sample_identity_without_changing_existing_value
 
 
 @pytest.mark.parametrize("extra,message", [
-    (["--index-unique", "_"], "require --sample-key"),
-    (["--label", "sample"], "require --sample-key"),
-    (["--sample-key", "a"], "needs --index-unique or --label"),
+    (["--index-unique", "_"], "require --key"),
+    (["--label", "sample"], "require --key"),
+    (["--key", "a"], "needs --index-unique or --label"),
     (["--keep-obs-names", "barcode"], "collides"),
     (["--keep-obs-names", "_index"], "cannot name"),
     (["--keep-obs-names", "a/b"], "cannot name"),
-    (["--sample-key", "a", "--label", "batch"], "collides"),
-    (["--sample-key", "a", "--label", "saved", "--keep-obs-names", "saved"], "collides"),
+    (["--key", "a", "--label", "batch"], "collides"),
+    (["--key", "a", "--label", "saved", "--keep-obs-names", "saved"], "collides"),
 ])
 def test_bad_sample_options_are_refused_before_the_converter_writes(tmp_path, monkeypatch, extra, message):
     source, _ = _source(tmp_path, "h5ad")
@@ -138,11 +138,11 @@ def test_zarr_column_aliases_are_refused_before_writing(tmp_path):
     assert not (tmp_path / "out.zarr").exists()
 
 
-def test_plain_hdf5_keeps_its_existing_dataset_key_option(tmp_path):
+def test_plain_hdf5_selects_the_dataset_and_sample_with_separate_keys(tmp_path):
     source, _ = _source(tmp_path, "hdf5")
     output = tmp_path / "out.h5ad"
-    result = runner.invoke(app, ["convert", str(source), "--from", "hdf5", "--key", "data/matrix",
-                                 "-o", str(output), "--sample-key", "s1", "--index-unique", "",
+    result = runner.invoke(app, ["convert", str(source), "--from", "hdf5", "--dataset-key", "data/matrix",
+                                 "-o", str(output), "--key", "s1", "--index-unique", "",
                                  "--label", "sample"])
     assert result.exit_code == 0, _out(result)
     assert all(name.endswith("s1") for name in _read(output).obs_names)
@@ -157,13 +157,49 @@ def test_preserving_names_alone_keeps_the_original_index(tmp_path):
     assert got.obs["saved"].tolist() == got.obs_names.tolist()
 
 
+@pytest.mark.parametrize("flag", ["--key", "--dataset-key"])
+def test_legacy_and_explicit_hdf5_dataset_keys_keep_the_same_matrix(tmp_path, flag):
+    source = write_hdf5_matrix(tmp_path / "plain.hdf5")
+    output = tmp_path / "out.h5ad"
+    result = runner.invoke(app, ["convert", str(source.path), "-o", str(output),
+                                 flag, source.key, "--keep-obs-names", "barcode"])
+    assert result.exit_code == 0, _out(result)
+    got = _read(output)
+    with h5py.File(source.path) as handle:
+        np.testing.assert_array_equal(_dense(got.X), handle[source.key][...])
+    assert got.obs["barcode"].tolist() == got.obs_names.tolist()
+    assert ("deprecated until 1.0.0" in _out(result)) == (flag == "--key")
+    if flag == "--key":
+        assert "use --dataset-key instead" in _out(result)
+
+
+def test_a_sample_key_never_doubles_as_the_hdf5_dataset_selector(tmp_path):
+    source = write_hdf5_matrix(tmp_path / "plain.hdf5")
+    output = tmp_path / "out.h5ad"
+    result = runner.invoke(app, ["convert", str(source.path), "-o", str(output),
+                                 "--key", source.key, "--label", "sample"])
+    assert result.exit_code == 1
+    assert "name the dataset that becomes X with --dataset-key" in _out(result)
+    assert not output.exists()
+
+
+def test_explicit_hdf5_selection_does_not_hide_a_sample_key_without_an_operation(tmp_path):
+    source = write_hdf5_matrix(tmp_path / "plain.hdf5")
+    output = tmp_path / "out.h5ad"
+    result = runner.invoke(app, ["convert", str(source.path), "-o", str(output),
+                                 "--dataset-key", source.key, "--key", "s1"])
+    assert result.exit_code == 1
+    assert "--key needs --index-unique or --label" in _out(result)
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("zarr_format", [2, 3])
 def test_a_same_format_copy_keeps_the_zarr_version_and_source_names(tmp_path, zarr_format):
     original, _ = _source(tmp_path, "h5ad")
     source, output = tmp_path / "in.zarr", tmp_path / "out.zarr"
     convert_store(original, source, QUIET, options=Options(zarr_format=zarr_format))
     before = _read(source).obs_names.tolist()
-    convert_store(source, output, QUIET, options=Options(sample_key="s", index_unique="_"))
+    convert_store(source, output, QUIET, options=Options(key="s", index_unique="_"))
     with open_store(output, "r") as store:
         assert store.zarr_format == zarr_format
     assert _read(source).obs_names.tolist() == before
@@ -173,7 +209,7 @@ def test_a_same_format_copy_keeps_the_zarr_version_and_source_names(tmp_path, za
 def test_a_label_alone_preserves_indexes_and_aligned_frames(tmp_path):
     source, _ = _source(tmp_path, "h5ad")
     output = tmp_path / "out.h5ad"
-    convert_store(source, output, QUIET, options=Options(sample_key="s", label="sample"))
+    convert_store(source, output, QUIET, options=Options(key="s", label="sample"))
     original, got = _read(source), _read(output)
     pd.testing.assert_index_equal(got.obs_names, original.obs_names)
     pd.testing.assert_frame_equal(got.obsm["scores"], original.obsm["scores"])
@@ -182,7 +218,7 @@ def test_a_label_alone_preserves_indexes_and_aligned_frames(tmp_path):
 def test_sample_options_require_an_anndata_output(tmp_path):
     source, _ = _source(tmp_path, "h5ad")
     output = tmp_path / "out.loom"
-    result = runner.invoke(app, ["convert", str(source), "-o", str(output), "--sample-key", "s", "--label", "sample"])
+    result = runner.invoke(app, ["convert", str(source), "-o", str(output), "--key", "s", "--label", "sample"])
     assert result.exit_code == 1
     assert "AnnData output" in _out(result)
     assert not output.exists()
@@ -202,7 +238,7 @@ def test_imported_columns_are_checked_before_any_output_is_created(tmp_path, mon
     monkeypatch.setattr(convert, "staged_outputs", forbidden)
     with pytest.raises(ValueError, match="collides"):
         convert_store(source, tmp_path / "out.h5ad", QUIET,
-                      options=Options(**options, sample_key="s", label=str(clash)))
+                      options=Options(**options, key="s", label=str(clash)))
 
 
 def test_names_repeated_within_a_sample_remain_repeated(tmp_path):
@@ -210,7 +246,7 @@ def test_names_repeated_within_a_sample_remain_repeated(tmp_path):
     obj = ad.AnnData(np.ones((3, 2)), obs=pd.DataFrame(index=["a", "a", "b"]))
     obj.write_h5ad(source)
     output = tmp_path / "out.h5ad"
-    convert_store(source, output, QUIET, options=Options(sample_key="s", index_unique="_"))
+    convert_store(source, output, QUIET, options=Options(key="s", index_unique="_"))
     assert _read(output).obs_names.tolist() == ["a_s", "a_s", "b_s"]
 
 
@@ -253,7 +289,7 @@ def test_a_failed_transform_keeps_every_old_output(tmp_path, monkeypatch):
 
     monkeypatch.setattr(frame, "_write_names", fail)
     with pytest.raises(ValueError, match="failed names"):
-        convert_store(source, output, QUIET, options=Options(overwrite=True, sample_key="s", index_unique="_"))
+        convert_store(source, output, QUIET, options=Options(overwrite=True, key="s", index_unique="_"))
     assert output.read_bytes() == before
     assert not list(tmp_path.glob("*.adata-tmp.*"))
 
@@ -267,7 +303,7 @@ def test_sample_identity_does_not_read_the_matrix_again(tmp_path, monkeypatch):
         convert_store(source, tmp_path / "base.h5ad", QUIET)
     with count_io() as transformed:
         convert_store(source, tmp_path / "sample.h5ad", QUIET,
-                      options=Options(sample_key="s", index_unique="_", label="sample", keep_obs_names="saved"))
+                      options=Options(key="s", index_unique="_", label="sample", keep_obs_names="saved"))
     assert transformed.by_name.get("/X", 0) == baseline.by_name.get("/X", 0)
 
 

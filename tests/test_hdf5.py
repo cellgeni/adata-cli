@@ -54,7 +54,7 @@ def test_without_a_key_the_candidates_are_listed_and_nothing_written(tmp_path):
     result = _convert(truth.path, "-o", out)
     assert result.exit_code == 1
     text = _out(result)
-    assert "name the dataset that becomes X with --key" in text
+    assert "name the dataset that becomes X with --dataset-key" in text
     assert "The 2-D numeric datasets: data/matrix (12 x 5, int32)" in text
     assert "col_names (5, |S5), row_names (12, |S7)" in text
     assert not out.exists()
@@ -201,7 +201,7 @@ def test_hdf5_flags_are_refused_for_other_formats(tmp_path):
     truth = write_hdf5_matrix(tmp_path / "m.hdf5")
     store = tmp_path / "s.h5ad"
     _ok(truth.path, "-o", store, "--key", truth.key)
-    result = _convert(store, "-o", tmp_path / "o.zarr", "--key", "X")
+    result = _convert(store, "-o", tmp_path / "o.zarr", "--dataset-key", "X")
     assert result.exit_code == 1 and "does not apply" in _out(result)
 
 

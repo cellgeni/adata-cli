@@ -1,6 +1,6 @@
 """One 2-D dataset of a plain HDF5 file as X, as anndata's `read_hdf` reads it.
 
-`--key` names the dataset. Without it nothing is written: the refusal lists
+`--dataset-key` names the dataset. Without it nothing is written: the refusal lists
 the file's 2-D numeric datasets, and the 1-D ones that could name their rows
 and columns, as `read_hdf` lists the file's keys.
 
@@ -100,7 +100,7 @@ class _Import:
 
 class Hdf5Import(Converter):
     options = frozenset({
-        "--key", "--obs-names-key", "--var-names-key", "--transpose", "--dense",
+        "--dataset-key", "--obs-names-key", "--var-names-key", "--transpose", "--dense",
         "--compression", "--make-unique",
     })
 
@@ -121,10 +121,10 @@ class Hdf5Import(Converter):
         name = Path(source).name
         warnings: List[str] = []
         with h5py.File(source, "r") as handle:
-            key = options.key
+            key = options.dataset_key
             if key is None:
                 raise ValueError(
-                    f"{name}: name the dataset that becomes X with --key. {_listing(handle)}"
+                    f"{name}: name the dataset that becomes X with --dataset-key. {_listing(handle)}"
                 )
             obj = handle.get(key)
             if not _numeric_2d(obj):
@@ -133,7 +133,7 @@ class Hdf5Import(Converter):
                     else f"a {obj.ndim}-D {obj.dtype} dataset"
                 )
                 raise ValueError(
-                    f"--key {key}: {name} holds {what} there, not a 2-D numeric "
+                    f"--dataset-key {key}: {name} holds {what} there, not a 2-D numeric "
                     f"dataset. {_listing(handle)}"
                 )
             rows, cols = obj.shape

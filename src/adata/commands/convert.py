@@ -73,10 +73,21 @@ def convert_store(
 
     src_format = src_format or detect_format(file)
     dst_format = output_format(output, dst_format)
+    legacy_key = (src_format == "hdf5" and options.key is not None
+                  and options.dataset_key is None and options.index_unique is None
+                  and options.label is None)
+    if legacy_key:
+        # Before 0.18, --key selected a plain HDF5 dataset. A sample key
+        # requires a naming operation, so that old spelling is unambiguous
+        # when neither --index-unique nor --label was requested.
+        given = (options.given - {"--key"}) | ({"--dataset-key"} if "--key" in options.given else set())
+        options = dataclasses.replace(options, key=None, dataset_key=options.key, given=frozenset(given))
     converter = converter_for(src_format, dst_format)
     check_options(converter, options, src_format, dst_format)
 
     plan = converter.plan(file, output, src_format, dst_format, options)
+    if legacy_key:
+        plan.warnings.insert(0, "Using --key for an HDF5 dataset is deprecated until 1.0.0; use --dataset-key instead. --key now names a sample with --index-unique or --label.")
     if sample.requested(options):
         sample.check_schema(converter, plan, options)
     for out in plan.outputs:
@@ -119,7 +130,7 @@ def convert_store(
         if sample.requested(options):
             for path in staged:
                 with open_store(path, "r+") as store:
-                    sample_identity(store.root, key=options.sample_key, delimiter=options.index_unique,
+                    sample_identity(store.root, key=options.key, delimiter=options.index_unique,
                                     label=options.label, keep=options.keep_obs_names)
 
     for out in plan.outputs:
