@@ -44,8 +44,13 @@ Without `obsmap`/`varmap` (an older writer), rows are matched by name. A map
 that does not place each of the modality's rows once is refused before
 anything is written. Global rows are read a block at a time, sorted for the
 read when the modality's order differs, a dense block holding at most 64 MiB
-(or one row, if a row is wider) however wide its rows; a graph's entries are remapped as they stream and
-rebuilt through on-disk buckets, keeping CSR or CSC.
+(or one row, if a row is wider) however wide its rows, and written a whole
+chunk of the output at a time. A sparse matrix (a graph, or a sparse obsm
+entry) is read a block of entries at a time, 32 MiB of `data` and
+`indices` (or a row's entries, if a row holds more on average), as `subset`
+reads one, a row or column holding more than a block in parts; its entries
+are remapped as they stream and rebuilt through on-disk buckets, keeping
+CSR or CSC.
 
 Writing splits var by its feature types, as muon reads a 10x Multiome
 matrix: `Gene Expression` becomes `rna`, `Peaks` `atac`, `Antibody Capture`
@@ -55,7 +60,7 @@ AnnData is one modality, `rna`.
 
 | AnnData | MuData |
 |---|---|
-| X, layers, var, varm, varp, raw | each modality's, for its features; every matrix read once for all of them, a dense one a block of rows at a time, at most 64 MiB of the widest (or one row, if a row is wider) |
+| X, layers, var, varm, varp, raw | each modality's, for its features; every matrix read once for all of them, a block of rows at a time: at most 64 MiB of the widest dense one (or one row, if a row is wider), and of a sparse one as many rows as 32 MiB of its `data` and `indices` hold on average, as `subset` reads one |
 | obs | global obs; each modality's obs holds the cell names only |
 | obsm, obsp, uns | global obsm, obsp, uns |
 | | `obsmap`, `varmap` and the `obsm`/`varm` masks, root `encoding-type: mudata`, `axis: 0`, and the 512-byte `MuData` header mudata reads first |

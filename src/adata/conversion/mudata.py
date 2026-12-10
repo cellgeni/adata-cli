@@ -39,7 +39,14 @@ from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import type_counts, write_index_frame
 from adata.core.csr_build import CsrAppender, count_keys, write_runs
 from adata.core.select import read_names
-from adata.core.subset import Target, _take_rows, _write_targets, aligned_rows
+from adata.core.subset import (
+    Target,
+    _sparse_blocks,
+    _take_rows,
+    _write_targets,
+    aligned_rows,
+    sparse_block_entries,
+)
 from adata.elements import spec
 from adata.elements.read import dataframe_columns, element_len, read_str_all, resolve_index
 from adata.elements.write import (
@@ -51,6 +58,9 @@ from adata.elements.write import (
 )
 from adata.storage import (
     COMPRESSIONS,
+    VLEN_ELEMENT_BYTES,
+    RowWriter,
+    backend_chunks,
     copy_attrs,
     copy_tree,
     create_dataset,
@@ -83,8 +93,10 @@ MAGIC = b"MuData"
 #: muon's names for 10x feature types; any other type is named after itself.
 MODALITY_NAMES = {"Gene Expression": "rna", "Peaks": "atac", "Antibody Capture": "prot"}
 
-#: Rows read at a time when global rows are taken onto a modality's, and
-#: the most of a dense matrix's read at once.
+#: The most rows of a matrix read at once, by the export and by the
+#: import's dense arrays; fewer where they hold more than a block's bytes
+#: (`block_rows`, `sparse_rows`). The import's sparse matrices are read a
+#: block of entries at a time (`_entry_budget`).
 ROW_BLOCK = 1 << 14
 
 #: Bytes of a dense matrix read at a time: wide rows (a graph's span the
@@ -105,6 +117,31 @@ def block_rows(*arrays: Any) -> int:
         (int(np.prod(a.shape[1:], dtype=np.int64)) * a.dtype.itemsize for a in arrays), default=0
     )
     return max(1, min(ROW_BLOCK, SLAB_BYTES // max(1, widest)))
+
+
+def _entry_budget(group: Any) -> Tuple[int, int]:
+    """A sparse matrix's entries per row, rounded up, and the entries of a
+    block of it read with no --chunk: as subset and split read one
+    (`sparse_block_entries`), `TARGET_READ_BYTES` of `data` and `indices`,
+    or one row's entries when a row holds more."""
+    n_rows = _sparse_shape(group)[0]
+    indptr = group["indptr"]
+    nnz = int(indptr[-1]) if indptr.shape[0] else 0
+    entry = np.dtype(group["data"].dtype).itemsize + np.dtype(group["indices"].dtype).itemsize
+    per_row = -(-nnz // max(1, n_rows)) if nnz else 1
+    return per_row, sparse_block_entries(n_rows, nnz, 1, entry_bytes=entry)
+
+
+def sparse_rows(*groups: Any) -> int:
+    """Rows of sparse `groups` read at once: as many as fill a block of
+    entries of each (`_entry_budget`), `ROW_BLOCK` at most, one at least.
+    A sparse block of `ROW_BLOCK` rows, whatever their entries, read 1.3 GB
+    of a multiome ATAC matrix at once (F223)."""
+    rows = ROW_BLOCK
+    for group in groups:
+        per_row, budget = _entry_budget(group)
+        rows = min(rows, max(1, budget // per_row))
+    return rows
 
 
 def is_mudata_root(root: Any) -> bool:
@@ -472,15 +509,29 @@ def take_rows(obj: Any, rows: np.ndarray) -> np.ndarray:
     return out
 
 
-def _layout(src: Any, parent: Any, shape: Tuple[int, ...], dtype: Any, compression: Optional[str]) -> dict:
+def _layout(
+    src: Any, parent: Any, shape: Tuple[int, ...], dtype: Any, compression: Optional[str],
+    *, streamed: bool = False,
+) -> dict:
     """Creation kwargs for a dataset taken from `src`: its chunks and codecs,
-    or `--compression` when given, fitted to `shape`."""
+    or `--compression` when given, fitted to `shape`. One `streamed` a
+    block of rows at a time has its unit cut to what `RowWriter` holds:
+    the source's chunks, or zarr's own where it has none (anndata writes
+    an h5mu's dense arrays contiguous), which a dense graph of 3,000 cells
+    already holds more than."""
     backend = "zarr" if is_zarr_group(parent) else "hdf5"
     kw = dataset_create_kwargs(src, target_backend=backend, dst_parent=parent)
     if compression is not None:
         kw = with_compression(kw, compression, shape=shape, dtype=dtype, backend=backend,
                               zarr_format=zarr_format_of(parent))
-    return fit_chunks(kw, shape, backend=backend)
+    itemsize = None
+    if streamed:
+        dtype = np.dtype(dtype)
+        text = dtype.kind in "OT"
+        itemsize = VLEN_ELEMENT_BYTES if text else dtype.itemsize
+        if not text:
+            kw = backend_chunks(parent, kw, shape, dtype)
+    return fit_chunks(kw, shape, backend=backend, itemsize=itemsize)
 
 
 def _put(src: Any, parent: Any, name: str, values: np.ndarray, compression: Optional[str]) -> Any:
@@ -533,28 +584,36 @@ def _take_frame(obj: Any, parent: Any, name: str, rows: np.ndarray, compression:
 
 
 def _take_array(obj: Any, parent: Any, name: str, rows: np.ndarray, compression: Optional[str]) -> None:
-    """A dense array's rows, a block at a time, its layout kept."""
+    """A dense array's rows, a block at a time, its layout kept, and each
+    of its chunks written once (`RowWriter`): blocks that did not line up
+    with the chunks the source's layout gave it encoded a chunk once a
+    block, as F223's sparse blocks read more than a block's bytes."""
     backend = "zarr" if is_zarr_group(parent) else "hdf5"
     shape = (len(rows),) + tuple(obj.shape[1:])
     out = create_dataset(parent, name, shape=shape, dtype=obj.dtype,
-                         **_layout(obj, parent, shape, obj.dtype, compression))
+                         **_layout(obj, parent, shape, obj.dtype, compression, streamed=True))
     copy_attrs(obj.attrs, out.attrs, target_backend=backend)
+    writer = RowWriter(out)
     step = block_rows(obj)
     for lo in range(0, len(rows), step):
-        out[lo:lo + step, ...] = aligned_rows(obj, rows[lo:lo + step])
+        writer.write(aligned_rows(obj, rows[lo:lo + step]))
+    writer.flush()
 
 
 def _take_square(obj: Any, parent: Any, name: str, rows: np.ndarray, compression: Optional[str]) -> None:
     """A dense graph: rows a block at a time, then the same columns. A
-    block is bounded in bytes, since a row is as long as the global axis."""
+    block is bounded in bytes, since a row is as long as the global axis,
+    and written through `RowWriter`, each chunk once."""
     backend = "zarr" if is_zarr_group(parent) else "hdf5"
     shape = (len(rows), len(rows))
     out = create_dataset(parent, name, shape=shape, dtype=obj.dtype,
-                         **_layout(obj, parent, shape, obj.dtype, compression))
+                         **_layout(obj, parent, shape, obj.dtype, compression, streamed=True))
     copy_attrs(obj.attrs, out.attrs, target_backend=backend)
+    writer = RowWriter(out)
     step = block_rows(obj)
     for lo in range(0, len(rows), step):
-        out[lo:lo + step, :] = aligned_rows(obj, rows[lo:lo + step])[:, rows]
+        writer.write(aligned_rows(obj, rows[lo:lo + step])[:, rows])
+    writer.flush()
 
 
 def _take_sparse(
@@ -567,7 +626,12 @@ def _take_sparse(
 
     CSC stays CSC: it is built as the CSR of its transpose. The buckets go
     under `scratch`, the output's root, where no entry of the file's can
-    have their name."""
+    have their name.
+
+    The source is read a block of entries at a time, as subset reads one
+    (`_entry_budget`): whole majors while they fit, a major holding more in
+    parts. Blocks of `ROW_BLOCK` majors, whatever their entries, read
+    16,384 columns of a CSC graph at once, each across every cell (F223)."""
     enc = spec.encoding_type(obj)
     n_rows, n_cols = _sparse_shape(obj)
     out_rows = len(axis.rows)
@@ -575,18 +639,18 @@ def _take_sparse(
     csc = enc == spec.CSC_MATRIX
     # The major axis of the stored layout, and its map.
     major_pos, minor_pos = (col_pos, row_pos) if csc else (row_pos, col_pos)
-    n_major = n_cols if csc else n_rows
     out_major, out_minor = (out_cols, out_rows) if csc else (out_rows, out_cols)
     indptr = np.asarray(obj["indptr"][...], dtype=np.int64)
     data, indices = obj["data"], obj["indices"]
+    _, budget = _entry_budget(obj)
 
     def blocks() -> Iterator[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-        for lo in range(0, n_major, ROW_BLOCK):
-            hi = min(lo + ROW_BLOCK, n_major)
-            a, b = int(indptr[lo]), int(indptr[hi])
+        for first, stop, a, b in _sparse_blocks(indptr, budget, [None]):
             minor = np.asarray(indices[a:b], dtype=np.int64)
             values = np.asarray(data[a:b])
-            major = np.repeat(np.arange(lo, hi, dtype=np.int64), np.diff(indptr[lo:hi + 1]))
+            # A major read in parts holds only this part's entries here.
+            lengths = np.diff(np.clip(indptr[first:stop + 1], a, b))
+            major = np.repeat(np.arange(first, stop, dtype=np.int64), lengths)
             if major_pos is not None:
                 major = major_pos[major]
             if minor_pos is not None:
@@ -712,8 +776,10 @@ class MudataExport(Converter):
                 group.attrs["encoder"] = "adata"
                 group.attrs["encoder-version"] = __version__
                 targets.append(Target(group, None, None if len(rows) == detail.n_var else rows, keep))
+            dense, sparse = _matrices(src)
             _write_targets(
-                src, targets, chunk_rows=block_rows(*_dense_matrices(src)), console=console,
+                src, targets, chunk_rows=min(block_rows(*dense), sparse_rows(*sparse)),
+                console=console,
                 skip={"obs", "obsm", "obsp", "uns"}, verb="Writing",
                 # A modality split from var narrows its categories, as
                 # anndata's adata[:, mask] does; the whole AnnData is no subset.
@@ -737,25 +803,31 @@ class MudataExport(Converter):
             raw.write(header.encode("ascii")[:USERBLOCK].ljust(USERBLOCK, b"\0"))
 
 
-def _dense_matrices(root: Any) -> List[Any]:
-    """The dense arrays the modalities are written from a block of rows at
-    a time (X, the layers, varm, varp and raw's), so one block size, set by
-    the widest, bounds every read in bytes."""
-    found = []
+def _matrices(root: Any) -> Tuple[List[Any], List[Any]]:
+    """The matrices the modalities are written from a block of rows at a
+    time (X, the layers, varm, varp and raw's): the dense arrays, and the
+    sparse groups. One block size, set by the widest and the fullest,
+    bounds every read in bytes."""
+    dense: List[Any] = []
+    sparse: List[Any] = []
     for path in ("X", "layers", "varm", "varp", "raw/X", "raw/varm"):
         node: Any = root
         for part in path.split("/"):
             node = node[part] if is_group(node) and part in node else None
             if node is None:
                 break
-        if is_dataset(node):
+        if is_dataset(node) or (is_group(node) and spec.encoding_type(node) in spec.SPARSE_TYPES):
             members = [node]
-        elif is_group(node) and spec.encoding_type(node) not in spec.SPARSE_TYPES:
+        elif is_group(node):
             members = [node[k] for k in node.keys()]
         else:
             members = []
-        found += [m for m in members if is_dataset(m) and m.ndim >= 2]
-    return found
+        for member in members:
+            if is_dataset(member) and member.ndim >= 2:
+                dense.append(member)
+            elif is_group(member) and spec.encoding_type(member) in spec.SPARSE_TYPES:
+                sparse.append(member)
+    return dense, sparse
 
 
 def _plan_raw(
