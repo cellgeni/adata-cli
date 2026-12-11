@@ -668,7 +668,7 @@ def test_transpose_buckets_are_balanced_by_nonzeros_not_by_coordinate(
     three equal-width buckets held 88% of the entries, so the bucket rather
     than the chunk set the peak.
     """
-    import adata.core.subset as subset_module
+    import adata.core.recast as recast_module
     from adata.core.recast import describe, transpose_sparse_streaming
     from adata.storage import open_store
 
@@ -685,18 +685,14 @@ def test_transpose_buckets_are_balanced_by_nonzeros_not_by_coordinate(
     skewed = sparse.csr_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n))
     store = _store(tmp_path / "skew.h5ad", skewed)
 
-    # `transpose_sparse_streaming` imports `_append` from this module when it
-    # runs, so this is the binding it will pick up.
-    per_bucket: dict = {}
-    original = subset_module._append
+    sorters: list = []
 
-    def watching_append(dataset, values):
-        name = str(getattr(dataset, "name", "") or getattr(dataset, "path", ""))
-        if "major" in name:
-            per_bucket[name] = per_bucket.get(name, 0) + int(values.size)
-        return original(dataset, values)
+    class Watching(recast_module.BucketSorter):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            sorters.append(self)
 
-    monkeypatch.setattr(subset_module, "_append", watching_append)
+    monkeypatch.setattr(recast_module, "BucketSorter", Watching)
 
     out = tmp_path / "out.h5ad"
     with open_store(store, "r") as src, open_store(out, "w") as dst:
@@ -710,7 +706,11 @@ def test_transpose_buckets_are_balanced_by_nonzeros_not_by_coordinate(
             bucket_entries=1000,
         )
 
-    sizes = sorted(per_bucket.values(), reverse=True)
+    # Each bucket's entries, as filled in its region by pass 2.
+    (sorter,) = sorters
+    per_bucket = (sorter.cursor - sorter.starts[:-1]).tolist()
+    sizes = sorted(per_bucket, reverse=True)
+    assert sum(sizes) == skewed.nnz, "every entry went through a bucket"
     assert len(sizes) > 1, f"expected several buckets, saw {per_bucket}"
     assert sizes[0] <= skewed.nnz * 0.5, (
         f"the largest bucket held {sizes[0]} of {skewed.nnz} nonzeros "
@@ -731,3 +731,48 @@ def test_transpose_buckets_are_balanced_by_nonzeros_not_by_coordinate(
     assert np.array_equal(got.toarray(), expected.toarray()), (
         "balancing the buckets changed the result"
     )
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("source", ["csr", "csc"])
+def test_a_transpose_reads_its_buckets_about_a_chunk_at_a_time(tmp_path, monkeypatch, source):
+    """F077's guard in test_performance.py counts reads through h5py and
+    zarr, and since F229 the buckets are a plain file, which neither sees.
+    Pass 3's reads are counted here instead: a run of genes in every cell
+    gives each gene a bucket of its own, read a chunk at a time, and no
+    bucket of several majors holds much more than a chunk. scipy checks the
+    result."""
+    import adata.core.recast as recast_module
+    from adata.commands.recast import recast_store
+    from adata.core.csr_build import MIN_BUCKET_ENTRIES
+    from rich.console import Console
+    from tests.perf_fixtures import matrix_store, skewed_matrix
+
+    chunk, n = 4096, 12_288
+    reads = []
+
+    class Watching(recast_module.BucketSorter):
+        def read(self, lo, hi):
+            reads.append(hi - lo)
+            return super().read(lo, hi)
+
+    monkeypatch.setattr(recast_module, "BucketSorter", Watching)
+    matrix = skewed_matrix(n, 64, layout=source)
+    store = matrix_store(tmp_path, n_obs=n, n_var=64, layout=source, matrix=matrix, tag="skew")
+    target = "csc" if source == "csr" else "csr"
+    out = tmp_path / "out.h5ad"
+    recast_store(store, ["X"], out, Console(quiet=True), layout=target, chunk=chunk)
+
+    assert sum(reads) == matrix.nnz, "every entry was read back once"
+    assert max(reads) <= 2 * max(chunk, MIN_BUCKET_ENTRIES), (
+        f"a bucket read held {max(reads):,} entries against a chunk of {chunk:,}"
+    )
+    if target == "csc":
+        # The eight genes in every cell, n entries each, a chunk at a time.
+        assert reads.count(chunk) >= 8 * (n // chunk)
+    got = ad.read_h5ad(out).X
+    expected = matrix.tocsc() if target == "csc" else matrix.tocsr()
+    assert got.format == target
+    assert np.array_equal(got.indptr, expected.indptr)
+    assert np.array_equal(got.indices, expected.indices)
+    assert np.array_equal(got.data, expected.data)

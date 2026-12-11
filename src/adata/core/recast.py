@@ -35,7 +35,9 @@ from adata.core.csr_build import (
     MIN_BUCKET_ENTRIES,
     BucketSorter,
     bucket_bounds,
+    bucket_scratch,
     count_keys,
+    radix_order,
     scratch_group,
 )
 from adata.core.subset import _sparse_dataset
@@ -504,7 +506,8 @@ def transpose_sparse_streaming(
        gives the output `indptr` by cumulative sum.
     2. stream the input again, `chunk` entries at a time, splitting each
        block's entries into buckets by which slice of the output they land
-       in, and append each bucket to scratch datasets.
+       in, and write each bucket's share into its fixed region of a scratch
+       file (`csr_build.BucketSorter`).
     3. read one bucket at a time, sort it, and append to the output in order.
 
     Costs about two extra passes over nnz, which is the price of not holding
@@ -549,8 +552,8 @@ def transpose_sparse_streaming(
         compression=compression,
     ))
 
-    with scratch_group(dst_parent, f"__{name}_transpose_scratch__") as scratch:
-        sorter = BucketSorter(scratch, bounds, src.dtype)
+    with bucket_scratch(dst_parent) as scratch:
+        sorter = BucketSorter(scratch, out_indptr, bounds, src.dtype)
 
         # Pass 2: scatter the input into buckets, `chunk` entries at a time.
         # It stepped by majors of average size, so on a skewed matrix a step
@@ -570,6 +573,7 @@ def transpose_sparse_streaming(
         for new_minor, values in _bucket_runs(sorter, chunk):
             out_indices.write(new_minor.astype(index_dtype, copy=False))
             out_data.write(values.astype(data_dtype, copy=False))
+            del new_minor, values  # not held while the next bucket is read
         out_indices.flush()
         out_data.flush()
 
@@ -613,27 +617,37 @@ def _bucket_runs(sorter: BucketSorter, chunk: int) -> Iterator[Tuple[np.ndarray,
     """Every bucket's `(new_minor, values)`, in output order.
 
     A bucket of several majors holds about a read's worth: it is read whole
-    and sorted. A bucket of one major can hold far more -- n_obs entries for
-    a gene in every cell -- and is streamed a chunk at a time instead. It
-    needs no sort: pass 2 adds entries in input order, so one output major's
-    entries arrive in the order of the input majors they came from, which is
-    their new minor order.
+    and sorted by major alone. A bucket of one major can hold far more --
+    n_obs entries for a gene in every cell -- and is streamed a chunk at a
+    time instead. Neither needs a sort by minor: pass 2 adds entries in
+    input order, so one output major's entries arrive in the order of the
+    input majors they came from, which is their new minor order.
+
+    Each bucket's records are let go before the next is read, and its run
+    once the caller has written it (`del` after the `yield`): held over, a
+    bucket's records, its order and its run lived on beside the next
+    bucket's, and pass 3 held about 80 bytes an entry of a bucket.
     """
-    for b, (majors, minors, values) in enumerate(sorter.buckets):
-        n = int(majors.shape[0])
-        if n == 0:
+    for b in range(sorter.n_buckets):
+        lo, hi = sorter.filled(b)
+        if hi == lo:
             continue
-        if int(sorter.bounds[b + 1] - sorter.bounds[b]) == 1 and n > chunk:
-            for lo in range(0, n, chunk):
-                yield (
-                    np.asarray(minors[lo : lo + chunk], dtype=np.int64),
-                    np.asarray(values[lo : lo + chunk]),
-                )
+        first = int(sorter.bounds[b])
+        span = int(sorter.bounds[b + 1]) - first
+        if span == 1 and hi - lo > chunk:
+            for start in range(lo, hi, chunk):
+                part = sorter.read(start, min(start + chunk, hi))
+                run = part["minor"].copy(), part["value"].copy()
+                del part
+                yield run
+                del run
             continue
-        major = np.asarray(majors[...], dtype=np.int64)
-        minor = np.asarray(minors[...], dtype=np.int64)
-        order = np.lexsort((minor, major))
-        yield minor[order], np.asarray(values[...])[order]
+        records = sorter.read(lo, hi)
+        order = radix_order((records["major"] - first, span))
+        run = records["minor"][order], records["value"][order]
+        del records, order
+        yield run
+        del run
 
 
 def _transpose(src: Matrix, dst_parent: Any, name: str, *, in_memory: bool,
