@@ -324,3 +324,106 @@ def test_parentheses_nested_too_deep_are_refused_as_a_query_error():
     # `not` before each level counts too, without a frame of its own.
     deep_not = "not (" * MAX_NESTING + "k == 3" + ")" * MAX_NESTING
     assert compile_query(deep_not)(columns).tolist() == (pd.Series(columns["k"]) == 3).tolist()
+
+
+# ---------------------------------------------------------------------------
+# F231: a list of numbers
+
+
+class _Counted(np.ndarray):
+    """A column that counts the comparisons made of it whole."""
+
+    comparisons = 0
+
+    def __array_ufunc__(self, ufunc, method, *inputs, **kwargs):
+        if ufunc in (np.equal, np.not_equal, np.less, np.less_equal, np.greater,
+                     np.greater_equal):
+            _Counted.comparisons += 1
+        plain = tuple(np.asarray(x) if isinstance(x, _Counted) else x for x in inputs)
+        return getattr(ufunc, method)(*plain, **kwargs)
+
+
+@pytest.mark.perf
+def test_a_list_of_numbers_compares_the_column_once_not_once_a_value(monkeypatch):
+    """F231: `x in (...)` on a number column compared the whole column with
+    each value of the list in turn, parsing the value again for every
+    chunk: 10,000 values over 2,000,000 rows took 3.2 s, 546 times
+    `np.isin`. The list is parsed once, however many chunks it meets, and
+    matched in one pass, so a list 100 times longer makes no more
+    comparisons of the column. pandas' `isin` checks the rows."""
+    import adata.core.query as query_module
+
+    parsed = []
+    number = query_module._number
+    monkeypatch.setattr(query_module, "_number",
+                        lambda text: parsed.append(text) or number(text))
+    rng = np.random.default_rng(0)
+    values = rng.integers(0, 50_000, 200_000)
+    missing = rng.random(values.size) < 0.01
+    column = Column(values.view(_Counted), missing=missing)
+    expected = pd.Series(pd.array(np.where(missing, None, values), dtype="Int64"))
+
+    made = {}
+    for k in (10, 1_000):
+        wanted = rng.choice(50_000, k, replace=False)
+        query = compile_query("x in (" + ", ".join(map(str, wanted)) + ")")
+        _Counted.comparisons = 0
+        parsed.clear()
+        got = query({"x": column})
+        made[k] = _Counted.comparisons
+        assert got.tolist() == expected.isin(wanted).fillna(False).tolist()
+        # A second chunk of the same column parses nothing again.
+        query({"x": Column(values[:100].view(_Counted), missing=missing[:100])})
+        assert len(parsed) == k, f"{len(parsed)} values parsed for a list of {k}"
+    assert made[1_000] == made[10] <= 1, made
+
+
+@pytest.mark.parametrize(
+    "dtype,listed",
+    [
+        ("float32", "0.1, 16777217, 1e40, -0, nan"),
+        ("float16", "70000, 0.1, 2"),
+        ("float64", "2.5, inf, 3"),
+        ("int8", "300, -129, 4, 1.0, 2.5"),
+        ("int64", f"{2**63}, {2**53 + 1}, {float(2**53)}, 7"),
+        ("uint64", f"-1, -1.0, {float(2**64)}, 5"),
+        ("bool", "true, 0"),
+    ],
+)
+def test_an_in_list_meets_each_value_as_equality_does(dtype, listed):
+    """F231 matches the list at once; each value still meets the column as
+    `==` meets it, at the column's dtype (numpy is the oracle): float32
+    0.1, 16777217 as 16777216, 1e40 as float32 inf, an integer out of an
+    integer column's range nowhere, a fraction at float64. A missing value
+    is in the list only by `nan`, and `not in` keeps it otherwise."""
+    rng = np.random.default_rng(1)
+    if dtype == "bool":
+        values = rng.random(64) < 0.5
+    elif dtype.startswith(("int", "uint")):
+        info = np.iinfo(dtype)
+        values = rng.integers(max(info.min, -8), min(info.max, 8), 64).astype(dtype)
+        values[:2] = [info.max, info.min]
+        if dtype == "int64":
+            values[2:4] = [2**53, 2**53 + 1]
+    else:
+        pool = [0.1, 16777216, np.inf, -np.inf, -0.0, 0.0, 2, 2.5, 3, np.nan]
+        values = rng.choice(np.array(pool, dtype=np.float64), 64).astype(dtype)
+    missing = np.zeros(64, dtype=bool)
+    missing[5] = True
+    column = Column(values, missing=missing)
+
+    options = [o.strip() for o in listed.split(",")]
+    gone = missing | (np.isnan(values) if values.dtype.kind == "f" else False)
+    expected = np.zeros(64, dtype=bool)
+    for option in options:
+        if option == "nan":
+            expected |= gone
+            continue
+        if dtype == "bool":
+            target = option == "true"
+        else:
+            target = int(option) if option.lstrip("+-").isdigit() else float(option)
+        with np.errstate(over="ignore", invalid="ignore"):
+            expected |= (values == target) & ~gone
+    assert compile_query(f"x in ({listed})")({"x": column}).tolist() == expected.tolist()
+    assert compile_query(f"x not in ({listed})")({"x": column}).tolist() == (~expected).tolist()
