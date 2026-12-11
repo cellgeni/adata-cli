@@ -209,6 +209,11 @@ before changing anything that writes:
   fills a block at a time with `formats/table.create_rows` (zarr's own
   chunks, cut to what `RowWriter` holds), and gives it text in the array's
   own dtype (`as_stored`).
+- **Keep an inner merge inside one staged transaction.** `core/subset`
+  exposes `plan_subset` and `write_subset` for already-open roots. Inner
+  joins supply `core/inner.FrameSubset` to stream frame values and keep
+  selected positions in named scratch; never call the staged subset command
+  inside another writer or gather a selected dataframe column whole.
 - **Memory is set by `--chunk`.** Loading a whole matrix or column is a
   regression unless it is behind an explicit `--in-memory`. `--chunk` is
   defined once in `cli.py` (`_chunk_option`, with `min=1`); reuse it.

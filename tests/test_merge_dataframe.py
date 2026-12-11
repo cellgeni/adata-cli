@@ -190,7 +190,7 @@ def test_duplicate_table_keys_are_refused_even_if_unused(new_store, tmp_path, mo
     (["--suffix", "_meta"], "id,retained,retained_meta"),
     ([], "id,value,value"), ([], "id,bad/name"), ([], "id,_index"),
     ([], "id"), (["--categorical", "id"], "id,value"),
-    (["--how", "inner"], "id,value"), (["--how", "outer"], "id,value"),
+    (["--how", "outer"], "id,value"),
 ])
 def test_invalid_merge_plans_do_not_copy_the_store(new_store, tmp_path, monkeypatch, options, header):
     source, _ = _source(new_store)
@@ -260,7 +260,8 @@ def test_table_changes_between_passes_keep_an_existing_output(new_store, tmp_pat
 
 
 @pytest.mark.parametrize("where", ["write", "close", "scratch-close", "interrupt"])
-def test_a_failed_merge_never_replaces_an_existing_output(new_store, tmp_path, monkeypatch, where):
+@pytest.mark.parametrize("how", ["left", "inner"])
+def test_a_failed_merge_never_replaces_an_existing_output(new_store, tmp_path, monkeypatch, where, how):
     from adata.core.merge import ColumnSpool
 
     source, _ = _source(new_store)
@@ -293,20 +294,21 @@ def test_a_failed_merge_never_replaces_an_existing_output(new_store, tmp_path, m
             return result
 
         monkeypatch.setattr(ColumnSpool, "write", failed)
-    result = _invoke(source, table, output)
+    result = _invoke(source, table, output, "--how", how)
     assert result.exit_code != 0
     with open_store(output, "r") as existing:
         assert existing.root.attrs["sentinel"] == "keep"
     assert not list(tmp_path.glob("*.adata-*"))
 
 
-def test_inplace_merge_preserves_a_source_symlink(new_store, tmp_path):
+@pytest.mark.parametrize("how", ["left", "inner"])
+def test_inplace_merge_preserves_a_source_symlink(new_store, tmp_path, how):
     source, _ = _source(new_store)
     link = tmp_path / ("link.zarr" if source.is_dir() else "link.h5ad")
     link.symlink_to(source, target_is_directory=source.is_dir())
     table = tmp_path / "metadata.csv"
     table.write_text("id,value\na,1\nb,2\n")
-    result = runner.invoke(app, ["import", "dataframe", str(link), "obs", str(table), "--merge", "--inplace"])
+    result = runner.invoke(app, ["import", "dataframe", str(link), "obs", str(table), "--merge", "--inplace", "--how", how])
     assert result.exit_code == 0, _out(result)
     assert link.is_symlink() and "value" in _read(source).obs
 
@@ -359,7 +361,8 @@ def test_left_merge_preserves_mudata_maps_and_modality_matrices(tmp_path, frame)
 
 
 @pytest.mark.parametrize("fmt", [None, 3])
-def test_merging_a_legacy_frame_preserves_its_original_columns(sample_legacy_v010_h5ad, tmp_path, fmt):
+@pytest.mark.parametrize("how", ["left", "inner"])
+def test_merging_a_legacy_frame_preserves_its_original_columns(sample_legacy_v010_h5ad, tmp_path, fmt, how):
     source = sample_legacy_v010_h5ad
     with h5py.File(source, "r+") as handle:
         ew.set_column_order(handle["obs"], ["cell_type", "n_counts"])
@@ -368,9 +371,11 @@ def test_merging_a_legacy_frame_preserves_its_original_columns(sample_legacy_v01
     table = tmp_path / "metadata.csv"
     pd.DataFrame({"id": before.obs_names[:2], "annotation": [7, 9]}).to_csv(table, index=False)
     output = tmp_path / ("out.h5ad" if fmt is None else "out.zarr")
-    result = _invoke(source, table, output)
+    result = _invoke(source, table, output, "--how", how)
     assert result.exit_code == 0, _out(result)
     got = _read(output)
+    if how == "inner":
+        before = before[:2].copy()
     for name in before.obs:
         pd.testing.assert_series_equal(got.obs[name], before.obs[name], check_dtype=False,
                                        check_index_type=False, check_categorical=False)

@@ -248,6 +248,19 @@ def test_subset_output_opens_in_the_release_that_wrote_the_input(
     assert read_back(out, "str(a.obs['cell_type'].dtype)") == "category"
 
 
+def test_inner_merge_output_opens_in_the_release_that_wrote_the_input(store, tmp_path, fmt, read_back):
+    """Inner subsets retain older frames' categorical and raw encodings."""
+    table = tmp_path / "inner.csv"
+    table.write_text("id,annotation\ncell_2,9\ncell_0,7\n")
+    out = tmp_path / f"inner.{fmt}"
+    result = runner.invoke(app, ["import", "dataframe", str(store), "obs", str(table),
+                                 "-o", str(out), "--merge", "--how", "inner", "--chunk", "1"])
+    assert result.exit_code == 0, _out(result)
+    assert read_back(out, "(a.shape, list(a.obs_names), list(a.obs.annotation), str(a.obs.cell_type.dtype), a.raw.n_obs)") == (
+        "((2, 4), ['cell_0', 'cell_2'], [7, 9], 'category', 2)"
+    )
+
+
 def test_merge_missing_values_read_in_supported_anndata_releases(
     store, tmp_path, fmt, release, read_back
 ):

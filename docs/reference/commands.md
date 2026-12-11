@@ -729,9 +729,9 @@ adata import image     data.h5ad uns/spatial/hires tissue.png --inplace
 | `--index-column`, `-i` | `dataframe` | Column that becomes the index; with `--merge`, comma-separated table key columns; the first by default |
 | `--categorical` | `dataframe` | Comma separated columns to read as text and make categoricals |
 | `--auto-categorical / --no-auto-categorical` | `dataframe` | Make text columns that repeat a value categoricals (default on) |
-| `--merge` | `dataframe` | Attach columns to an existing frame by key, preserving its rows and index |
+| `--merge` | `dataframe` | Attach columns by key, preserving source row order and index values |
 | `--on` | `dataframe --merge` | Comma-separated source key columns; defaults to the frame's index |
-| `--how` | `dataframe --merge` | Join type: currently `left` (default); inner joins follow separately |
+| `--how` | `dataframe --merge` | `left` (default), or `inner` for root AnnData `obs`/`var` |
 | `--suffix` | `dataframe --merge` | Suffix only clashing incoming column names |
 | `--replace` | `dataframe --merge` | Replace clashing data columns, including missing values for unmatched rows; exclusive with `--suffix` |
 | `--chunk` | `dataframe --merge` | Rows per key/output block (default 4096), also capped by byte allowances |
@@ -835,13 +835,24 @@ The two CSV passes share the usual typing rules. Keys, row mappings and
 column reorderings use named disk scratch under the output's staging lock.
 `--chunk` caps key/output row blocks; byte limits also apply. Oversized key
 records or individual text values are refused with their byte allowance.
-The initial merge implementation supports `--how left`; inner joins follow
-separately.
+`--how inner` keeps only matched rows of root AnnData `obs` or `var`, in
+source order. It subsets X, layers, aligned arrays/dataframes and pairwise
+matrices in the same transaction as the incoming columns. An obs join also
+subsets raw rows; a var join matches the retained var names against raw's
+independent var axis, as `subset` does. Existing categoricals are narrowed
+using subset's rules, including their colors in `uns`. No matches is an
+empty-selection refusal. Nested dataframes and MuData axes support left
+merges only.
+
+Inner selections and categorical positions use disk scratch; dataframe
+values are copied in bounded blocks. Matrix subsetting retains the existing
+axis-pointer and index-remapping arrays described under `subset`.
 
 ```bash
 adata import dataframe data.h5ad obs metadata.csv -o joined.h5ad --merge -i barcode
 adata import dataframe data.h5ad obs metadata.csv --inplace --merge --on sample,barcode -i sample_id,cell_id --suffix _meta
 adata import dataframe data.h5ad var genes.csv -o joined.h5ad --merge --replace
+adata import dataframe data.h5ad obs cells.csv -o matched.h5ad --merge --how inner -i barcode
 ```
 
 For `dict`: an object becomes a mapping, and an array a typed array where its
