@@ -65,8 +65,9 @@ not touch the rest of the frame.
 
 A query may be as long as the shell passes: a generated one of thousands of
 `or` terms is fine, though `in` says the same more briefly
-(`k in (0, 2, 4)`). Parentheses may nest 100 deep; a query nested deeper is
-refused with the reason, before anything is written.
+(`k in (0, 2, 4)`), and an `in` list is matched against each block of rows
+in one pass, however many values it holds. Parentheses may nest 100 deep; a
+query nested deeper is refused with the reason, before anything is written.
 
 This is deliberately not SQL. For anything more involved — joins, aggregates,
 window functions — export to CSV and use [duckdb](https://duckdb.org):
