@@ -45,6 +45,11 @@ coalesces whole small rows and bounds temporaries for long empty runs.
   passed, 9 skipped, 96.38%; cost guards: 287 passed, 1 skipped, Python
   3.12.13. Scatter/count/sort batches retain their original sizes; source
   buffers are released before the next block is read.
+- [x] Review fix: reads count both copies of an array being widened
+  (`storage.widened_bytes`; int32 indices held 12 bytes an entry, so the
+  transpose's first pass peaked at 1.5x the floor), and the sparse cast
+  check holds its floor-sized read but casts a `--chunk` at a time (a lossy
+  float64 check had peaked at 8.75x). Both guarded by peak allocations.
 - [ ] Record end-to-end local/Lustre evidence with the final baseline.
 
 ### 0.18 worker foundation

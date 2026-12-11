@@ -1723,12 +1723,25 @@ def entry_read_size(entries: int, *, entry_bytes: int, minimum_bytes: Optional[i
     """A sparse input read's entry count, with a byte-aware filesystem floor.
 
     `entries` is the command's requested block, never reduced here.
-    Callers include every simultaneously read array and any wider cast in
-    `entry_bytes`. This sizes source reads only: sorting buckets and their
-    workspace retain their own limits, even when reads are made larger.
+    `entry_bytes` is what an entry holds at the peak of the reads: every
+    array still held, plus both copies of one being converted
+    (`widened_bytes`). This sizes source reads only: sorting buckets and
+    their workspace retain their own limits, even when reads are made larger.
     """
     floor = SPARSE_READ_BYTES if minimum_bytes is None else minimum_bytes
     return max(1, int(entries), int(floor) // max(1, int(entry_bytes)))
+
+
+def widened_bytes(source: Any, target: Any) -> int:
+    """Bytes an element holds while an array read as `source` becomes `target`.
+
+    Both copies are live until the conversion ends: int32 indices read and
+    widened to int64 hold 12 bytes an entry, not 8, which made a read sized
+    for 8 peak at 1.5 times its floor. One copy when the dtypes match, since
+    `np.asarray(..., dtype=)` and `astype(copy=False)` then make none.
+    """
+    source, target = np.dtype(source), np.dtype(target)
+    return target.itemsize if source == target else source.itemsize + target.itemsize
 
 
 #: Fallback width of a variable-length string element, used only when the

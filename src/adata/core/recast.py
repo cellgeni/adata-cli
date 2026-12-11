@@ -53,6 +53,7 @@ from adata.storage import (
     is_dataset,
     is_group,
     is_zarr_group,
+    widened_bytes,
     with_compression,
     zarr_format_of,
 )
@@ -140,6 +141,7 @@ def check_cast(
     *,
     chunk: int = DEFAULT_CHUNK,
     rows: Optional[int] = None,
+    piece: Optional[int] = None,
 ) -> CastReport:
     """Would casting `dataset` to `target` lose anything?
 
@@ -154,6 +156,11 @@ def check_cast(
     any real one: the whole matrix read at once, and two more copies of it
     made, whatever `--chunk` said (F029). Without `rows`, as many rows as
     hold `chunk` elements.
+
+    `piece`, for a 1-D array, checks each block that many elements at a
+    time: a block read at the sparse floor is held once, and the cast, the
+    cast back and the masks, several times its size, stay a piece's. Checked
+    whole, a lossy float64 block read at the floor peaked at 8.75 times it.
     """
     report = CastReport()
     source = np.dtype(getattr(dataset, "dtype", "float64"))
@@ -173,40 +180,52 @@ def check_cast(
     for start, end in row_bands(dataset, step) if shape else ():
         block = np.asarray(dataset[start:end])
         report.total += block.size
-        if block.size == 0:
-            continue
-
-        with np.errstate(invalid="ignore", over="ignore"):
-            cast = block.astype(target)
-            back = cast.astype(source)
-
-        if info is not None:
-            finite = block[np.isfinite(block)] if source.kind == "f" else block
-            if finite.size and (
-                float(finite.max()) > float(info.max)
-                or float(finite.min()) < float(info.min)
-            ):
-                report.overflowed = True
-
-        # NaN never equals itself, so compare those separately rather than
-        # counting every missing value as a loss.
-        differs = back != block
-        if source.kind == "f":
-            both_nan = np.isnan(block) & np.isnan(back)
-            differs &= ~both_nan
-        count = int(differs.sum())
-        if count:
-            report.changed += count
-            delta = np.abs(
-                block[differs].astype("float64") - back[differs].astype("float64")
-            )
-            finite_delta = delta[np.isfinite(delta)]
-            if finite_delta.size:
-                report.worst_absolute = max(
-                    report.worst_absolute, float(finite_delta.max())
-                )
+        size = max(1, int(piece)) if piece is not None and block.ndim == 1 else max(1, block.shape[0])
+        for lo in range(0, block.shape[0], size):
+            _check_block(report, block[lo:lo + size], target, source, info)
+        del block
 
     return report
+
+
+def _check_block(
+    report: CastReport, block: np.ndarray, target: np.dtype, source: np.dtype, info: Any
+) -> None:
+    """Add one block's round trip through `target` to `report`."""
+    if block.size == 0:
+        return
+    with np.errstate(invalid="ignore", over="ignore"):
+        cast = block.astype(target)
+        back = cast.astype(source)
+    del cast
+
+    if info is not None:
+        finite = block[np.isfinite(block)] if source.kind == "f" else block
+        if finite.size and (
+            float(finite.max()) > float(info.max)
+            or float(finite.min()) < float(info.min)
+        ):
+            report.overflowed = True
+        del finite
+
+    # NaN never equals itself, so compare those separately rather than
+    # counting every missing value as a loss.
+    differs = back != block
+    if source.kind == "f":
+        both_nan = np.isnan(block) & np.isnan(back)
+        differs &= ~both_nan
+        del both_nan
+    count = int(differs.sum())
+    if count:
+        report.changed += count
+        delta = np.abs(
+            block[differs].astype("float64") - back[differs].astype("float64")
+        )
+        finite_delta = delta[np.isfinite(delta)]
+        if finite_delta.size:
+            report.worst_absolute = max(
+                report.worst_absolute, float(finite_delta.max())
+            )
 
 
 def check_index_dtype(
@@ -410,9 +429,11 @@ def cast_sparse(
         _sparse_dataset(group, "indices", index_dtype, nnz, source_indices)
     )
 
-    read_entries = entry_read_size(chunk, entry_bytes=(
-        max(source_data.dtype.itemsize, data_dtype.itemsize)
-        + max(source_indices.dtype.itemsize, index_dtype.itemsize)))
+    # `data` and then `indices`, each read, cast and written before the
+    # next: the peak is one array's, read and cast copies together.
+    read_entries = entry_read_size(chunk, entry_bytes=max(
+        widened_bytes(source_data.dtype, data_dtype),
+        widened_bytes(source_indices.dtype, index_dtype)))
     for start in range(0, nnz, read_entries):
         end = min(start + read_entries, nnz)
         out_data.write(np.asarray(source_data[start:end]).astype(data_dtype, copy=False))
@@ -532,7 +553,9 @@ def transpose_sparse_streaming(
 
     # Pass 1: how many entries land in each output major.
     counts = np.zeros(n_major_out, dtype=np.int64)
-    read_entries = entry_read_size(chunk, entry_bytes=max(8, source_indices.dtype.itemsize))
+    # The read indices and their int64 copy are both held while it is made.
+    read_entries = entry_read_size(
+        chunk, entry_bytes=widened_bytes(source_indices.dtype, np.int64))
     for start in range(0, nnz, read_entries):
         block = np.asarray(source_indices[start : min(start + read_entries, nnz)], dtype=np.int64)
         for offset in range(0, len(block), chunk):
@@ -569,7 +592,10 @@ def transpose_sparse_streaming(
         # expressed in every cell -- and read many times the chunk at once,
         # more as n_obs grew (F077). A major holding more than the chunk is
         # split across blocks.
-        read_entries = entry_read_size(chunk, entry_bytes=max(8, source_indices.dtype.itemsize) + src.dtype.itemsize)
+        # Indices read and widened to int64 (both copies at once), then the
+        # values read beside the widened indices.
+        read_entries = entry_read_size(chunk, entry_bytes=max(
+            widened_bytes(source_indices.dtype, np.int64), 8 + src.dtype.itemsize))
         for start in range(0, nnz, read_entries):
             end = min(start + read_entries, nnz)
             minor = np.asarray(source_indices[start:end], dtype=np.int64)
@@ -1151,9 +1177,13 @@ def plan_conversion(
     report: Optional[CastReport] = None
     if dtype is not None and data_dtype != src.dtype:
         values = src.obj["data"] if src.sparse else src.obj
-        read_entries = (entry_read_size(chunk, entry_bytes=max(src.dtype.itemsize, data_dtype.itemsize))
+        # A sparse `data` is read at the floor, as stored, and checked
+        # `chunk` values at a time: the check's casts and masks are several
+        # times what it reads.
+        read_entries = (entry_read_size(chunk, entry_bytes=src.dtype.itemsize)
                         if src.sparse else chunk)
-        report = check_cast(values, data_dtype, chunk=read_entries, rows=chunk_rows)
+        report = check_cast(values, data_dtype, chunk=read_entries, rows=chunk_rows,
+                            piece=chunk if src.sparse else None)
         message = report.describe(src.dtype, data_dtype)
         if not report.lossless and not force:
             raise ValueError(f"{name}: {message}. Pass --force to convert anyway.")

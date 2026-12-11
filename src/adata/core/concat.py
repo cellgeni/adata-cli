@@ -64,6 +64,7 @@ from adata.storage import (
     fit_chunks,
     is_dataset,
     is_zarr_group,
+    widened_bytes,
     Store,
     is_group,
     detect_backend,
@@ -872,10 +873,17 @@ def _entries_per_block(nnz: int, n_major: int, chunk_rows: int) -> int:
 
 
 def _input_entry_bytes(source: Any, dtype: Any = None) -> int:
-    """Data and indices held by concat, including their widened types."""
+    """What an entry of a block holds at the peak of its reads.
+
+    `indices` is read first and widened to int64, both copies live during the
+    copy (`widened_bytes`); then `data` is read beside the widened indices,
+    counted at the output's `dtype` when that is wider. Counted at 8 bytes
+    alone, int32 indices beside one-byte data peaked at 12 bytes an entry
+    where 9 were allowed for.
+    """
     data = source["data"].dtype
     values = max(data.itemsize, np.dtype(dtype).itemsize if dtype is not None else 0)
-    return values + max(8, source["indices"].dtype.itemsize)
+    return max(widened_bytes(source["indices"].dtype, np.int64), 8 + values)
 
 
 def _csr_row_blocks(indptr: np.ndarray, chunk_rows: int, entry_bytes: int) -> Iterator[Tuple[int, int]]:

@@ -78,7 +78,7 @@ before PyPI has it.
 | `test_commands_phase2.py`, `test_commands_coverage.py`, `test_cli.py` | Command surfaces and error paths |
 | `test_convert.py` | `convert` between every backend pair, read back by anndata; its refusals, staging, and the forwarding of recast's old flags |
 | `test_recast.py` | `recast` against scipy: casts, transposes, density changes and every refusal |
-| `test_sparse_read_size.py` | Sparse read floors in bytes against scipy/anndata, all backends and CSR/CSC; row alignment, empty-row bounds, preserved layout and sorting buckets independent of read size |
+| `test_sparse_read_size.py` | Sparse read floors in bytes against scipy/anndata, all backends and CSR/CSC; row alignment, empty-row bounds, preserved layout, sorting buckets independent of read size, and peak allocations of widened reads and the cast check at the floor |
 | `test_recast_streaming.py` | `recast` on HDF5, Zarr v2 and Zarr v3 in blocks of a few rows and entries: every layout to every other, every dtype in every layout, matrices at any depth, index ranges with and without `--force`; against scipy and read back by anndata |
 | `test_concat_correctness.py` | `concat` against `anndata.concat`, on inputs whose encodings each test sets: plain strings, nullable columns and their `na-value`, legacy categoricals, missing values, joins and merges, an outer join's padding of dense matrices and var columns, and `--label` |
 | `test_concat_scale.py` | `concat` on the paths that scale, against `anndata.concat`: CSC matrices rebuilt through buckets on disk, and more inputs than can be open at once |

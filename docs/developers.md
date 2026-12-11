@@ -202,10 +202,14 @@ before changing anything that writes:
   regression unless it is behind an explicit `--in-memory`. `--chunk` is
   defined once in `cli.py` (`_chunk_option`, with `min=1`); reuse it.
 - **Keep sparse read size separate from sorting workspace.**
-  `storage.entry_read_size` gives source reads a 32 MiB floor, accounting
-  for all arrays read together and widened dtypes. Do not pass that larger
-  size to transpose/CSC scatters, sorts, bucket planning or bucket reads. CSR concat keeps
-  whole rows for canonical sorting and separately bounds empty-row counts.
+  `storage.entry_read_size` gives source reads a 32 MiB floor. Its
+  `entry_bytes` is an entry's peak across the reads: every array still
+  held, plus both copies of one being converted (`storage.widened_bytes`:
+  int32 indices widened to int64 hold 12 bytes, not 8). Do not pass that
+  larger size to transpose/CSC scatters, sorts, bucket planning, bucket
+  reads or the cast check's casts and masks, which work a `--chunk` at a
+  time. CSR concat keeps whole rows for canonical sorting and separately
+  bounds empty-row counts.
 - **A writable Zarr store rewrites its consolidated metadata on close.**
   anndata trusts that index, and new members are invisible without it.
 

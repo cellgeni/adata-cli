@@ -1,5 +1,7 @@
 """Sparse source reads have a byte floor, separate from sorting workspace."""
 
+import tracemalloc
+
 import anndata as ad
 import numpy as np
 import pandas as pd
@@ -10,7 +12,7 @@ from scipy import sparse
 import adata.storage as storage
 from adata.commands.recast import recast_store
 from adata.core import concat, recast
-from tests.perf_counters import count_io
+from tests.perf_counters import count_allocations, count_io
 from tests.perf_fixtures import counts_matrix, matrix_store, suffix, write_anndata
 
 QUIET = Console(quiet=True)
@@ -67,8 +69,11 @@ def test_sparse_cast_reads_use_the_floor_and_preserve_layout(tmp_path, monkeypat
     np.testing.assert_array_equal(got.toarray(), matrix.toarray())
     assert got.dtype == np.dtype(target) and got.format == layout
     assert _stat(io.by_name, "X/data") == 2 * matrix.nnz
+    # The cast check reads `data` as stored at the floor, and checks it
+    # --chunk values at a time; the cast's reads, holding the read and cast
+    # copies together, are smaller.
     largest = _stat(io.largest_elements_by_name, "X/data")
-    assert largest == floor // max(np.dtype(dtype).itemsize, np.dtype(target).itemsize)
+    assert largest == floor // np.dtype(dtype).itemsize
     with storage.open_store(source, "r") as src, storage.open_store(output, "r") as dst:
         assert src.zarr_format == dst.zarr_format
         for name in ("data", "indices", "indptr"):
@@ -126,8 +131,11 @@ def test_larger_transpose_reads_do_not_enlarge_scratch_buckets(tmp_path, monkeyp
     assert max(adds) == max(counts) == chunk
     assert _stat(io.by_name, "X/data") == expected.nnz
     assert _stat(io.by_name, "X/indices") == 2 * expected.nnz
-    assert _stat(io.largest_elements_by_name, "X/indices") == floor // 8
-    assert _stat(io.largest_elements_by_name, "X/data") == floor // (expected.dtype.itemsize + 8)
+    # Pass 1 holds the read indices and their int64 copy; pass 2 those, or
+    # the int64 indices beside the values, whichever is more.
+    widened = storage.widened_bytes(expected.indices.dtype, np.int64)
+    assert _stat(io.largest_elements_by_name, "X/indices") == floor // widened
+    assert _stat(io.largest_elements_by_name, "X/data") == floor // max(widened, expected.dtype.itemsize + 8)
 
 
 @pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
@@ -241,3 +249,71 @@ def test_sparse_read_peaks_stop_growing_above_the_byte_floor(tmp_path, monkeypat
             recast_store(source, ["X"], tmp_path / f"out{n}.h5ad", QUIET, chunk=17, **options)
         peaks.append((_stat(io.largest_by_name, "X/data"), _stat(io.largest_by_name, "X/indices")))
     assert peaks[0] == peaks[1] and 0 < max(peaks[0]) <= 8192
+
+
+def _plain_csr(path, nnz, *, data, indices):
+    """A CSR group of `nnz` entries in a plain HDF5 file, in the given dtypes."""
+    import h5py
+
+    rng = np.random.default_rng(0)
+    with h5py.File(path, "w") as f:
+        group = f.create_group("X")
+        group.attrs["encoding-type"], group.attrs["encoding-version"] = "csr_matrix", "0.1.0"
+        group.attrs["shape"] = (1000, 500)
+        group.create_dataset("data", data=rng.random(nnz).astype(data), chunks=(65536,))
+        group.create_dataset("indices", data=rng.integers(0, 500, nnz).astype(indices), chunks=(65536,))
+        group.create_dataset("indptr", data=np.linspace(0, nnz, 1001).astype(np.int64))
+    return path
+
+
+class _PassOneDone(Exception):
+    pass
+
+
+@pytest.mark.perf
+def test_a_transpose_counts_its_widened_indices_against_the_read_floor(tmp_path, monkeypatch):
+    """Pass 1 sized its reads at 8 bytes an index, but int32 indices read and
+    widened to int64 hold both copies at once, 12 bytes: the pass peaked at
+    1.5 times SPARSE_READ_BYTES (12.6 MB against an 8 MiB floor)."""
+    import h5py
+
+    floor = 4 << 20
+    monkeypatch.setattr(storage, "SPARSE_READ_BYTES", floor)
+    path = _plain_csr(tmp_path / "in.h5", 2_000_000, data=np.float32, indices=np.int32)
+    peaks = []
+
+    def after_pass_one(*args, **kwargs):
+        peaks.append(tracemalloc.get_traced_memory()[1])
+        raise _PassOneDone
+
+    monkeypatch.setattr(recast, "_transpose_bounds", after_pass_one)
+    with h5py.File(path, "r") as src, h5py.File(tmp_path / "out.h5", "w") as dst:
+        matrix = recast.describe(src["X"])
+        with count_allocations() as peak, pytest.raises(_PassOneDone):
+            recast.transpose_sparse_streaming(
+                matrix, dst, "X", data_dtype=np.dtype("float32"),
+                index_dtype=np.dtype("int32"), chunk=4096,
+            )
+    assert peak[0] > 0, "tracemalloc recorded no allocation"
+    # The counts (8 bytes a column) and a --chunk of count_keys workspace.
+    assert peaks[0] <= floor + (256 << 10)
+
+
+@pytest.mark.perf
+def test_a_sparse_cast_check_holds_its_read_not_its_casts_at_the_floor(tmp_path, monkeypatch):
+    """The cast check read `data` at the floor and cast it, cast it back and
+    masked it whole: a lossy float64 block (--force) peaked at 8.75 times
+    SPARSE_READ_BYTES. It now holds the read and checks --chunk values at a
+    time."""
+    import h5py
+
+    floor = 4 << 20
+    monkeypatch.setattr(storage, "SPARSE_READ_BYTES", floor)
+    path = _plain_csr(tmp_path / "in.h5", 1_000_000, data=np.float64, indices=np.int32)
+    with h5py.File(path, "r") as src:
+        with count_allocations() as peak:
+            plan = recast.plan_conversion(src["X"], "X", dtype=np.dtype("float32"), chunk=4096, force=True)
+    assert plan.report is not None and plan.report.changed > 0
+    assert plan.report.total == 1_000_000
+    # The floor's read, and a --chunk of casts and masks.
+    assert peak[0] <= floor + (512 << 10)
