@@ -346,7 +346,7 @@ an item to Released when its tag is out.
 
 - `main` is what is released, and most pull requests go to it. `dev`
   gathers larger work ahead of a release (0.17.8's reached `main` through
-  `release/0.17.8`), and takes `main` back after each one.
+  `release/0.17.8`), and is brought up to date by merging `main` into it.
 - Use a branch `release/X.Y.Z`.
 - Set the version in `pyproject.toml` and in the `pyadata-cli` entry of `uv.lock`.
 - Add a `## X.Y.Z` section to `docs/changelog.md` (the root `CHANGELOG.md`
@@ -365,8 +365,9 @@ an item to Released when its tag is out.
   - then, side by side, calls `quay-on-tag.yml` and creates the GitHub
     release with the changelog section as its notes, each wrapped paragraph
     joined into one line (a failed image does not hold the release back).
-    `quay-on-tag.yml` runs the steps of `tests.yml`'s `container image`
-    job, word for word, so every pull request has run them: one build of
+    Every step `quay-on-tag.yml` runs before Quay's login is one of
+    `tests.yml`'s `container image` job's, word for word, so every pull
+    request has run it: one build of
     linux/amd64 and linux/arm64, with an SBOM and provenance, into a
     registry of the job's own, then `.github/scripts/smoke-image.sh` on each
     platform. Only then does it log in to Quay, with the `quay`
@@ -400,11 +401,13 @@ an item to Released when its tag is out.
   Dependabot (`.github/dependabot.yml`) proposes new pins monthly, for the
   actions, `uv.lock` and the image's base. Vulnerabilities are reported
   privately (`SECURITY.md`).
-- Two pins move by hand, and tests say when. The image's Debian packages:
-  Debian drops a version once it publishes a fix, and the image build then
-  fails naming the package; the Dockerfile says how to take the new one.
-  And the `uv_build` range in `pyproject.toml`, which must hold the uv the
-  workflows install and the image's base's uv, so each builds the package
-  with its own backend (`tests/test_packaging.py`).
+- Two pins move by hand. The image's Debian packages come from a dated
+  snapshot of Debian's archive (`DEBIAN_SNAPSHOT`), pinned to their
+  versions there, so a release's image can always be built again, but
+  Debian's fixes arrive only when the snapshot and the versions move
+  together, as the Dockerfile says. And the `uv_build` range in
+  `pyproject.toml`, which must hold the uv the workflows install and the
+  image's base's uv, so each builds the package with its own backend
+  (`tests/test_packaging.py` says when it does not).
 - `docs/reference/benchmarks.md` is generated. To change its wording, edit
   `benchmarks/page_template.md`.

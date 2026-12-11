@@ -195,12 +195,20 @@ DEBIAN_PACKAGE = re.compile(r"[a-z0-9][a-z0-9.+-]*")
 DEBIAN_VERSION = re.compile(r"(\d+:)?[0-9][A-Za-z0-9.+~:-]*")
 
 
+#: An apt install, however its options are placed, up to the next command.
+APT_INSTALL = re.compile(r"\bapt(?:-get)?\s+(?:-\S+\s+)*install\s+([^&;|]*)")
+
+
 def test_the_image_installs_each_debian_package_at_a_pinned_version():
     """F242: the image's base is pinned by digest, but the packages apt
     added took whatever Debian served on the day, so a rebuilt release
-    could differ from the one tested. Each now names its version."""
+    could differ from the one tested. Each now names its version, from a
+    dated snapshot of Debian's archive and its security archive: pinned
+    against the live archive, which keeps only a package's newest version,
+    a release's image could not have been built again once Debian
+    published a fix. The live sources are put back after the install."""
     dockerfile = (ROOT / "Dockerfile").read_text().replace("\\\n", " ")
-    installs = re.findall(r"apt-get install ([^&]*)", dockerfile)
+    installs = APT_INSTALL.findall(dockerfile)
     assert installs
     packages = [arg for line in installs for arg in line.split() if not arg.startswith("-")]
     assert packages
@@ -208,6 +216,14 @@ def test_the_image_installs_each_debian_package_at_a_pinned_version():
         name, equals, version = package.partition("=")
         assert equals and DEBIAN_PACKAGE.fullmatch(name), package
         assert DEBIAN_VERSION.fullmatch(version), package
+
+    (snapshot,) = re.findall(r"^ARG DEBIAN_SNAPSHOT=(\S+)$", dockerfile, re.M)
+    assert re.fullmatch(r"\d{8}T\d{6}Z", snapshot), "a fixed moment, not a moving one"
+    (run,) = [r for r in re.findall(r"^RUN (.*)$", dockerfile, re.M) if APT_INSTALL.search(r)]
+    assert "https://snapshot.debian.org/archive/$archive/$DEBIAN_SNAPSHOT" in run
+    assert "for archive in debian debian-security" in run and "bookworm-security" in run
+    assert run.index("snapshot.sources") < run.index("apt-get update") < run.index("apt-get install")
+    assert run.index("apt-get install") < run.rindex("debian.sources.live /etc/apt/sources.list.d/debian.sources")
 
 
 def test_the_build_context_is_only_what_uv_sync_needs():
@@ -304,6 +320,9 @@ def test_a_release_runs_the_pull_requests_image_steps_and_then_only_login_and_co
     login, copy = release["steps"][len(shared):]
     assert [s for s in release["steps"] if _release_only(s)] == [login, copy]
     assert "imagetools create" in copy["run"] and '"$CANDIDATE@$DIGEST"' in copy["run"]
+    (rehearsal,) = [s for s in pull_request["steps"] if "imagetools create --dry-run" in s.get("run", "")]
+    assert rehearsal["env"] == copy["env"], "the pull request rehearses the release's copy"
+    assert pull_request["steps"].index(smoke) < pull_request["steps"].index(rehearsal)
     assert pull_request["services"] == release["services"]
     assert {k: v for k, v in release["env"].items() if k != "VERSION"} == pull_request["env"]
     assert release["env"]["VERSION"] == "${{ inputs.version }}"

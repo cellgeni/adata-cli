@@ -31,14 +31,14 @@ jobs:
     permissions:
       contents: read
 
-    # Up to the smoke script, these are the steps of tests.yml's `container
-    # image` job, word for word (tests/test_packaging.py checks it), which
-    # every pull request runs: one build makes both platforms, with an SBOM
-    # and provenance, into a registry of the job's own, and each platform is
-    # run from there. Only the last two steps are a release's own: Quay's
-    # login, and one copy of that index to Quay, by the digest that ran, so
-    # nothing is rebuilt after the check. Up to 0.17.13 the image was amd64
-    # alone, with no SBOM.
+    # Every step up to the smoke script is one of tests.yml's `container
+    # image` job's, word for word and in order (tests/test_packaging.py
+    # checks it), so every pull request has run it: one build makes both
+    # platforms, with an SBOM and provenance, into a registry of the job's
+    # own, and each platform is run from there. Only the last two steps are
+    # a release's own: Quay's login, and one copy of that index to Quay, by
+    # the digest that ran, so nothing is rebuilt after the check. Up to
+    # 0.17.13 the image was amd64 alone, with no SBOM.
     services:
       registry:
         image: registry:3.1.4@sha256:638d463b27fba27db23aede408d3460dbf887a5062d5035d05cfeea5505df1e7
@@ -152,7 +152,7 @@ jobs:
           dockerfile = open("Dockerfile").read().replace("\\\n", " ")
           pinned = dict(
               arg.split("=", 1)
-              for line in re.findall(r"apt-get install ([^&]*)", dockerfile)
+              for line in re.findall(r"\bapt(?:-get)?\s+(?:-\S+\s+)*install\s+([^&;|]*)", dockerfile)
               for arg in line.split() if "=" in arg
           )
           wanted = {"pyadata-cli": os.environ["VERSION"], "pandas": None, "scipy": None, "pyarrow": None, **pinned}
@@ -201,7 +201,7 @@ jobs:
           docker buildx imagetools create "${args[@]}" "$CANDIDATE@$DIGEST"
           while read -r tag; do
             if [ -z "$tag" ]; then continue; fi
-            pushed=$(docker buildx imagetools inspect "$tag" --format '{{ .Manifest.Digest }}')
+            pushed="sha256:$(docker buildx imagetools inspect --raw "$tag" | sha256sum | cut -d' ' -f1)"
             if [ "$pushed" != "$DIGEST" ]; then
               echo "::error::$tag names $pushed, not $DIGEST, which ran"
               exit 1

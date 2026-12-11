@@ -287,10 +287,11 @@ jobs:
   # but not pushed. On a tag this workflow runs inside publish.yml, so an
   # image that does not build or run stops the release before PyPI has it.
   #
-  # From the checkout to the smoke script, these are quay-on-tag.yml's own
-  # steps, word for word (tests/test_packaging.py checks it), so a pull
-  # request runs everything a release does but Quay's login and the copy to
-  # Quay. One build makes both platforms, arm64 under QEMU, with an SBOM and
+  # Every step quay-on-tag.yml runs before Quay's login is here too, word
+  # for word and in order (tests/test_packaging.py checks it), among this
+  # job's own, so a pull request runs everything a release does but the
+  # login and the copy to Quay, which it rehearses with --dry-run. One
+  # build makes both platforms, arm64 under QEMU, with an SBOM and
   # provenance, and pushes them to a registry of the job's own: the runner's
   # Docker holds one platform at a time and drops attestations. Each
   # platform is then run from there. Up to 0.17.13 the image was amd64
@@ -420,7 +421,7 @@ jobs:
           dockerfile = open("Dockerfile").read().replace("\\\n", " ")
           pinned = dict(
               arg.split("=", 1)
-              for line in re.findall(r"apt-get install ([^&]*)", dockerfile)
+              for line in re.findall(r"\bapt(?:-get)?\s+(?:-\S+\s+)*install\s+([^&;|]*)", dockerfile)
               for arg in line.split() if "=" in arg
           )
           wanted = {"pyadata-cli": os.environ["VERSION"], "pandas": None, "scipy": None, "pyarrow": None, **pinned}
@@ -447,9 +448,38 @@ jobs:
             echo "::endgroup::"
           done
 
-      # The pull request's own: each extra converting in the image, on each
-      # platform, with the suite's fixtures as input and anndata reading back
-      # the output. Not in the release job, which installs nothing.
+      # The pull request's own steps from here. First the copy a release
+      # makes, as quay-on-tag.yml's last step makes it, but with --dry-run:
+      # it finds the index that ran and shows what Quay would be given,
+      # without credentials.
+      - name: The copy a release makes, without pushing
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          args=()
+          while read -r tag; do
+            if [ -n "$tag" ]; then args+=(--tag "$tag"); fi
+          done <<< "$TAGS"
+          docker buildx imagetools create --dry-run "${args[@]}" "$CANDIDATE@$DIGEST" \
+            > "$RUNNER_TEMP/index.json"
+          python3 - <<'PY'
+          import json, os, sys
+          index = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "index.json")))
+          platforms = {
+              f"{m['platform']['os']}/{m['platform']['architecture']}"
+              for m in index["manifests"] if m.get("platform", {}).get("os") != "unknown"
+          }
+          attestations = [m for m in index["manifests"] if m.get("platform", {}).get("os") == "unknown"]
+          built = set(os.environ["PLATFORMS"].split(","))
+          if platforms != built or len(attestations) != len(built):
+              sys.exit(f"Quay would get {sorted(platforms)} and {len(attestations)} attestations")
+          print(f"Quay would get {sorted(platforms)}, each with its attestations")
+          PY
+
+      # Each extra converting in the image, on each platform, with the
+      # suite's fixtures as input and anndata reading back the output. Not
+      # in the release job, which installs nothing.
       - name: Set up uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:

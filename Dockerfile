@@ -23,22 +23,39 @@ ENV UV_NO_DEV=1 \
 # rather than purged: pipeline scripts routinely reach for curl, and TLS
 # roots are worth having in any container that may touch the network.
 #
-# Each package is pinned to its version, as the base is to its digest, so a
-# rebuild installs what was tested. Up to 0.17.13 they took whatever Debian
-# served on the day. Debian keeps only the newest version of a package in a
-# suite, so once it publishes a fix for one of these, the build fails here
-# naming the package: take the new version from
-#   docker run --rm <the FROM image> sh -c 'apt-get update -qq && apt-cache policy <package>'
-# (amd64 and arm64 get the same versions). Their own dependencies are not
-# pinned, and come as Debian has them.
-RUN apt-get update \
+# They come from Debian's archive as it stood at DEBIAN_SNAPSHOT, through
+# snapshot.debian.org, and each is pinned to its version there, as the base
+# is to its digest: a rebuild, however late, installs what was tested, their
+# own dependencies included. Up to 0.17.13 they took whatever Debian
+# served on the day. The live archive keeps only a package's newest
+# version, so a pin against it would stop resolving at Debian's next fix,
+# and a release's image could no longer be built. Signatures are checked as
+# ever; an old snapshot's Release files are past their Valid-Until, hence
+# Check-Valid-Until. The live sources are put back afterwards, for anyone
+# who builds on this image.
+#
+# To take Debian's fixes, move the snapshot and the versions together: the
+# versions are what `apt-cache policy <package>` gives with the new
+# snapshot's sources in place, the same on amd64 and arm64.
+ARG DEBIAN_SNAPSHOT=20261211T000000Z
+RUN mv /etc/apt/sources.list.d/debian.sources /etc/apt/debian.sources.live \
+    && for archive in debian debian-security; do \
+         if [ "$archive" = debian ]; then suites="bookworm bookworm-updates"; else suites=bookworm-security; fi; \
+         printf '%s\n' "Types: deb" \
+           "URIs: https://snapshot.debian.org/archive/$archive/$DEBIAN_SNAPSHOT" \
+           "Suites: $suites" "Components: main" \
+           "Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg" \
+           "Check-Valid-Until: no" ""; \
+       done > /etc/apt/sources.list.d/snapshot.sources \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
          ca-certificates=20250419~deb12u2 \
          curl=7.88.1-10+deb12u15 \
          procps=2:4.0.2-3 \
          mawk=1.3.4.20200120-3.1 \
          unzip=6.0-28+deb12u1 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /etc/apt/sources.list.d/snapshot.sources \
+    && mv /etc/apt/debian.sources.live /etc/apt/sources.list.d/debian.sources
 
 # duckdb, for the filtering workflows in the docs: export obs to CSV, query it,
 # feed the names back to `adata subset --obs`. A single static binary, so it

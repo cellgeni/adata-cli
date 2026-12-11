@@ -106,9 +106,9 @@ element faithfully).
   positions), `pickled.py` (pycisTopic's pickles, through an allowlist),
   `pandas_frame.py` (pandas frames as anndata writes them) and `geojson.py`
   (Space Ranger 4's cell outlines, a feature at a time, with each polygon's
-  centroid and area). pandas and scipy, which only the `pickle` extra
-  installs, are imported only there and in `conversion/cistopic.py`, and
-  pyarrow, the `spatial` extra, only in `parquet.py`. `mtx.py` streams
+  centroid and area). pandas and scipy, the `pickle` extra's, are imported
+  only by `pickled.py`, `pandas_frame.py` and `conversion/cistopic.py`, and
+  pyarrow, the `spatial` extra's, only by `parquet.py`. `mtx.py` streams
   Matrix Market (two passes in, block writes out) for `import sparse`,
   `export sparse` and the `10x-mtx` and `parse` converters, through
   `textio.py`'s gzip-aware block I/O. `table.py` reads CSV as a stream, typing columns as
@@ -251,9 +251,10 @@ before changing anything that writes:
 - **Every backend in one test body.** `tests/conftest.py::new_store` is
   parametrised over `h5ad`, `zarr2` and `zarr3`.
 - **CLI tests read messages as plain words.** They run the app through a
-  module-level `CliRunner`, and each file's `_out(result)` strips ANSI codes
-  and collapses whitespace before matching: `FORCE_COLOR` brings the codes
-  back, and help text and stdout's trees wrap at Rich's width.
+  module-level `CliRunner`, and strip ANSI codes and collapse whitespace
+  before matching a message, most through an `_out(result)` helper:
+  `FORCE_COLOR` brings the codes back, and help text and stdout's trees
+  wrap at Rich's width.
 - **An oracle, not self-consistency.** anndata reads back what is written,
   scipy checks `recast`, scanpy, loompy and mudata check the conversions.
   `test_anndata_versions.py` builds environments with anndata 0.7.8 to 0.13,
@@ -338,7 +339,7 @@ request into `main`. It reports and never gates; the complexity guards gate.
 
 `main` is what is released, and most pull requests go to it. `dev` gathers
 larger work ahead of a release (0.17.8's reached `main` through
-`release/0.17.8`), and takes `main` back after each one.
+`release/0.17.8`), and is brought up to date by merging `main` into it.
 
 1. Branch `release/X.Y.Z`.
 2. Set the version in `pyproject.toml` and in the `pyadata-cli` entry of
@@ -353,9 +354,10 @@ larger work ahead of a release (0.17.8's reached `main` through
    approve the `pypi` deployment. Then, side by side, it calls
    `quay-on-tag.yml`, and creates the GitHub release from the changelog
    section, each wrapped paragraph joined into one line (a failed image
-   does not hold the release back). `quay-on-tag.yml` runs the steps of
-   `tests.yml`'s `container image` job word for word, so every pull request
-   has run them: one build of linux/amd64 and linux/arm64, with an SBOM and
+   does not hold the release back). Every step `quay-on-tag.yml` runs
+   before Quay's login is one of `tests.yml`'s `container image` job's,
+   word for word, so every pull request has run it: one build of
+   linux/amd64 and linux/arm64, with an SBOM and
    provenance, into a registry of the job's own, then
    `.github/scripts/smoke-image.sh` on each platform. Only then does it log
    in to Quay, with the `quay` environment's secrets on stdin, and copy
@@ -387,12 +389,14 @@ comment, and pass tags and inputs to scripts through `env:`.
 Dependabot proposes new pins monthly, for the actions, `uv.lock` and the
 image's base. Vulnerabilities are reported privately, as
 [SECURITY.md](https://github.com/cellgeni/adata-cli/blob/main/SECURITY.md)
-says. Two pins move by hand, and tests say when: the image's Debian
-packages (Debian drops a version once it publishes a fix, and the image
-build then fails naming the package; the Dockerfile says how to take the
-new one), and the `uv_build` range in `pyproject.toml`, which must hold the
-uv the workflows install and the image's base's uv, so each builds the
-package with its own backend (`tests/test_packaging.py`).
+says. Two pins move by hand. The image's Debian packages come from a
+dated snapshot of Debian's archive (`DEBIAN_SNAPSHOT`), pinned to their
+versions there, so a release's image can always be built again, but
+Debian's fixes arrive only when the snapshot and the versions move
+together, as the Dockerfile says. And the `uv_build` range in
+`pyproject.toml`, which must hold the uv the workflows install and the
+image's base's uv, so each builds the package with its own backend
+(`tests/test_packaging.py` says when it does not).
 
 `h5ad` as a command name (`main_deprecated`), `info` and `convert` with
 `recast`'s flags are deprecated and stay until 1.0.0.

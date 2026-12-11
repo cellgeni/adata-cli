@@ -23,13 +23,15 @@ keywords = [
     "single-cell",
     "cli",
 ]
-# The classifiers claim only what is checked. The Python versions are the
-# legs of tests.yml's unit suite. Linux and macOS are where the suite runs:
-# staging's locks, signals and renames are POSIX, and their Windows branches
-# are untested, so up to 0.17.13 "OS Independent" claimed too much. "Typing
-# :: Typed" and py.typed went too: nothing type-checks src/adata, and the
-# package is a command, not a library API. tests/test_packaging.py checks
-# the metadata of the wheel `uv build` makes.
+# The classifiers claim only what is tested. The Python versions are the
+# legs of tests.yml's unit suite. The systems are Linux, where CI runs, and
+# macOS, where the suite is developed: both POSIX, as staging's locks,
+# signals and renames need, while their Windows branches are untested, so
+# up to 0.17.13 "OS Independent" claimed too much. Every system a tests.yml
+# job runs on must be named here. "Typing :: Typed" and py.typed went too:
+# nothing type-checks src/adata, and the package is a command, not a
+# library API. tests/test_packaging.py checks the metadata of the wheel
+# `uv build` makes.
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
