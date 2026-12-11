@@ -1,18 +1,22 @@
-# Keep the build context to what `uv sync --locked` actually needs. In
-# particular .venv/ would otherwise ship a host-platform virtualenv into the
-# image, and .claude/worktrees/ holds full copies of this repo.
+# The build context is what `uv sync --locked` needs, and nothing else:
+# everything is left out but the files named below. Up to 0.17.13 this
+# listed what to leave out instead, so the tests, docs and benchmarks went
+# in, and so would any new folder (a local checkout's notes, a copy of a
+# large store). The `container image` job lists the context Docker sends and
+# fails if anything else is in it.
 #
-# Do NOT add README.md or LICENSE here: pyproject.toml references them via
-# `readme` and `license-files`, so the build fails without them.
-.venv/
-.git/
-.claude/
-.pytest_cache/
-__pycache__/
-*.py[cod]
-.coverage
-coverage.xml
-htmlcov/
-build/
-dist/
-*.egg-info/
+# pyproject.toml names README.md (`readme`) and LICENSE (`license-files`),
+# so the build fails without them. .python-version keeps the venv on the
+# Python the lock was made for.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!.python-version
+!src/
+
+# Never a host's bytecode or Finder litter, even inside src/.
+**/__pycache__/
+**/*.py[cod]
+**/.DS_Store

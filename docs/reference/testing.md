@@ -28,7 +28,7 @@ the names GitHub shows:
 | `anndata 0.8-0.13 compatibility` | `test_anndata_versions.py`: every anndata release from 0.7.8 to 0.13 (see below) |
 | `10x h5 against scanpy and PyTables` | `test_external_readers.py`: every converter checked by the reader people use for that format, not only 10x's (see the table below) |
 | `workflow lint` | [actionlint](https://github.com/rhysd/actionlint) and [zizmor](https://docs.zizmor.sh) over the workflows |
-| `container image` | Builds the Docker image and runs `.github/scripts/smoke-image.sh` against it |
+| `container image` | Builds the Docker image for linux/amd64 and linux/arm64 (under QEMU), with an SBOM and provenance; checks the build context and each platform's SBOM; runs `.github/scripts/smoke-image.sh` on each platform, and `test_image.py`'s conversions with each extra |
 
 The compatibility and external-reader jobs' names are older than what they
 check, and renaming a job renames the check a branch rule requires, so they
@@ -108,6 +108,8 @@ before PyPI has it.
 | `test_performance.py` | Complexity guards -- what an operation costs, not how long it takes (see below); its fixtures are in `perf_fixtures.py` |
 | `test_benchmark_harness.py` | That the benchmark's measurement is trustworthy, and that each run compares with the release before it |
 | `test_release_pipeline.py` | The workflows and the Dockerfile: which jobs publish in each kind of run, and in which environment; a release tag on `main`, one release at a time, a timeout on every job; release notes that read as the changelog does, and Latest only for the newest release; the benchmark started after a release and its results on a branch; which jobs hold a write token and what they run, pinned actions and base image, no untrusted value pasted into a script, each Python leg on its own Python; Dependabot's config and `SECURITY.md` |
+| `test_packaging.py` | What the package and its image claim, against what is built: the wheel and sdist `uv build` makes offline (no `py.typed`, classifiers naming only the systems and Pythons CI runs), every uv that builds the package inside the `uv_build` range, the image's Debian packages pinned, a build context of only what `uv sync` needs, and both image jobs building linux/amd64 and linux/arm64 with an SBOM and running each |
+| `test_image.py` | The built image converting with each extra (a pycisTopic pickle, Visium HD bins) on each platform, as the caller on a read-only root, read back by anndata. `integration`: the `container image` job runs it against the image it built (`ADATA_IMAGE`) |
 | `test_docs_are_accurate.py` | The docs against the code: every `adata ...` line in the README, the site and the `--help` examples uses real commands and options; each command has a section in the reference; links resolve; every page has its front matter; every test file is in this table |
 | `test_subset_oracle.py` | `subset` and `split` against anndata's `adata[obs, var]`, element by element: X, every layer layout, obsm and varm of any rank and as dataframes, obsp, varp, raw; on HDF5, Zarr v2 and Zarr v3 |
 | `test_block_layout.py` | Outputs keep their source's chunks and shards and are written a whole unit at a time, and still equal anndata's own subsetting, on HDF5, Zarr v2, Zarr v3 and anndata 0.13's sharded layout under zarr 3.1, at blocks small enough to cross every boundary |

@@ -616,15 +616,24 @@ def test_a_failed_tag_lookup_fails_the_job(tmp_path, workflow, job):
 
 def test_the_image_pushed_is_the_image_that_was_checked():
     """F143: the image is built once, run by the smoke script, and that image
-    is pushed. A second build after the check could differ from what ran."""
-    steps = _load("quay-on-tag.yml")["jobs"]["docker"]["steps"]
+    is pushed. A second build after the check could differ from what ran.
+    F242: the one build now makes both platforms and pushes them to the
+    job's own registry only; Quay gets a copy of that index, named by the
+    digest the smoke script ran, and the job checks that Quay holds it."""
+    job = _load("quay-on-tag.yml")["jobs"]["docker"]
+    steps = job["steps"]
     builds = [s for s in steps if s.get("uses", "").startswith("docker/build-push-action@")]
-    assert len(builds) == 1 and builds[0]["with"].get("load") is True
-    assert "push" not in builds[0]["with"]
+    assert len(builds) == 1 and builds[0]["with"]["tags"] == "${{ env.CANDIDATE }}"
+    assert job["env"]["CANDIDATE"].startswith("localhost:5000/")
     names = [s.get("name", "") for s in steps]
     smoke = next(i for i, s in enumerate(steps) if "smoke-image.sh" in s.get("run", ""))
-    push = next(i for i, s in enumerate(steps) if "docker push" in s.get("run", ""))
+    push = next(i for i, s in enumerate(steps) if "imagetools create" in s.get("run", ""))
     assert steps.index(builds[0]) < smoke < push, names
+    assert not any("docker push" in s.get("run", "") for s in steps), "nothing else is pushed"
+    for step in (steps[smoke], steps[push]):
+        assert step["env"]["DIGEST"] == f"${{{{ steps.{builds[0]['id']}.outputs.digest }}}}"
+        assert '"$CANDIDATE@$DIGEST"' in step["run"] or 'image="$CANDIDATE@$DIGEST"' in step["run"]
+    assert '"$pushed" != "$DIGEST"' in steps[push]["run"], "Quay is asked what it holds"
 
 
 def test_every_pull_request_and_release_builds_and_runs_the_image():

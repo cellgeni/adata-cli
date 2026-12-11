@@ -286,33 +286,166 @@ jobs:
   # The Docker image, built and run as quay-on-tag.yml will push it, but not
   # pushed. On a tag this workflow runs inside publish.yml, so an image that
   # does not build or run stops the release before PyPI has it.
+  #
+  # One build makes both platforms, arm64 under QEMU, with an SBOM and
+  # provenance, and pushes them to a registry of the job's own: the
+  # runner's Docker holds one platform at a time and drops attestations.
+  # Each platform is then pulled from it and run. Up to 0.17.13 the image
+  # was amd64 alone, with no SBOM, and neither extra was run.
   image:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     name: container image
 
     permissions:
       contents: read
+
+    services:
+      registry:
+        image: registry:3.1.4@sha256:638d463b27fba27db23aede408d3460dbf887a5062d5035d05cfeea5505df1e7
+        ports:
+          - 5000:5000
+
+    env:
+      PLATFORMS: linux/amd64,linux/arm64
+      CANDIDATE: localhost:5000/adata-cli:candidate
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # QEMU runs arm64's build steps, and its image, on this amd64 runner.
+      # Its binaries come from the image named here, pinned as the base is;
+      # no cache, which a release job must not restore.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
+
+      # network=host: the builder runs in a container of its own, and
+      # reaches the registry service only through the runner's network.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+
+      # Docker's own reading of .dockerignore: the context, copied whole
+      # into an empty image and written out here.
+      - name: The build context holds only what the image needs
+        run: |
+          printf 'FROM scratch\nCOPY . /\n' > "$RUNNER_TEMP/context.Dockerfile"
+          docker buildx build --file "$RUNNER_TEMP/context.Dockerfile" \
+            --output "type=local,dest=$RUNNER_TEMP/context" .
+          du -sh "$RUNNER_TEMP/context"
+          found=$(cd "$RUNNER_TEMP/context" && find . -mindepth 1 -maxdepth 1 \
+            | sed 's#^\./##' | LC_ALL=C sort | tr '\n' ' ')
+          expected=".python-version LICENSE README.md pyproject.toml src uv.lock "
+          if [ "$found" != "$expected" ]; then
+            echo "::error::the build context holds $found; expected $expected"
+            exit 1
+          fi
+          if find "$RUNNER_TEMP/context" -name __pycache__ | grep -q .; then
+            echo "::error::the build context holds compiled Python"
+            exit 1
+          fi
 
       - name: Build
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: Dockerfile
-          load: true
-          tags: adata-cli:candidate
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: ${{ env.CANDIDATE }}
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+          provenance: mode=max
 
-      - name: The image runs, as its own user and as the caller's
+      # The SBOM is syft's reading of each platform's image, so it also
+      # says what is installed: the package at this version, both extras,
+      # and each Debian package at the version the Dockerfile pins.
+      - name: Each platform's SBOM lists the package, the extras and the pinned Debian packages
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "$CANDIDATE@$DIGEST" \
+            --format '{{ json .SBOM }}' > "$RUNNER_TEMP/sbom.json"
+          python3 - <<'PY'
+          import json, os, re, sys, tomllib
+          sboms = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "sbom.json")))
+          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          dockerfile = open("Dockerfile").read().replace("\\\n", " ")
+          pinned = dict(
+              arg.split("=", 1)
+              for line in re.findall(r"apt-get install ([^&]*)", dockerfile)
+              for arg in line.split() if "=" in arg
+          )
+          wanted = {"pyadata-cli": version, "pandas": None, "scipy": None, "pyarrow": None, **pinned}
+          built = set(os.environ["PLATFORMS"].split(","))
+          if set(sboms) != built:
+              sys.exit(f"SBOMs for {sorted(sboms)}, but built {sorted(built)}")
+          for platform, sbom in sorted(sboms.items()):
+              found = {}
+              for package in sbom["SPDX"]["packages"]:
+                  found.setdefault(package["name"], set()).add(package.get("versionInfo"))
+              for name, want in wanted.items():
+                  if name not in found or (want and want not in found[name]):
+                      sys.exit(f"{platform}: the SBOM has {name} {sorted(found.get(name, []))}, not {want or 'any version'}")
+              print(f"{platform}: {len(sbom['SPDX']['packages'])} packages, all of {sorted(wanted)} as pinned")
+          PY
+
+      - name: The image runs on each platform, as its own user and as the caller's
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           version=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
-          bash .github/scripts/smoke-image.sh adata-cli:candidate "$version"
+          image="$CANDIDATE@$DIGEST"
+          for platform in ${PLATFORMS//,/ }; do
+            echo "::group::$platform"
+            export DOCKER_DEFAULT_PLATFORM=$platform
+            machine=$(docker run --rm "$image" uname -m)
+            case "$platform:$machine" in
+              linux/amd64:x86_64 | linux/arm64:aarch64) ;;
+              *) echo "::error::$platform ran as $machine"; exit 1 ;;
+            esac
+            bash .github/scripts/smoke-image.sh "$image" "$version"
+            docker run --rm --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp "$image" \
+              python -c "import pandas, scipy.sparse, pyarrow.parquet"
+            echo "::endgroup::"
+          done
+
+      # Each extra converting in the image, on each platform, with the
+      # suite's fixtures as input and anndata reading back the output.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "0.13.1"
+          enable-cache: false
+
+      - name: Install dependencies (frozen)
+        run: uv sync --extra dev --frozen
+
+      - name: Each extra converts in the image on each platform
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          ADATA_IMAGE="$CANDIDATE@$DIGEST" ADATA_IMAGE_PLATFORMS="$PLATFORMS" \
+            uv run pytest -v -W default tests/test_image.py -m integration \
+            --junitxml=image-results.xml
+
+      - name: Confirm the cases actually ran
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse("image-results.xml").getroot()
+          suite = root.find("testsuite") if root.tag == "testsuites" else root
+          ran = int(suite.get("tests", 0)) - int(suite.get("skipped", 0))
+          print(f"{ran} image cases ran")
+          if ran < 4:
+              sys.exit(f"expected both extras on both platforms, 4 cases; {ran} ran")
+          PY
 
   # Builds a store with each pinned anndata release and checks the CLI against
   # it. Split out because it assembles six environments with uv, which needs

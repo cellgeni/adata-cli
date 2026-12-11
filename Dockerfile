@@ -22,9 +22,22 @@ ENV UV_NO_DEV=1 \
 # curl, unzip and ca-certificates fetch duckdb below, and are left in place
 # rather than purged: pipeline scripts routinely reach for curl, and TLS
 # roots are worth having in any container that may touch the network.
+#
+# Each package is pinned to its version, as the base is to its digest, so a
+# rebuild installs what was tested. Up to 0.17.13 they took whatever Debian
+# served on the day. Debian keeps only the newest version of a package in a
+# suite, so once it publishes a fix for one of these, the build fails here
+# naming the package: take the new version from
+#   docker run --rm <the FROM image> sh -c 'apt-get update -qq && apt-cache policy <package>'
+# (amd64 and arm64 get the same versions). Their own dependencies are not
+# pinned, and come as Debian has them.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-         ca-certificates curl procps mawk unzip \
+         ca-certificates=20250419~deb12u2 \
+         curl=7.88.1-10+deb12u15 \
+         procps=2:4.0.2-3 \
+         mawk=1.3.4.20200120-3.1 \
+         unzip=6.0-28+deb12u1 \
     && rm -rf /var/lib/apt/lists/*
 
 # duckdb, for the filtering workflows in the docs: export obs to CSV, query it,
