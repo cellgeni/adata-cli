@@ -8,6 +8,120 @@ nav_order: 7
 Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 `v` prefix.
 
+## 0.17.13
+
+The third wave of fixes from the December 2026 audit
+([#149](https://github.com/cellgeni/adata-cli/issues/149)), on streaming.
+Reads are bounded by bytes, not by what a file claims: text is decoded
+value by value, so one long value no longer widens every row of its block,
+and text stored at a fixed width, Matrix Market lines and the names a
+converter holds whole are read within set limits. Converters write each
+chunk of a Zarr output once, a MuData conversion reads sparse matrices in
+blocks bounded in bytes, and text copied from Zarr to h5ad is compressed
+as anndata compresses it. The streaming transpose no longer slows with the
+square of its nonzeros, `split` into many groups no longer holds every
+cell for each group, and a numeric `in` list is matched in one pass. Three
+changes may need attention: a file whose text or headers claim more than
+those limits allow is refused, although the files anndata, loompy and Cell
+Ranger write are well inside them; text in an h5ad written from a
+compressed Zarr store is gzip-compressed, and `--compression` now applies
+to HDF5 text; and beside a Zarr output the transpose's scratch is now an
+uncompressed file, 16 bytes and the value an entry, where it was a
+compressed group inside the store. A Zarr output still gets no free-space
+check.
+
+### Changed
+
+- **Inputs that claim more than they hold are refused before anything is
+  written** ([#143](https://github.com/cellgeni/adata-cli/issues/143)). A
+  10x matrix's features, a `features.tsv` and a loom's gene attributes are
+  refused when they would take more than 64 MiB once read and also more
+  than 64 times what the file stores of them, which only a crafted file
+  does: 40 feature names stored 2,000,000 bytes wide, in a 90 KB file,
+  made `convert` take 491 MB. Text stored at a fixed width is refused when
+  one row of it, or one chunk, holds more than 64 MiB, and so is a loom
+  attribute in larger chunks. A Matrix Market line longer than 16 MiB is
+  refused by its number, as is a size line giving a negative size or more
+  entries than the file's bytes can hold, and `import sparse` refuses a
+  matrix with more rows than both its entries and every axis of the
+  store. Cell Ranger's `%metadata_json` comment is kept up to 64 KiB; a
+  longer one is left out, with a warning. anndata writes its text at a
+  variable width, which the fixed-width limits do not apply to, and the
+  fixed-width chunks Cell Ranger and loompy write hold under 1 MiB.
+
+### Fixed
+
+- **Text is read at the cost of its values, not of its longest one**
+  ([#143](https://github.com/cellgeni/adata-cli/issues/143)). Text was
+  decoded into a fixed-width array as wide as its block's longest value,
+  so one value of 100,000 characters made `export dataframe --chunk 2000`
+  take 802 MB. `export dataframe`, `subset`, `split` and `concat` now
+  decode text value by value, which takes 13 MB there, and text stored at
+  a fixed width is read as many rows at a time as 64 MiB holds. A query's
+  `in` list keeps its speed: text that fits that budget at its longest
+  value is still matched at a fixed width. A trailing NUL in Zarr text is
+  now kept, as anndata reads it.
+- **Converters write each chunk of a Zarr output once**
+  ([#144](https://github.com/cellgeni/adata-cli/issues/144)). Five
+  converters wrote blocks straight into chunks they did not line up with,
+  so each chunk was decoded and encoded again for every block that touched
+  it: `import dataframe` of 400,000 rows into Zarr v3 encoded the index 17
+  times over, `convert --dense` of a text matrix five times X (to h5ad too,
+  whose gzip chunks were larger than HDF5's chunk cache), a 1.2M-barcode MTX
+  folder's index four times, and Xenium's `obsm/spatial` 3.2 times. The obs
+  index of every format, the columns of `import dataframe`, Parse, Visium
+  and Xenium, MuData's arrays and `--dense` X are now written through
+  `RowWriter`, each chunk once. A new Zarr array keeps zarr's own chunks
+  unless they are larger than `RowWriter` holds, a table's columns share
+  128 MiB among them, as `split`'s outputs do, and a text matrix's dense X
+  takes chunks of 8 MiB of whole rows, where they held 64 MiB.
+- **A MuData conversion reads sparse matrices in blocks bounded in bytes**
+  ([#144](https://github.com/cellgeni/adata-cli/issues/144)). The export
+  read a sparse X 16,384 rows at a time whatever their entries: 1.3 GB at
+  once for a multiome X of 10,000 ATAC entries a cell, where `subset` reads
+  32 MiB. It reads 32 MiB of `data` and `indices` a block now, as `subset`
+  reads at least, and so does the import, which read a global sparse
+  matrix 16,384 rows or columns at a time.
+- **Text copied from Zarr to h5ad is compressed, as anndata compresses it**
+  ([#144](https://github.com/cellgeni/adata-cli/issues/144)). A compressed
+  Zarr array became gzip in an h5ad, except text, and `--compression` left
+  HDF5 text uncompressed whatever was asked. HDF5 keeps a 16-byte pointer
+  into the file's heap for each value, so the obs index of 200,000 barcodes
+  took 3.2 MB where anndata's `write_h5ad(compression="gzip")` takes 0.46,
+  and the store came out 32 to 44% larger than anndata's. Text now takes gzip
+  as the rest does, and `--compression` applies to it; text that was not
+  compressed stays so.
+- **The streaming transpose no longer slows with the square of its nonzeros**
+  ([#145](https://github.com/cellgeni/adata-cli/issues/145)). Each of its
+  buckets was three HDF5 datasets, grown by an append for every block of
+  the input that reached it, so at a fixed block size the appends grew as
+  the square of the nonzeros; the audit's 115,000 × 2.34M transpose took
+  46 minutes on the farm. Each bucket is now a fixed region of one scratch
+  file, written once a block, and the sorts behind it run in linear time.
+  At 20 million nonzeros the transpose takes 1.2 to 1.5 s at any block
+  size, where it took 2.4 s at a million entries a block and 27 s at
+  32,768. Imports that sort entries arriving out of order (an MTX file in
+  another order, loom, text, CellBender's raw counts, a MuData modality)
+  go through the same buckets. Beside a Zarr output the buckets are now a
+  file, `out.zarr.adata-scratch-*.h5`, as beside an HDF5 output,
+  uncompressed: 16 bytes and the value an entry.
+- **`split` into many groups no longer holds every cell for each group**
+  ([#145](https://github.com/cellgeni/adata-cli/issues/145)). Each output
+  of a sparse matrix kept a count for every row it would write until the
+  end, so `split --axis var` of a CSR X held 8 bytes a cell for each group,
+  and HDF5 kept the text each open output was given (obs's names) in a
+  metadata cache of up to 32 MB a file. Pointers are now written as the
+  blocks arrive, and each output's metadata cache is held to 64 KB. A split
+  of 300,000 cells into 120 groups by var added 50 to 110 MB to one into 2,
+  where it added 743 MB, and a split of the benchmark's ci tier into 100
+  groups took 4.2 s and 219 MB where it took 5.4 s and 567 MB.
+- **A numeric `in` list is matched in one pass**
+  ([#145](https://github.com/cellgeni/adata-cli/issues/145)). `x in (...)`
+  compared the whole column with each value of the list in turn: 10,000
+  values over 2 million rows took 3.2 s. The list is now parsed once and
+  matched with `np.isin` in 0.01 s, each value at the column's dtype as
+  before.
+
 ## 0.17.12
 
 The second wave of fixes from the December 2026 audit
