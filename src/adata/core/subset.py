@@ -6,7 +6,7 @@ import heapq
 import os
 from collections import Counter
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional, Set, Tuple, List, Dict, Any, Iterator, Sequence
 
@@ -290,7 +290,8 @@ def prune_colors(uns: Any, pruned: Pruned) -> None:
         if key not in uns or not is_dataset(uns[key]):
             continue
         current = uns[key]
-        if current.ndim == 0:
+        scalar = current.ndim == 0
+        if scalar:
             values = np.asarray(current[()])[None]
         elif current.shape[0] != n:
             del uns[key]
@@ -305,6 +306,10 @@ def prune_colors(uns: Any, pruned: Pruned) -> None:
         del uns[key]
         ds = create_dataset(uns, key, data=values, **fit_chunks(kw, values.shape, backend=backend))
         copy_attrs(attrs, ds.attrs, target_backend=backend)
+        if scalar:
+            # A scalar's encoding (`string`) does not fit the one-element
+            # array: anndata read it back from Zarr as the text "['red']".
+            spec.set_encoding(ds, spec.STRING_ARRAY if is_string_dtype(values.dtype) else spec.ARRAY)
 
 
 def subset_axis_group(
@@ -1134,8 +1139,11 @@ def plan_subset(src: Any, obs_idx=None, var_idx=None, *, var_keep=None, raw_var_
 
 def write_subset(src: Any, dst: Any, plan: SubsetPlan, *, chunk_rows: int, console: Console,
                  frame_writer=None, color_writer=None) -> None:
-    """Write a validated subset within the caller's single staged transaction."""
-    copy_attrs(src.attrs, dst.attrs, target_backend=_target_backend(dst))
+    """Write a validated subset within the caller's single staged transaction.
+
+    The store's own attributes are the caller's: `subset` writes none of
+    the source's, as `split` does not, and a merge keeps them all.
+    """
     _write_targets(src, [Target(dst, plan.obs_idx, plan.var_idx, plan.var_keep, plan.raw_var_idx)],
                    chunk_rows=chunk_rows, console=console, frame_writer=frame_writer, color_writer=color_writer)
 
@@ -1582,6 +1590,9 @@ def subset_h5ad(
                         f"store's {axis} index. Nothing was written."
                     )
 
+            # A store subset cannot narrow is refused before the space check,
+            # as it was before planning moved here.
+            plan = plan_subset(src, obs_idx, var_idx)
             check_free_space(
                 dst_path,
                 lambda: estimated_size(file, src, [(obs_idx, var_idx)]),
@@ -1590,11 +1601,8 @@ def subset_h5ad(
 
             # raw/ has its own var axis, so it is matched by name rather than
             # by reusing these indices.
-            var_keep: Optional[Set[str]] = None
             if var_idx is not None and "var" in src:
-                var_keep = set(read_names(src, "var", var_idx))
-
-            plan = plan_subset(src, obs_idx, var_idx, var_keep=var_keep)
+                plan = replace(plan, var_keep=set(read_names(src, "var", var_idx)))
 
             status.stop()
 

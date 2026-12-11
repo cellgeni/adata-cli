@@ -661,3 +661,22 @@ class TestSubsetH5ad:
             assert tuple(f["varm"]["pca"].attrs["shape"]) == (2, 2)
             assert tuple(f["obsp"]["connectivities"].attrs["shape"]) == (2, 2)
             assert tuple(f["varp"]["correlations"].attrs["shape"]) == (2, 2)
+
+
+def test_subset_writes_none_of_the_sources_own_root_attributes(new_store, temp_dir):
+    """Planning that inner merges share made `subset` copy the source's root
+    attributes, which neither it (up to 0.17) nor `split` writes; a merge
+    keeps them itself."""
+    from adata.elements import write as ew
+    from adata.storage import open_store
+
+    source, opening = new_store("source")
+    with opening() as root:
+        ew.write_dataframe_header(root, "obs", ["a", "b", "c"], [])
+        ew.write_dataframe_header(root, "var", ["g"], [])
+        ew.write_dense(root, "X", np.ones((3, 1), dtype=np.float32), replace=True)
+        root.attrs["custom"] = "kept"
+    output = temp_dir / ("out.zarr" if source.is_dir() else "out.h5ad")
+    subset_h5ad(source, output, None, None, obs_indices=np.array([0, 2]), console=Console(quiet=True))
+    with open_store(output, "r") as store:
+        assert dict(store.root.attrs) == {"encoding-type": "anndata", "encoding-version": "0.1.0"}

@@ -214,6 +214,8 @@ before changing anything that writes:
   joins supply `core/inner.FrameSubset` to stream frame values and keep
   selected positions in named scratch; never call the staged subset command
   inside another writer or gather a selected dataframe column whole.
+  `check_frames` measures every frame's widest text value before the output
+  exists, refusing one over `TEXT_BYTES`; text blocks are cut to that width.
 - **Memory is set by `--chunk`.** Loading a whole matrix or column is a
   regression unless it is behind an explicit `--in-memory`. `--chunk` is
   defined once in `cli.py` (`_chunk_option`, with `min=1`); reuse it.

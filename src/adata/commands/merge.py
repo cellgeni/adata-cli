@@ -14,13 +14,13 @@ from adata.core.keys import SORT_BYTES, DuplicateKey, left_mapping, record_spool
 from adata.core.merge import COLUMN_BYTES, column_spool
 from adata.core.set_index import copy_for_index
 from adata.core.inner import FrameSubset, check_frames, disk_rows, inner_mapping, matched_rows, raw_selection
-from adata.core.subset import plan_subset, write_subset
+from adata.core.subset import check_subsettable, plan_subset, write_subset
 from adata.elements import spec
 from adata.elements.write import set_column_order
 from adata.formats.merge import feed_columns, scan_merge
 from adata.formats.table import create_columns
 from adata.formats.validate import _is_mudata, check_layout, check_target
-from adata.storage import detect_backend, is_group, open_store
+from adata.storage import copy_attrs, detect_backend, is_group, is_zarr_group, open_store
 from adata.util.markup import literal
 from adata.util.path import output_target
 from adata.util.staging import check_free_space, disk_size, scratch_file, staged_outputs
@@ -56,10 +56,14 @@ def merge_dataframe(file: Path, frame: str, input_file: Path, output: Optional[P
         check_free_space(target, lambda: 3 * disk_size(file) + 4 * disk_size(input_file), check=space_check)
         with open_store(file, "r") as source, ExitStack() as scratch:
             check_layout(source.root, frame)
+            widths = None
             if how == "inner":
                 if _is_mudata(source.root) or str(spec.encoding_type(source.root)).lower() == "mudata":
                     raise ValueError("--how inner does not support MuData axes.")
-                check_frames(source.root, portable=detect_backend(target) == "zarr")
+                # Every refusal the store alone decides comes before the
+                # table is scanned, sorted and joined.
+                check_subsettable(source.root)
+                widths = check_frames(source.root, frame, portable=detect_backend(target) == "zarr", chunk=chunk)
             plan = None
 
             def validate(incoming, table_keys):
@@ -86,7 +90,8 @@ def merge_dataframe(file: Path, frame: str, input_file: Path, output: Optional[P
                 selection = scratch.enter_context(disk_rows(matched_rows(mapping), target))
                 raw = None
                 if frame == "var" and "raw" in source.root and is_group(source.root["raw"]) and "var" in source.root["raw"]:
-                    raw = scratch.enter_context(raw_selection(source.root, selection, target, chunk=chunk))
+                    raw = scratch.enter_context(raw_selection(source.root, selection, target, chunk=chunk,
+                                                              console=console))
                 subset = plan_subset(source.root, selection if frame == "obs" else None,
                                      selection if frame == "var" else None, raw_var_idx=raw)
                 values_mapping = scratch.enter_context(inner_mapping(mapping, target))
@@ -109,7 +114,10 @@ def merge_dataframe(file: Path, frame: str, input_file: Path, output: Optional[P
                 if subset is None:
                     copy_for_index(source.root, destination.root, (frame,))
                 else:
-                    writer = FrameSubset(scratch, target, chunk)
+                    # Keep the store's own attributes, as a left merge does.
+                    copy_attrs(source.root.attrs, destination.root.attrs,
+                               target_backend="zarr" if is_zarr_group(destination.root) else "hdf5")
+                    writer = FrameSubset(scratch, target, chunk, widths)
                     write_subset(source.root, destination.root, subset, chunk_rows=chunk, console=console,
                                  frame_writer=writer.frame, color_writer=writer.colors)
                 result = destination.root[frame]

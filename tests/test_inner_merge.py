@@ -7,11 +7,14 @@ import pandas as pd
 import pytest
 from scipy import sparse
 
+from adata.cli import app
 from adata.commands import merge as command
+from adata.core import inner
+from adata.core.frame import TEXT_BYTES
 from adata.elements import spec, write as ew
 from adata.storage import open_store
 from tests.perf_counters import count_io
-from tests.test_merge_dataframe import QUIET, _invoke, _out, _read, _source
+from tests.test_merge_dataframe import QUIET, _invoke, _out, _read, _source, runner
 
 
 def _dense(matrix):
@@ -36,6 +39,13 @@ def test_inner_merges_match_pandas_and_subset_all_aligned_elements(new_store, tm
         ew.write_string_array(root["uns"], "kind_colors", ["red", "blue", "black"])
         ew.write_dense(root["obsp"], "neighbors", np.arange(16).reshape(4, 4))
         ew.write_dense(root["varp"], "neighbors", np.arange(9).reshape(3, 3))
+        # Arrays beside the dataframes in obsm and varm, dense and CSR.
+        for mapping, n in (("obsm", 4), ("varm", 3)):
+            values = np.arange(n * 2, dtype=np.float64).reshape(n, 2) + 1
+            ew.write_dense(root[mapping], "dense", values)
+            matrix = sparse.csr_matrix(np.where(values % 3 == 0, values, 0))
+            ew.write_sparse(root[mapping], "csr", matrix.data, matrix.indices, matrix.indptr,
+                            shape=matrix.shape, enc_type=spec.CSR_MATRIX)
         if layout != "dense":
             for path in ("X", "layers/counts", "raw/X", "obsp/neighbors", "varp/neighbors"):
                 parent_name, _, name = path.rpartition("/")
@@ -67,7 +77,12 @@ def test_inner_merges_match_pandas_and_subset_all_aligned_elements(new_store, tm
     other = "var" if axis == "obs" else "obs"
     pd.testing.assert_frame_equal(getattr(got, other), getattr(expected, other))
     for mapping in ("obsm", "varm"):
+        assert set(getattr(got, mapping)) == set(getattr(expected, mapping)) == {"table", "dense", "csr"}
         pd.testing.assert_frame_equal(getattr(got, mapping)["table"], getattr(expected, mapping)["table"])
+        for key in ("dense", "csr"):
+            left, right = getattr(got, mapping)[key], getattr(expected, mapping)[key]
+            np.testing.assert_array_equal(_dense(left), _dense(right))
+            assert sparse.issparse(left) == (key == "csr")
     for left, right in ((got.X, expected.X), (got.layers["counts"], expected.layers["counts"]),
                         (got.obsp["neighbors"], expected.obsp["neighbors"]),
                         (got.varp["neighbors"], expected.varp["neighbors"])):
@@ -121,8 +136,16 @@ def test_inner_refusals_leave_an_existing_output_untouched(new_store, tmp_path, 
         f.create_dataset("sentinel", data=[19])
     before = output.read_bytes()
     monkeypatch.setattr(command, "write_subset", lambda *a, **k: pytest.fail("wrote before validating the inner selection"))
+    if problem in ("mudata", "bad_matrix", "bad_chunks"):
+        # What the store alone decides is refused before the table is read:
+        # an unsupported obsm entry was refused only after the scan, sort
+        # and join, and a duplicate key in the table was reported instead.
+        monkeypatch.setattr(command, "scan_merge", lambda *a, **k: pytest.fail("scanned the table before a store refusal"))
+        table.write_text("id,value\na,1\na,2\n")
     result = _invoke(source, table, output, "--how", "inner")
     assert result.exit_code == 1 and "Error:" in _out(result)
+    if problem == "bad_matrix":
+        assert "Cannot subset obsm/unsupported" in _out(result)
     assert output.read_bytes() == before and not list(tmp_path.glob("*.adata-*"))
 
 
@@ -198,6 +221,9 @@ def test_inner_var_can_leave_raw_with_no_matching_variables(new_store, tmp_path)
     output = tmp_path / "out.h5ad"
     result = _invoke(source, table, output, "--how", "inner", frame="var")
     assert result.exit_code == 0, _out(result)
+    # What `subset` reports for raw/var, which the inner join left unsaid.
+    assert "Selected 0 raw/var (of 5)" in _out(result)
+    assert "Warning: 1 var names not found in raw/var" in _out(result)
     got = _read(output)
     assert got.shape == (4, 1) and got.raw.shape == (4, 0)
     assert got.raw.varm["table"].shape == (0, 1)
@@ -229,3 +255,147 @@ def test_many_categorical_columns_do_not_keep_one_open_mapping_each(new_store, t
             writer.frame(frame, out.root.create_group("obs"), np.array([0]), prune=True)
             assert len(mappings) == 24 and all(array._mmap.closed for array in mappings)
     assert not list(tmp_path.glob("*.adata-*"))
+
+
+def test_a_var_join_reports_the_raw_rows_it_keeps(new_store, tmp_path):
+    source, _ = _source(new_store)
+    table = tmp_path / "meta.csv"
+    table.write_text("id,value\na,1\nx,2\n")
+    result = _invoke(source, table, tmp_path / "out.h5ad", "--how", "inner", frame="var")
+    assert result.exit_code == 0, _out(result)
+    assert "Selected 2 raw/var (of 5)" in _out(result) and "not found in raw/var" not in _out(result)
+
+
+def _text_store(new_store, values):
+    source, opening = new_store("text")
+    n = len(values)
+    with opening() as root:
+        frame = ew.write_dataframe_header(root, "obs", [f"c{i}" for i in range(n)], ["note"])
+        ew.write_string_array(frame, "note", values)
+        ew.write_dataframe_header(root, "var", ["g"], [])
+        ew.write_dense(root, "X", np.arange(n, dtype=np.float32).reshape(n, 1), replace=True)
+    return source
+
+
+def _inner(source, table, output):
+    # No --chunk: the default 4,096 rows is what a long column overran.
+    return runner.invoke(app, ["import", "dataframe", str(source), "obs", str(table),
+                               "-o", str(output), "--merge", "--how", "inner"])
+
+
+@pytest.mark.parametrize("case", ["long_column", "value_at_the_allowance"])
+def test_long_text_is_read_in_shorter_blocks_not_refused(new_store, tmp_path, case):
+    """A 4,096-row block of 600-character values took more than the 8 MB
+    text allowance, and the inner merge refused it part way through the
+    write ("reduce --chunk"); one value of about 2 MB was refused at any
+    --chunk. Left merges and subset copied both."""
+    if case == "long_column":
+        values = [f"{i:04d}" + "x" * 600 for i in range(4000)]
+    else:
+        values = ["y" * ((TEXT_BYTES - inner.VALUE_BYTES) // 4), "a", "b", "c"]
+    source = _text_store(new_store, values)
+    table = tmp_path / "meta.csv"
+    table.write_text("id,value\n" + "".join(f"c{i},{i}\n" for i in range(0, len(values), 2)))
+    output = tmp_path / ("out.zarr" if source.is_dir() else "out.h5ad")
+    result = _inner(source, table, output)
+    assert result.exit_code == 0, _out(result)
+    original = _read(source)
+    expected = original[original.obs_names.isin([f"c{i}" for i in range(0, len(values), 2)])].copy()
+    got = _read(output)
+    pd.testing.assert_series_equal(got.obs["note"], expected.obs["note"])
+    np.testing.assert_array_equal(got.X, expected.X)
+    assert got.obs["value"].tolist() == list(range(0, len(values), 2))
+
+
+def test_a_text_value_over_the_allowance_is_refused_before_the_output_exists(new_store, tmp_path, monkeypatch):
+    source = _text_store(new_store, ["y" * ((TEXT_BYTES - inner.VALUE_BYTES) // 4 + 1), "a", "b", "c"])
+    table = tmp_path / "meta.csv"
+    table.write_text("id,value\nc0,1\n")
+    output = tmp_path / "out.h5ad"
+    with h5py.File(output, "w") as f:
+        f.create_dataset("sentinel", data=[19])
+    before = output.read_bytes()
+    monkeypatch.setattr(command, "scan_merge", lambda *a, **k: pytest.fail("scanned the table before refusing the store"))
+    result = _inner(source, table, output)
+    assert result.exit_code == 1
+    assert "obs/note" in _out(result) and f"more than the {TEXT_BYTES:,} bytes" in _out(result)
+    assert output.read_bytes() == before and not list(tmp_path.glob("*.adata-*"))
+
+
+def test_a_scalar_color_becomes_a_one_color_array_anndata_reads(new_store, tmp_path):
+    """The one-element array kept the scalar's `string` encoding, and
+    anndata read it back from Zarr as the text "['red']"."""
+    source, opening = _source(new_store)
+    with opening() as root:
+        ew.write_categorical(root["obs"], "kind", np.array([0, 1, 0, 1], dtype=np.int8), ["p", "q"])
+        ew.set_column_order(root["obs"], ["retained", "kind"])
+        ew.write_scalar(root["uns"], "kind_colors", "red")
+    table = tmp_path / "meta.csv"
+    table.write_text("id,value\na,1\n")
+    output = tmp_path / ("out.zarr" if source.is_dir() else "out.h5ad")
+    result = _invoke(source, table, output, "--how", "inner")
+    assert result.exit_code == 0, _out(result)
+    original = _read(source)
+    expected = original[original.obs_names.isin(["a"])].copy()
+    got = _read(output)
+    assert not isinstance(got.uns["kind_colors"], str)
+    np.testing.assert_array_equal(np.asarray(got.uns["kind_colors"]), np.asarray(expected.uns["kind_colors"]))
+    assert list(got.uns["kind_colors"]) == ["red"]
+    with open_store(output, "r") as store:
+        assert spec.encoding_type(store.root["uns/kind_colors"]) == spec.STRING_ARRAY
+
+
+def test_a_column_an_inner_join_cannot_narrow_is_named(new_store, tmp_path):
+    """The refusal spoke of a "new index", from set_index's checks, and
+    named neither the frame nor the column."""
+    source, opening = _source(new_store)
+    with opening() as root:
+        ew.write_dense(root["varm/table"], "bad[x]", np.arange(2, dtype=np.int32))
+        ew.set_column_order(root["varm/table"], ["retained", "bad[x]"])
+    table = tmp_path / "meta.csv"
+    table.write_text("id,value\na,1\n")
+    output = tmp_path / "out.h5ad"
+    result = _invoke(source, table, output, "--how", "inner", frame="var")
+    assert result.exit_code == 1
+    assert ("--how inner cannot subset varm/table/bad[x]: it does not hold one value "
+            "for each of the frame's 3 rows. Nothing was written.") in _out(result)
+    assert not output.exists() and not list(tmp_path.glob("*.adata-*"))
+    # An obs join copies varm whole, so it has no rows to line up there.
+    result = _invoke(source, table, output, "--how", "inner")
+    assert result.exit_code == 0, _out(result)
+    with open_store(output, "r") as store:
+        np.testing.assert_array_equal(store.root["varm/table/bad[x]"][...], np.arange(2))
+
+
+def test_a_var_join_on_a_column_keeps_raw_rows_by_the_kept_names(new_store, tmp_path):
+    source, opening = _source(new_store)
+    with opening() as root:
+        ew.write_string_array(root["var"], "gene_id", ["G1", "G2", "G3"])
+        ew.set_column_order(root["var"], ["retained", "gene_id"])
+    table = tmp_path / "meta.csv"
+    table.write_text("gene_id,value\nG3,6\nG2,5\nG9,1\n")
+    output = tmp_path / ("out.zarr" if source.is_dir() else "out.h5ad")
+    result = _invoke(source, table, output, "--how", "inner", "--on", "gene_id", frame="var")
+    assert result.exit_code == 0, _out(result)
+    original = _read(source)
+    expected = original[:, original.var["gene_id"].isin(["G2", "G3"])].copy()
+    raw = original.raw.to_adata()
+    raw = raw[:, raw.var_names.isin(expected.var_names)].copy()
+    got = _read(output)
+    assert got.var_names.tolist() == ["a", "x"] and got.var["value"].tolist() == [5, 6]
+    pd.testing.assert_frame_equal(got.var.drop(columns="value"), expected.var)
+    np.testing.assert_array_equal(got.X, expected.X)
+    assert got.raw.var_names.tolist() == raw.var_names.tolist() == ["a", "x"]
+    np.testing.assert_array_equal(_dense(got.raw.X), _dense(raw.X))
+
+
+def test_an_inner_join_refuses_a_clashing_column_by_default(new_store, tmp_path, monkeypatch):
+    source, _ = _source(new_store)
+    table = tmp_path / "meta.csv"
+    table.write_text("id,retained\na,1\n")
+    output = tmp_path / "out.h5ad"
+    monkeypatch.setattr(command, "write_subset", lambda *a, **k: pytest.fail("wrote despite a clash"))
+    result = _invoke(source, table, output, "--how", "inner")
+    assert result.exit_code == 1
+    assert "Incoming column 'retained' clashes with 'retained'; use --suffix or --replace" in _out(result)
+    assert not output.exists() and not list(tmp_path.glob("*.adata-*"))

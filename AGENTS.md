@@ -288,14 +288,16 @@ These are easy to break without any test noticing straight away:
   shard, and to part of a chunk Zarr keeps no cache, so writing a `--chunk`
   block at a time straight into the array costs a unit per block.
   `_growable_like` returns one for a sparse matrix's `data` and `indices`.
+  A converter creates an array it fills a block at a time with
+  `formats/table.create_rows` (zarr's own chunks, cut to what `RowWriter`
+  holds), and gives it text in the array's own dtype (`as_stored`).
 - **Keep an inner merge inside one staged transaction.** `core/subset`
   exposes `plan_subset` and `write_subset` for already-open roots. Inner
   joins supply `core/inner.FrameSubset` to stream frame values and keep
   selected positions in named scratch; never call the staged subset command
   inside another writer or gather a selected dataframe column whole.
-  A converter creates an array it fills a block at a time with
-  `formats/table.create_rows` (zarr's own chunks, cut to what `RowWriter`
-  holds), and gives it text in the array's own dtype (`as_stored`).
+  `check_frames` measures every frame's widest text value before the output
+  exists, refusing one over `TEXT_BYTES`; text blocks are cut to that width.
 
 - **CPU work goes through `util/workers`.** Configure one run per command;
   workers never read or write HDF5. `ordered_map` requires a conservative

@@ -845,7 +845,9 @@ empty-selection refusal. Nested dataframes and MuData axes support left
 merges only.
 
 Inner selections and categorical positions use disk scratch; dataframe
-values are copied in bounded blocks. Matrix subsetting retains the existing
+values are copied in bounded blocks, text in blocks cut to its widest value.
+A text value too large to read within the allowance is refused before
+anything is written. Matrix subsetting retains the existing
 axis-pointer and index-remapping arrays described under `subset`.
 
 ```bash
