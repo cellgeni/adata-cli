@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -60,7 +61,18 @@ def _evaluate(expression, results, github, inputs, outputs):
         lambda m: repr(outputs.get(m[1], {}).get(m[2], "")),
         py,
     )
-    py = re.sub(r"\bgithub\.(\w+)", lambda m: repr(github[m[1]]), py)
+
+    def lookup(path):
+        # As on GitHub, a property of something absent is null, not an error:
+        # `github.event.pull_request.head.repo.fork` on a push. A context
+        # this stand-in does not model is an error, so a misspelt one is too.
+        first, *rest = path.split(".")
+        value = github[first]
+        for key in rest:
+            value = value.get(key) if isinstance(value, dict) else None
+        return value
+
+    py = re.sub(r"\bgithub\.([\w.]+)", lambda m: repr(lookup(m[1])), py)
     py = re.sub(r"\binputs\.(\w+)", lambda m: repr(inputs.get(m[1])), py)
     py = py.replace("&&", " and ").replace("||", " or ")
     py = re.sub(r"!(?!=)", " not ", py)
@@ -71,15 +83,19 @@ def _evaluate(expression, results, github, inputs, outputs):
     return value and (succeeded or not implicit)
 
 
-def _run(workflow, event, ref, inputs=None, failing=(), outputs=None):
+def _run(workflow, event, ref, inputs=None, failing=(), outputs=None, *,
+         actor="maintainer", payload=None):
     """Each job's result in one run, given which jobs fail if they run and
-    what the jobs that ran put out."""
+    what the jobs that ran put out. `actor` is who started the run, and
+    `payload` the event's (`github.event`)."""
     jobs = workflow["jobs"]
     github = {
         "event_name": event,
         "ref": ref,
         "ref_type": "tag" if ref.startswith("refs/tags/") else "branch",
         "ref_name": ref.rsplit("/", 1)[-1],
+        "actor": actor,
+        "event": payload or {},
     }
     results = {}
 
@@ -496,8 +512,24 @@ def test_every_job_that_publishes_runs_in_an_environment():
     for (name, job_name), job in jobs.items():
         if "uses" in job:
             continue  # its called workflow's jobs are checked here
-        if (job.get("permissions") or {}).get("id-token") == "write":
-            assert job.get("environment") in {"pypi", "testpypi"}, f"{name}: {job_name}"
+        oidc = (job.get("permissions") or {}).get("id-token") == "write"
+        if oidc and job.get("environment") not in {"pypi", "testpypi"}:
+            # F238: Codecov takes an OIDC token too. A job that holds one
+            # outside the publishing environments runs in no run that
+            # publish.yml starts (a tag pushed, or a dispatch from a tag or
+            # a branch), and runs Codecov's action and no script.
+            assert name != "publish.yml", job_name
+            for event, ref in [("push", TAG), ("workflow_dispatch", TAG),
+                               ("workflow_dispatch", "refs/heads/main"),
+                               ("workflow_dispatch", "refs/heads/release/0.17.5")]:
+                assert _run(_load(name), event, ref)[job_name] == "skipped", (
+                    f"{name}: {job_name} runs inside publish.yml ({event} {ref})"
+                )
+            steps = job["steps"]
+            assert not any("run" in step for step in steps), f"{name}: {job_name}"
+            assert {step["uses"].split("@")[0] for step in steps} <= {
+                "actions/checkout", "actions/download-artifact", "codecov/codecov-action",
+            }, f"{name}: {job_name}"
         if "secrets.QUAY_" in str(job):
             assert job.get("environment") == "quay", f"{name}: {job_name}"
 
@@ -939,3 +971,501 @@ def test_a_vulnerability_has_a_private_way_to_be_reported():
     )[1]
     assert f"{repository}/security/advisories/new" in policy
     assert f"{repository}/issues" not in policy
+
+
+# ---------------------------------------------------------------------------
+# Every test runs somewhere, and a silent failure fails (B12, #146)
+
+SCRIPTS = ROOT / ".github" / "scripts"
+PR = "refs/pull/1/merge"
+#: A pull request from a branch of this repository, as GitHub's event has it.
+SAME_REPO = {"pull_request": {"head": {"repo": {"fork": False}}}}
+
+
+def _script_module(name):
+    """A script in .github/scripts, imported as the job runs it."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _names(job):
+    """The names GitHub shows for a job, one per leg of its matrix."""
+    name = job["name"]
+    if "${{ matrix.python-version }}" not in name:
+        return [name]
+    return [
+        name.replace("${{ matrix.python-version }}", version)
+        for version in job["strategy"]["matrix"]["python-version"]
+    ]
+
+
+def _runs(job):
+    return "\n".join(step.get("run", "") for step in job.get("steps", []))
+
+
+def _pytest_files(job):
+    """The test files a job's pytest commands name."""
+    return set(re.findall(r"\b(tests/test_\w+\.py)\b", _runs(job)))
+
+
+def _check_ran_args(job):
+    """The arguments of a job's check_ran.py command, as the shell splits them."""
+    import shlex
+
+    commands = [step["run"] for step in job["steps"] if "check_ran.py" in step.get("run", "")]
+    assert commands, f"{job['name']} does not check what ran with check_ran.py"
+    args = shlex.split(commands[0].replace("\\\n", " "))
+    return args[args.index(".github/scripts/check_ran.py") + 1:]
+
+
+def _option(args, name):
+    return [args[i + 1] for i, arg in enumerate(args) if arg == name]
+
+
+def test_no_action_runs_on_a_retired_node():
+    """F232: every Node-based action was pinned to a node20 major, which
+    GitHub is retiring, and nothing would have said so before the runners
+    dropped node20 and every job, the release's included, failed to start.
+    The version comment cannot tell which runtime a commit runs on, so the
+    `workflow lint` job reads each pinned action's action.yml from GitHub,
+    following composite actions into the actions they use. Here its
+    verdicts are checked against action.yml files as checkout v4.2.2 (node20),
+    codecov v7.1.1 (composite, using github-script on node24) and the
+    publish-unit-test-result action (docker) ship them."""
+    runtimes = _script_module("check_action_runtimes")
+
+    # It reads every action the workflows pin, no more and no fewer.
+    pinned = {
+        action
+        for name in _workflows()
+        for action, _ in USES.findall((WORKFLOWS / name).read_text())
+        if not action.startswith("./")
+    }
+    assert {
+        spec for name in _workflows()
+        for spec in runtimes.actions_in((WORKFLOWS / name).read_text())
+    } == pinned
+
+    files = {
+        ("actions/checkout", "", "v4"): "runs:\n  using: node20\n  main: dist/index.js\n",
+        ("actions/checkout", "", "v7"): "runs:\n  using: 'node24'\n  main: dist/index.js\n",
+        ("codecov/codecov-action", "", "v7"): (
+            "runs:\n  using: \"composite\"\n  steps:\n"
+            "    - uses: actions/github-script@v8 # v8.0.0\n"
+            "    - uses: ./local/generated\n"
+            "    - uses: docker://alpine:3\n"
+        ),
+        ("codecov/codecov-action", "", "v4"): (
+            "runs:\n  using: composite\n  steps:\n    - uses: actions/github-script@v6\n"
+        ),
+        ("actions/github-script", "", "v8"): "runs:\n  using: node24\n",
+        ("actions/github-script", "", "v6"): "runs:\n  using: node16\n",
+        ("enricomi/publish", "composite", "v2"): "runs:\n  using: 'docker'\n  image: x\n",
+        ("some/action", "", "v1"): "runs:\n  using: node26\n",
+    }
+
+    def fetch(repo, path, ref):
+        return files.get((repo, path, ref))
+
+    def verdict(*specs):
+        return runtimes.check(specs, fetch)[1]
+
+    assert verdict(
+        "actions/checkout@v7", "codecov/codecov-action@v7",
+        "enricomi/publish/composite@v2", "some/action@v1",
+    ) == []
+    assert "node20" in " ".join(verdict("actions/checkout@v4"))
+    # A retired runtime two levels down, named after what brought it in.
+    (problem,) = verdict("codecov/codecov-action@v4")
+    assert "actions/github-script@v6" in problem and "node16" in problem
+    assert "codecov/codecov-action@v4" in problem
+    assert verdict("missing/action@v1"), "an action.yml it cannot read must fail it"
+    assert runtimes.check(
+        ["enricomi/publish/composite@v2"], lambda *a: "runs:\n  using: node\n"
+    )[1], "a runtime it does not know must fail it"
+
+    # The lint job runs it, with a token for GitHub's API, on every pull
+    # request and push to main.
+    tests = _load("tests.yml")
+    steps = [
+        s for s in tests["jobs"]["workflows"]["steps"]
+        if "check_action_runtimes.py" in s.get("run", "")
+    ]
+    assert steps, "the lint job reads no action's runtime"
+    assert steps[0]["env"]["GH_TOKEN"] == "${{ github.token }}"
+    for event, ref in (("pull_request", PR), ("push", "refs/heads/main")):
+        assert _run(tests, event, ref)["workflows"] == "success"
+
+
+def test_the_suite_runs_on_python_3_14_and_every_python_classified():
+    """F233: CI ran Python 3.12 and 3.13 only, while the pickle reader
+    overrides the opcodes of pure-Python `pickle._Unpickler` and reads its
+    private stacks, which 3.14 could change with no job to notice. The unit
+    suite and the cost guards each have a 3.14 leg, and a leg for every
+    Python the classifiers name."""
+    pyproject = (ROOT / "pyproject.toml").read_text()
+    classified = set(re.findall(r"Programming Language :: Python :: (3\.\d+)\"", pyproject))
+    assert classified, "no Python version classifiers"
+    jobs = _load("tests.yml")["jobs"]
+    for job_name, marker in (("tests", "not integration and not perf"),
+                             ("perf", "perf and not integration")):
+        legs = set(jobs[job_name]["strategy"]["matrix"]["python-version"])
+        assert "3.14" in legs, job_name
+        assert classified <= legs, (job_name, classified - legs)
+        assert f'-m "{marker}"' in _runs(jobs[job_name]), job_name
+        assert jobs[job_name]["env"]["UV_PYTHON"] == "${{ matrix.python-version }}"
+
+
+def _case_insensitive_files():
+    """The test files with tests that skip unless the filesystem folds case."""
+    return {
+        f"tests/{path.name}" for path in (ROOT / "tests").glob("test_*.py")
+        if re.search(r"^def _case_insensitive\(", path.read_text(), re.M)
+    }
+
+
+def test_the_case_insensitive_tests_run_on_macos():
+    """F236: F082's tests, of an output that is its input in another case,
+    skip unless the filesystem folds case. CI ran on Ubuntu alone, so they
+    had never run in CI, though macOS, where F082 deleted the input, is a
+    platform the docs name. A job runs them on macOS, on every pull request,
+    and fails if any case skips, or if F082's two tests did not pass."""
+    import ast
+
+    jobs = _load("tests.yml")["jobs"]
+    macos = [
+        (name, job) for name, job in jobs.items()
+        if str(job.get("runs-on", "")).startswith("macos-")
+    ]
+    assert len(macos) == 1, "one job on macOS"
+    name, job = macos[0]
+    assert _run(_load("tests.yml"), "pull_request", PR, payload=SAME_REPO)[name] == "success"
+    assert "tests/test_write_safety.py" in _pytest_files(job)
+    assert _case_insensitive_files() <= _pytest_files(job)
+
+    args = _check_ran_args(job)
+    assert not _option(args, "--skip-allowed"), "no case may skip on macOS"
+    # Every case the job runs, by pytest's count.
+    assert int(_option(args, "--at-least")[0]) >= 300
+    required = _option(args, "--must-pass")
+    tree = ast.parse((ROOT / "tests" / "test_write_safety.py").read_text())
+    case_tests = {
+        node.name for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+        and "_case_insensitive(" in ast.unparse(node)
+        and "pytest.skip" in ast.unparse(node)
+    }
+    assert set(required) == case_tests == {
+        "test_a_case_only_alias_of_the_input_is_refused",
+        "test_split_will_not_write_a_group_over_its_input_in_another_case",
+    }
+    check = next(s for s in job["steps"] if "check_ran.py" in s.get("run", ""))
+    assert check.get("if") == "always()", "it reports even when pytest failed"
+
+
+def _pytest_junit(tmp_path, body):
+    """JUnit XML from a real pytest run of a test file holding `body`."""
+    test_file = tmp_path / "test_shape.py"
+    test_file.write_text(body)
+    results = tmp_path / "results.xml"
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "-c", os.devnull, "--rootdir", str(tmp_path), str(test_file),
+         f"--junitxml={results}"],
+        cwd=tmp_path, env=_environ(), capture_output=True, text=True,
+    )
+    assert results.is_file()
+    return results
+
+
+def _check_ran(results, *args):
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / "check_ran.py"), str(results), *args],
+        env=_environ(), capture_output=True, text=True,
+    )
+
+
+ORACLE_FAILS_TO_IMPORT = """\
+import pytest
+
+def test_read_by_scanpy():
+    pytest.importorskip("no_such_oracle_installed")
+
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
+def test_read_by_anndata(fmt):
+    pass
+"""
+
+
+def test_every_case_of_the_reader_and_compatibility_jobs_must_run(tmp_path):
+    """F239: the external-readers job passed once 8 of its 28 cases had run,
+    while a case whose oracle would not import skipped through
+    `importorskip`: scanpy or PyTables broken by a release would have left
+    most of the job skipped and green. Both integration jobs now check
+    pytest's results with check_ran.py: no external-reader case may skip,
+    and of the compatibility cases only those anndata 0.7 cannot run. The
+    checker's verdicts are checked against what pytest itself writes."""
+    results = _pytest_junit(tmp_path, ORACLE_FAILS_TO_IMPORT)
+    done = _check_ran(results, "--at-least", "2")
+    assert done.returncode == 1
+    assert "could not import 'no_such_oracle_installed'" in done.stdout
+    assert "2 cases ran: 2 passed, 0 failed, 1 skipped" in done.stdout
+    # Allowed by name, the skip passes; too few cases, or one named that
+    # did not pass, fails.
+    assert _check_ran(results, "--skip-allowed", "could not import .*").returncode == 0
+    assert _check_ran(results, "--skip-allowed", "could not import .*",
+                      "--at-least", "3").returncode == 1
+    assert _check_ran(results, "--skip-allowed", "could not import .*",
+                      "--must-pass", "test_read_by_anndata").returncode == 0
+    assert _check_ran(results, "--skip-allowed", "could not import .*",
+                      "--must-pass", "test_read_by_scanpy").returncode == 1
+
+    jobs = _load("tests.yml")["jobs"]
+    readers = _check_ran_args(jobs["external-readers"])
+    assert not _option(readers, "--skip-allowed"), "no reader case may skip"
+    allowed = _option(_check_ran_args(jobs["compatibility"]), "--skip-allowed")
+    assert allowed == [
+        r"anndata 0\.7 cannot read the current encoding",
+        "this release did not write a nullable column",
+    ]
+    # Each allowed reason is one the tests give, word for word.
+    source = (ROOT / "tests" / "test_anndata_versions.py").read_text()
+    assert 'pytest.skip(f"anndata {release.label} cannot read the current encoding")' in source
+    assert 'pytest.skip("this release did not write a nullable column")' in source
+    from tests.reference_stores import RELEASES
+
+    assert [r.label for r in RELEASES if not r.reads_back] == ["0.7"]
+
+
+def _integration_counts():
+    """Integration cases by file, as pytest collects them."""
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-qqq", "-p", "no:cacheprovider",
+         "-m", "integration", "tests/"],
+        cwd=ROOT, env=_environ(), capture_output=True, text=True,
+    )
+    counts = dict(
+        (path, int(count))
+        for path, count in re.findall(r"^(tests/test_\w+\.py): (\d+)$", done.stdout, re.M)
+    )
+    assert counts, done.stdout + done.stderr
+    return counts
+
+
+def test_every_integration_test_runs_in_a_job():
+    """F241: test_loom.py's check of the looms the audit fixes write and the
+    whole of test_concat_versions.py are `integration` tests, which the unit
+    jobs leave out, and neither integration job named their files, so no job
+    ran them. Every file pytest finds integration tests in is now named by a
+    job that selects them, on every pull request, and its floor is no more
+    than the cases the job selects."""
+    counts = _integration_counts()
+    tests = _load("tests.yml")
+    results = _run(tests, "pull_request", PR, payload=SAME_REPO)
+    selecting = {
+        name: job for name, job in tests["jobs"].items()
+        if re.search(r'pytest\b[^\n]*-m (integration|"integration")\b', _runs(job))
+        or re.search(r'pytest\b(?:[^\n]*\\\n)*[^\n]*-m integration\b', _runs(job))
+    }
+    for path in counts:
+        owners = [name for name, job in selecting.items() if path in _pytest_files(job)]
+        assert owners, f"{path} has integration tests that no job runs"
+        assert all(results[name] == "success" for name in owners), owners
+    for name, job in selecting.items():
+        selected = sum(counts.get(path, 0) for path in _pytest_files(job))
+        assert 0 < int(_option(_check_ran_args(job), "--at-least")[0]) <= selected, name
+
+
+def test_the_job_names_say_what_the_jobs_run():
+    """F237: `anndata 0.8-0.13 compatibility` checked 0.7.8 too, and
+    `10x h5 against scanpy and PyTables` every converter against its own
+    reader. Branch rules will require these names, so they say what the jobs
+    run before that: the compatibility job's spans the releases
+    tests/reference_stores.py pins. Every name GitHub shows for a job in
+    tests.yml is in docs/reference/testing.md's table of CI jobs, and every
+    name there is a job's."""
+    from tests.reference_stores import RELEASES
+
+    jobs = _load("tests.yml")["jobs"]
+    oldest = RELEASES[0].spec.split("==")[1]
+    newest = RELEASES[-1].label
+    assert f"anndata {oldest}-{newest} compatibility" == jobs["compatibility"]["name"]
+    assert "10x" not in jobs["external-readers"]["name"]
+
+    shown = {name for job in jobs.values() for name in _names(job)}
+    text = (ROOT / "docs" / "reference" / "testing.md").read_text()
+    table = text.split("CI (`.github/workflows/tests.yml`) runs these jobs", 1)[1]
+    rows = re.findall(r"^\| (`[^|]*`) \|", table.split("\n\n", 2)[1], re.M)
+    documented = {name for row in rows for name in re.findall(r"`([^`]+)`", row)}
+    assert documented == shown, (documented - shown, shown - documented)
+
+
+def test_coverage_reaches_codecov_or_the_run_fails():
+    """F238: every leg uploaded coverage with no token, which Codecov refuses
+    for this repository ("Token required"), and `fail_ci_if_error: false`
+    hid it on every run, so coverage history and any badge were stale. One
+    job uploads now, signed in with the run's OIDC token, and an upload that
+    fails fails the run. It alone asks for the token, and it runs where
+    GitHub gives one: on main and on this repository's own pull requests,
+    not on Dependabot's or a fork's, nor in any run publish.yml starts."""
+    import fnmatch
+
+    tests = _load("tests.yml")
+    jobs = tests["jobs"]
+    job = jobs["coverage"]
+    assert job["permissions"]["id-token"] == "write"
+    assert all(
+        (other.get("permissions") or {}).get("id-token") is None
+        for name, other in jobs.items() if name != "coverage"
+    )
+    uploads = [
+        (name, step) for name, other in jobs.items() for step in other.get("steps", [])
+        if step.get("uses", "").startswith("codecov/codecov-action@")
+    ]
+    assert [name for name, _ in uploads] == ["coverage"]
+    options = uploads[0][1]["with"]
+    assert options["use_oidc"] is True and options["fail_ci_if_error"] is True
+    assert "token" not in options
+    # The CLI the action downloads is pinned, as everything else a job runs.
+    assert re.fullmatch(r"v\d+\.\d+\.\d+", str(options["version"]))
+    for name in _workflows():
+        for other in _load(name)["jobs"].values():
+            for step in other.get("steps", []):
+                assert (step.get("with") or {}).get("fail_ci_if_error") is not False, name
+
+    # It uploads what every leg of the unit suite saved.
+    assert job["needs"] == ["tests"]
+    download = next(s for s in job["steps"] if "download-artifact" in s.get("uses", ""))
+    saved = next(
+        s["with"]["name"] for s in jobs["tests"]["steps"]
+        if "upload-artifact" in s.get("uses", "")
+    )
+    for version in jobs["tests"]["strategy"]["matrix"]["python-version"]:
+        artifact = saved.replace("${{ matrix.python-version }}", version)
+        assert fnmatch.fnmatch(artifact, download["with"]["pattern"]), artifact
+    assert options["directory"] == download["with"]["path"]
+
+    fork = {"pull_request": {"head": {"repo": {"fork": True}}}}
+    for event, ref, actor, payload, runs in [
+        ("push", "refs/heads/main", "maintainer", None, True),
+        ("pull_request", PR, "maintainer", SAME_REPO, True),
+        ("pull_request", PR, "dependabot[bot]", SAME_REPO, False),
+        ("pull_request", PR, "someone", fork, False),
+        # Inside publish.yml: a tag pushed, or a dispatch from any ref.
+        ("push", TAG, "maintainer", None, False),
+        ("workflow_dispatch", TAG, "maintainer", None, False),
+        ("workflow_dispatch", "refs/heads/release/0.17.5", "maintainer", None, False),
+    ]:
+        result = _run(tests, event, ref, actor=actor, payload=payload)["coverage"]
+        assert (result == "success") == runs, (event, actor, payload)
+
+
+def test_the_floors_job_holds_what_it_does_not_test_still(tmp_path):
+    """F240: the floors job held only the direct dependencies at their floors
+    and resolved everything else afresh, at the newest version on the day,
+    so a release of a package this project does not name could turn it red
+    with no change here. Every package uv.lock pins is now held at the
+    lock's version, and one the lock lacks at the newest as of when uv.lock
+    last changed. git is the oracle for that time: here, a history in which
+    uv.lock changed, then other files did, then a branch was merged."""
+    job = _load("tests.yml")["jobs"]["floors"]
+    assert "locked" in {step.get("id") for step in job["steps"]}, (
+        "the floors job does not read when uv.lock last changed"
+    )
+    script = _script("tests.yml", "floors", "locked")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+
+    def commit(date, **files):
+        for name, text in files.items():
+            (repo / name).write_text(text)
+            _git(repo, "add", name)
+        env = {**_environ(), **GIT, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+        subprocess.run(["git", "commit", "-q", "-m", date], cwd=repo, env=env, check=True)
+
+    commit("2026-11-02T09:00:00+01:00", **{"uv.lock": "one"})
+    commit("2026-11-20T12:00:00+00:00", **{"uv.lock": "two"})
+    commit("2026-12-01T12:00:00+00:00", **{"README.md": "later"})
+    _git(repo, "switch", "-q", "-c", "topic")
+    commit("2026-12-05T12:00:00+00:00", **{"src.py": "x"})
+    _git(repo, "switch", "-q", "main")
+    env = {**_environ(), **GIT, "GIT_COMMITTER_DATE": "2026-12-09T12:00:00+00:00",
+           "GIT_AUTHOR_DATE": "2026-12-09T12:00:00+00:00"}
+    subprocess.run(["git", "merge", "-q", "--no-ff", "-m", "merge", "topic"],
+                   cwd=repo, env=env, check=True)
+
+    output = tmp_path / "output"
+    done = _bash(script, repo, GITHUB_OUTPUT=str(output))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert output.read_text() == "at=2026-11-20T12:00:00Z\n"
+
+    # A checkout without uv.lock's history stops the job.
+    shallow = tmp_path / "empty"
+    shallow.mkdir()
+    _git(shallow, "init", "-q")
+    assert _bash(script, shallow, GITHUB_OUTPUT=str(output)).returncode != 0
+
+    # The install pins what uv.lock pins, but the direct dependencies, and
+    # resolves the rest as of that time.
+    install = next(s for s in job["steps"] if "pip compile" in s.get("run", ""))
+    command = install["run"].replace("\\\n", " ")
+    assert install["env"]["LOCKED_AT"] == "${{ steps.locked.outputs.at }}"
+    assert "uv export --frozen --all-extras" in command
+    assert "floor_pins.py locked.txt > constraints.txt" in command
+    for flag in ("--resolution lowest-direct", "--constraint constraints.txt",
+                 '--exclude-newer "$LOCKED_AT"'):
+        assert flag in command, flag
+    assert "check_floors.py --locked locked.txt" in command
+    checkout = next(s for s in job["steps"] if "actions/checkout" in s.get("uses", ""))
+    assert checkout["with"]["fetch-depth"] == 0, "uv.lock's history"
+
+    # floor_pins.py keeps a line of `uv export` for every package but the
+    # direct dependencies, markers and all, against the real pyproject.toml.
+    pins = _script_module("floor_pins")
+    import tomllib
+
+    direct = pins.direct_dependencies(tomllib.loads((ROOT / "pyproject.toml").read_text()))
+    assert {"numpy", "h5py", "anndata", "pandas", "pytest", "typer"} <= direct
+    exported = [
+        "anndata==0.13.4",
+        "    # via pyadata-cli",
+        "colorama==0.4.6 ; sys_platform == 'win32'",
+        "Markdown_It.Py==4.0.0",
+        "numpy==2.5.5 ; python_full_version >= '3.12'",
+        "-e .",
+        "",
+    ]
+    assert pins.pins(exported, direct) == [
+        "colorama==0.4.6 ; sys_platform == 'win32'",
+        "Markdown_It.Py==4.0.0",
+    ]
+
+    # check_floors.py --locked then finds each pin held, judging a line by
+    # its marker: uv.lock forks by Python version, so a package may be
+    # pinned once below 3.14 and again from it, and only the line for this
+    # interpreter applies.
+    floors = _script_module("check_floors")
+    locked = [
+        "pydantic-core==2.46.5 ; python_full_version < '3.14'",
+        "pydantic-core==2.47.0 ; python_full_version >= '3.14'",
+        "colorama==0.4.6 ; sys_platform == 'win32'",
+        "numpy==2.5.5",
+        "donfig==0.8.1.post1",
+        "    # via zarr",
+    ]
+    installed = {"pydantic-core": "2.46.5", "numpy": "2.3.5", "donfig": "0.8.1.post1"}
+    linux_312 = {"python_full_version": "3.12.4", "sys_platform": "linux"}
+    assert floors.held_to_the_lock(locked, installed, {"numpy"}, linux_312) == (2, [])
+    held, wrong = floors.held_to_the_lock(
+        locked, installed, {"numpy"}, {**linux_312, "python_full_version": "3.14.0"}
+    )
+    assert (held, wrong) == (1, ["pydantic-core: installed 2.46.5, uv.lock 2.47.0"])
+    assert floors.held_to_the_lock(
+        locked, {**installed, "donfig": "0.8.2"}, {"numpy"}, linux_312
+    )[1] == ["donfig: installed 0.8.2, uv.lock 0.8.1.post1"]
