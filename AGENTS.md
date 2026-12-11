@@ -145,7 +145,9 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     every 10x-style format shares (var names, feature-type splits, var to
     id/name/type on export) is in `features.py`; reuse it;
   - add Cell Ranger-style h5py fixtures in `tests/conftest.py`;
-  - add a scanpy comparison in `tests/test_external_readers.py`.
+  - add a scanpy comparison in `tests/test_external_readers.py`;
+  - give it a page under `docs/reference/formats/` and a row in the tables
+    of the formats index and of `convert` in `docs/reference/commands.md`.
 
   Content sniffing runs before extensions, because extensions lie (`.h5`).
   A format with no extension, such as an MTX folder (`10x-mtx`), is chosen as
@@ -154,10 +156,11 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
   10x matrix) goes before the general one, and an output extension picks the
   first format that can be written. The folder formats `visium` and `xenium`
   go before `10x-mtx`, which would take a Space Ranger `outs/` for a Cell
-  Ranger 2 genome layout. `conversion/spatial.py` matches a table to a
-  matrix's barcodes while `scan_table` reads it (`on_index`), and writes it
-  in the matrix's order; it also reads the `analysis/` (clusters, UMAP, PCA)
-  that Xenium and Space Ranger (spots, bins and cells) share.
+  Ranger 2 genome layout. For a format that pairs a 10x matrix with a table
+  (`visium.py`, `xenium.py`), `conversion/spatial.py` matches the table to
+  the matrix's barcodes while `scan_table` reads it (`on_index`), and writes
+  it in the matrix's order; it also reads the `analysis/` (clusters, UMAP,
+  PCA) that Xenium and Space Ranger (spots, bins and cells) share.
 - **`formats/`**: the per-file-type halves of `export` and `import`: npy, mtx,
   csv, json and images, with `validate.py` checking an element's kind and
   dimensions before an import writes it. Beside them are what converters
@@ -341,6 +344,9 @@ an item to Released when its tag is out.
 
 ## Releases
 
+- `main` is what is released, and most pull requests go to it. `dev`
+  gathers larger work ahead of a release (0.17.8's reached `main` through
+  `release/0.17.8`), and takes `main` back after each one.
 - Use a branch `release/X.Y.Z`.
 - Set the version in `pyproject.toml` and in the `pyadata-cli` entry of `uv.lock`.
 - Add a `## X.Y.Z` section to `docs/changelog.md` (the root `CHANGELOG.md`
@@ -356,8 +362,9 @@ an item to Released when its tag is out.
     Docker image), builds and publishes to PyPI once the maintainer
     approves. If the tests fail or a check does not pass, nothing is
     published;
-  - then, side by side, calls `quay-on-tag.yml` to build the image, check
-    that it runs, and push that image to `quay.io/cellgeni/adata-cli`, and
+  - then, side by side, calls `quay-on-tag.yml` to build the image for
+    linux/amd64 and linux/arm64, with an SBOM and provenance, check that it
+    runs on each, and push that image to `quay.io/cellgeni/adata-cli`, and
     creates the GitHub release with the changelog section as its notes,
     each wrapped paragraph joined into one line (a failed image does not
     hold the release back). `:latest` and GitHub's Latest move only to the
@@ -389,5 +396,11 @@ an item to Released when its tag is out.
   Dependabot (`.github/dependabot.yml`) proposes new pins monthly, for the
   actions, `uv.lock` and the image's base. Vulnerabilities are reported
   privately (`SECURITY.md`).
+- Two pins move by hand, and tests say when. The image's Debian packages:
+  Debian drops a version once it publishes a fix, and the image build then
+  fails naming the package; the Dockerfile says how to take the new one.
+  And the `uv_build` range in `pyproject.toml`, which must hold the uv the
+  workflows install and the image's base's uv, so each builds the package
+  with its own backend (`tests/test_packaging.py`).
 - `docs/reference/benchmarks.md` is generated. To change its wording, edit
   `benchmarks/page_template.md`.

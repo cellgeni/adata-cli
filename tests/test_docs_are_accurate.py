@@ -601,3 +601,71 @@ def test_every_option_is_named_in_the_reference(command, section, flags):
         "section of docs/reference/commands.md never names"
         + (" (nor does any page under reference/formats/)" if section == "convert" else "")
     )
+
+
+# ---------------------------------------------------------------------------
+# AGENTS.md and the developers' page cover the same ground
+#
+# AGENTS.md says to keep docs/developers.md in step with it, but nothing
+# checked, and by 0.17.8 the developers' page left out the lock files'
+# O_EXCL claim, `same_path`, `_leave` and the Parquet, GeoJSON and pandas
+# readers that AGENTS.md named. The oracle for what counts is the code: a
+# name either page puts in backticks counts when src/adata or tests/
+# defines it (a module, or a function, class or constant in one), and is
+# not a plain word or a letter such as X (it has an underscore or a
+# capital, or is a module's file). Each page names every one the other
+# does.
+
+def _defined_names() -> Tuple[set, set]:
+    import ast
+
+    names, modules = set(), set()
+    for base in (REPO / "src" / "adata", REPO / "tests"):
+        for path in base.rglob("*.py"):
+            modules.add(path.stem)
+            tree = ast.parse(path.read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(node.name)
+            for node in tree.body:
+                targets = node.targets if isinstance(node, ast.Assign) else (
+                    [node.target] if isinstance(node, ast.AnnAssign) else []
+                )
+                names.update(t.id for t in targets if isinstance(t, ast.Name))
+    return names, modules
+
+
+DEFINED_NAMES, DEFINED_MODULES = _defined_names()
+
+
+def _code_named(text: str) -> set:
+    found = set()
+    for span in re.findall(r"`([^`\n]+)`", text):
+        found.update(
+            f"{m}.py" for m in re.findall(r"([A-Za-z_]\w*)\.py\b", span) if m in DEFINED_MODULES
+        )
+        found.update(
+            t for t in re.findall(r"[A-Za-z_]\w*", span)
+            if t in DEFINED_NAMES and len(t) > 1 and ("_" in t or t != t.lower())
+        )
+    return found
+
+
+AGENTS_MD = (REPO / "AGENTS.md").read_text()
+DEVELOPERS_MD = (SITE / "developers.md").read_text()
+
+
+def test_the_developers_page_and_agents_md_name_the_same_code():
+    """F243: the developers' page had drifted from AGENTS.md, which says to
+    keep the two in step: a contributor reading it missed rules an agent
+    was given, and the page lacked modules AGENTS.md named."""
+    agents, people = _code_named(AGENTS_MD), _code_named(DEVELOPERS_MD)
+    assert len(agents) > 50, "the names were not found"
+    assert not sorted(agents - people), (
+        f"AGENTS.md names {sorted(agents - people)}, which docs/developers.md "
+        "does not: keep the two in step"
+    )
+    assert not sorted(people - agents), (
+        f"docs/developers.md names {sorted(people - agents)}, which AGENTS.md "
+        "does not: keep the two in step"
+    )
