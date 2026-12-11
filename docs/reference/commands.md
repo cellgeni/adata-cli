@@ -852,11 +852,16 @@ writing.
 **Scratch goes beside the output, named after it.** A CSC matrix put
 together by `concat`, a transpose or a densify in `recast`, and an `import`
 or `convert` whose entries arrive out of order sort their entries through
-scratch. For an HDF5 output, and for `concat` whatever the output, that is
-a file in the output's folder, `out.h5ad.adata-scratch-*.h5`; for a Zarr
-output it is a group inside the store being written. It is deleted when the
-command ends, and a scratch file left by a run killed outright is named
-with the rest of its leftovers by the next run.
+scratch. For an HDF5 output that is a file in the output's folder,
+`out.h5ad.adata-scratch-*.h5`, and so are, whatever the output, `concat`'s
+buckets and the buckets that sort entries into rows: a transpose's, and an
+import's or a conversion's whose entries arrive out of order. Those buckets
+take 16 bytes and the value for each entry, uncompressed; beside a Zarr
+output, which the free-space check does not cover, that is several times
+what its compressed matrix takes. Other scratch of a Zarr output, such as
+the CSR a densify goes through, is a group inside the store being written.
+It is deleted when the command ends, and a scratch file left by a run
+killed outright is named with the rest of its leftovers by the next run.
 
 **A scheduler's SIGTERM** (a time limit, `scancel`, `bkill`), or SIGHUP from
 a closed terminal, gets the same cleanup as a failure: the partial output is

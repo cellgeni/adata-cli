@@ -50,6 +50,7 @@ from adata.storage import (
     write_share,
     is_dataset,
     is_group,
+    is_hdf5_group,
     is_legacy_categorical,
     is_legacy_dataframe,
     is_zarr_group,
@@ -626,9 +627,60 @@ class _SparseOutput:
         )
         self.selection = major_idx
         self.remap = remap
-        # Entries per output major, added to as blocks arrive: a major split
-        # across blocks adds to its count twice.
-        self.counts = np.zeros(len(major_idx) if major_idx is not None else n_major, np.int64)
+
+        # `indptr` is written as the blocks arrive, a unit at a time. Each
+        # output kept a count for every one of its majors until the end: of
+        # a `split --axis var` of a CSR X, n_obs int64 for every group, 1 GB
+        # at a million cells and a pass's 128 groups (F230), where every
+        # other thing an output holds is set by --chunk and its share. A
+        # major read in parts stays open until a later major's block, or the
+        # end, closes it. Its unit is cut to half the share, as each of `data`
+        # and `indices` is about: a lone output keeps the 4 MiB unit
+        # `_sparse_dataset` gives by default, and up to 16 outputs the
+        # source's unit as before. A pass then holds at most one and a half
+        # times `WRITE_BUFFER_BYTES` across its outputs, whatever the groups.
+        self.n_out = len(major_idx) if major_idx is not None else n_major
+        pointers = np.dtype(self.indptr_template.dtype)
+        budget = max(1, share // 2)
+        self.indptr = RowWriter(
+            _sparse_dataset(
+                self.group, "indptr", pointers, self.n_out + 1, self.indptr_template,
+                unit_bytes=budget,
+            ),
+            budget=budget,
+        )
+        self.indptr.write(np.zeros(1, dtype=pointers))
+        #: Output majors whose pointers are written, the entries they hold,
+        #: and the entries so far of the next, which a later block may add to.
+        self.closed, self.total, self.open = 0, 0, 0
+
+    def _count(self, at: int, counts: np.ndarray) -> None:
+        """Add `counts`, the entries of output majors `at` on, and write the
+        pointers of those now complete: all but the last, which a block of
+        the rest of its entries may follow. `at` is the open major or the
+        one after it, since blocks come in order."""
+        self._close(at)
+        if counts.size > 1:
+            ends = np.cumsum(counts[:-1], dtype=np.int64)
+            ends += self.total + self.open
+            self.indptr.write(ends.astype(self.indptr.dtype, copy=False))
+            self.total = int(ends[-1])
+            self.closed = at + counts.size - 1
+            self.open = 0
+        self.open += int(counts[-1])
+
+    def _close(self, until: int) -> None:
+        """Write the pointers of output majors `[closed, until)`: the open
+        one, with its entries, and any after it, which hold none."""
+        if until <= self.closed:
+            return
+        self.total += self.open
+        self.open = 0
+        for lo in range(self.closed, until, 1 << 16):
+            self.indptr.write(
+                np.full(min(1 << 16, until - lo), self.total, dtype=self.indptr.dtype)
+            )
+        self.closed = until
 
     def take(
         self,
@@ -668,19 +720,15 @@ class _SparseOutput:
             counts = np.bincount(owner[keep], minlength=len(rows))
             minor, values = mapped[keep], values[keep]
 
-        self.counts[at : at + len(rows)] += counts
+        self._count(at, counts)
         _append(self.indices, minor.astype(self.indices.dtype, copy=False))
         _append(self.data, values)
 
     def finish(self) -> None:
         self.data.flush()
         self.indices.flush()
-        indptr = np.concatenate(([0], np.cumsum(self.counts, dtype=np.int64)))
-        dtype = self.indptr_template.dtype
-        dataset = _sparse_dataset(
-            self.group, "indptr", dtype, indptr.size, self.indptr_template
-        )
-        dataset[:] = indptr.astype(dtype, copy=False)
+        self._close(self.n_out)
+        self.indptr.flush()
 
 
 def subset_sparse_matrix_group(
@@ -892,6 +940,7 @@ def _sparse_dataset(
     template: Any,
     *,
     compression: Optional[str] = None,
+    unit_bytes: Optional[int] = None,
 ) -> Any:
     """A 1-D dataset of `n` elements laid out like `template`.
 
@@ -900,20 +949,26 @@ def _sparse_dataset(
     and creating the output with a fixed 65,536-element chunk made a
     2,400-nonzero matrix allocate 786 KB of mostly empty chunk -- eight
     times the source, from a conversion asked for to halve it.
+
+    Its unit (shard, or chunk) holds at most `unit_bytes`, what a writer
+    filling it through `RowWriter` holds: by default half of
+    `WRITE_UNIT_BYTES`.
     """
+    if unit_bytes is None:
+        unit_bytes = WRITE_UNIT_BYTES // 2
     backend = _target_backend(group)
     kw = dataset_create_kwargs(template, target_backend=backend, dst_parent=group)
+    itemsize = np.dtype(dtype).itemsize
     # A unit cut to what `RowWriter` holds: writers fill these a block at
     # a time, and anndata's shard of a whole array may be a gigabyte.
-    kw = fit_chunks(kw, (n,), backend=backend, itemsize=np.dtype(dtype).itemsize,
-                    unit_bytes=WRITE_UNIT_BYTES // 2)
+    kw = fit_chunks(kw, (n,), backend=backend, itemsize=itemsize, unit_bytes=unit_bytes)
     if compression is not None:
         kw = with_compression(
             kw, compression, shape=(n,), dtype=dtype, backend=backend,
             zarr_format=zarr_format_of(group),
         )
     if "chunks" not in kw and n:
-        kw["chunks"] = (min(n, 1 << 16),)
+        kw["chunks"] = (min(n, 1 << 16, max(1, unit_bytes // itemsize)),)
     return create_dataset(group, name, shape=(n,), dtype=dtype, **kw)
 
 
@@ -1693,14 +1748,37 @@ def _open_output_limit() -> int:
 #: rather than running out of file descriptors.
 MAX_OPEN_OUTPUTS = _open_output_limit()
 
+#: The metadata cache of each HDF5 output `split_h5ad` holds open. HDF5's
+#: own starts at 2 MB and grows to 32 MB, and keeps the text a file is given
+#: (variable-length strings live in its global heap) until the file closes:
+#: obs's 300,000 names, copied into each of 120 outputs of a `split --axis
+#: var`, held 8 MB in each, 960 MB in all, where the matrix's fan-out held 30
+#: MB (F230). At 64 KB those 120 copies held 5 MB, and split by 100 groups
+#: of 20,000 genes' names took 4.2 s and 219 MB where it took 5.4 s and 567.
+SPLIT_METADATA_CACHE = 1 << 16
+
+
+def _bound_metadata_cache(root: Any) -> None:
+    """Hold an HDF5 store's metadata cache to `SPLIT_METADATA_CACHE`."""
+    if not is_hdf5_group(root):
+        return
+    file_id = root.file.id
+    config = file_id.get_mdc_config()
+    config.set_initial_size = True
+    config.initial_size = config.max_size = SPLIT_METADATA_CACHE
+    config.min_size = min(config.min_size, SPLIT_METADATA_CACHE)
+    file_id.set_mdc_config(config)
+
+
 #: How many outputs a pass writes, whatever the descriptor limit allows. An
 #: open HDF5 file costs about 0.6 MB however it is opened -- the library's
-#: own per-file structures; a chunk cache or a smaller metadata cache
-#: changes nothing -- so with a container's high limit, 1,024 outputs a pass
-#: took RSS to about 1 GB, following the number of groups rather than
-#: --chunk (F079). And every output's units are cut to its share of
-#: `WRITE_BUFFER_BYTES`, a row or two each at 1,024 of them. 128 holds the
-#: files near 80 MB and a share at 1 MiB, for a pass more per 128 groups.
+#: own per-file structures; a chunk cache changes nothing, and a smaller
+#: metadata cache only what text it is given (`SPLIT_METADATA_CACHE`) -- so
+#: with a container's high limit, 1,024 outputs a pass took RSS to about 1
+#: GB, following the number of groups rather than --chunk (F079). And every
+#: output's units are cut to its share of `WRITE_BUFFER_BYTES`, a row or two
+#: each at 1,024 of them. 128 holds the files near 80 MB and a share at 1
+#: MiB, for a pass more per 128 groups.
 MAX_OUTPUTS_PER_PASS = 128
 
 
@@ -1736,6 +1814,7 @@ def split_h5ad(
                 dst = stack.enter_context(
                     open_store(path, "w", zarr_format=zarr_format, chunk_cache=0)
                 ).root
+                _bound_metadata_cache(dst)
                 var_keep = (
                     set(read_names(src, "var", var_idx))
                     if var_idx is not None and "var" in src

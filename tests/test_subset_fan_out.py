@@ -143,9 +143,13 @@ def test_subset_keeps_the_source_compression(tmp_path):
 @pytest.mark.parametrize("chunk_rows", [1, 5])
 @pytest.mark.parametrize("layout", ["csr", "csc"])
 @pytest.mark.parametrize("seed", range(6))
-def test_sparse_subset_matches_scipy(tmp_path, layout, seed, chunk_rows):
+def test_sparse_subset_matches_scipy(tmp_path, monkeypatch, layout, seed, chunk_rows):
     """At --chunk 1 a block holds fewer entries than many majors do, so
-    majors are read in parts across blocks (F032's split majors)."""
+    majors are read in parts across blocks (F032's split majors), and each
+    output's pointers are written as the blocks arrive (F230). The floor
+    under a block (`SPARSE_BLOCK_BYTES`) is taken out of the way: with it, a
+    matrix this small is one block, and none of that ran."""
+    monkeypatch.setattr(subset_mod, "SPARSE_BLOCK_BYTES", 1)
     rng = np.random.default_rng(seed)
     n_obs, n_var = 57, 23
     dense = rng.poisson(0.5, (n_obs, n_var)).astype("float32")
@@ -259,6 +263,92 @@ def test_split_outputs_keep_dtypes_and_compression(tmp_path):
             assert f["X/indices"].dtype == np.int32
             assert f["X/indptr"].dtype == np.int32
             assert f["X/data"].compression == "lzf"
+
+
+@pytest.mark.perf
+def test_a_var_split_of_csr_holds_no_count_per_cell_for_each_group(tmp_path):
+    """F230: each output of a sparse fan-out kept an int64 count for every
+    major it would write, to write its pointers at the end. Split by var, a
+    CSR X's majors are every cell, so a pass held n_groups x n_obs x 8
+    bytes: 288 MB at 300,000 cells and 120 groups. The pointers are written
+    as the blocks arrive now, a unit at a time, so going from 100,000 cells
+    to 200,000 at 64 groups adds what a block holds, not 64 more counts a
+    cell. scipy checks every output."""
+    from tests.perf_counters import count_allocations
+
+    groups = 64
+
+    def peak(n_obs: int) -> int:
+        X = sparse.random(n_obs, groups, density=0.01, format="csr", random_state=0,
+                          dtype=np.float32)
+        src, out = tmp_path / f"x{n_obs}.h5", tmp_path / f"o{n_obs}.h5"
+        with h5py.File(src, "w") as f:
+            g = f.create_group("X")
+            g.attrs["encoding-type"], g.attrs["encoding-version"] = "csr_matrix", "0.1.0"
+            g.attrs["shape"] = X.shape
+            g["data"], g["indices"], g["indptr"] = X.data, X.indices, X.indptr
+        with h5py.File(src, "r") as f, h5py.File(out, "w") as o:
+            targets = [(o.create_group(f"g{t}"), None, np.array([t])) for t in range(groups)]
+            with count_allocations() as measured:
+                fan_out_sparse_matrix(f["X"], "X", targets)
+        with h5py.File(out, "r") as o:
+            for t in range(groups):
+                g = o[f"g{t}/X"]
+                got = sparse.csr_matrix(
+                    (g["data"][...], g["indices"][...], g["indptr"][...]),
+                    shape=tuple(g.attrs["shape"]),
+                )
+                expected = X[:, [t]]
+                assert np.array_equal(got.indptr, expected.indptr)
+                assert np.array_equal(got.indices, expected.indices)
+                assert np.array_equal(got.data, expected.data)
+        return measured[0]
+
+    added = peak(200_000) - peak(100_000)
+    counts = groups * 100_000 * 8
+    assert added <= counts / 4, (
+        f"100,000 more cells added {added / 1e6:.1f} MB across {groups} groups; "
+        f"a count a cell for each group is {counts / 1e6:.0f} MB"
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.slow
+def test_a_split_into_many_outputs_holds_no_names_for_each(tmp_path):
+    """F230, its larger half: HDF5 keeps each open file's metadata cache,
+    2 MB that grows to 32 MB, and in it the text the file is given (the
+    global heap that variable-length strings live in), until the file
+    closes. obs's 300,000 names, copied into each of 120 outputs of a `split
+    --axis var`, held 8 MB in each output: 960 MB, where the matrix's own
+    fan-out added 30 MB. Each output's cache is held to 64 KB now, so more
+    cells add their names once, not once a group."""
+    from tests.perf_counters import peak_rss
+
+    groups = 48
+
+    def added(n_obs: int) -> int:
+        X = sparse.random(n_obs, groups, density=0.002, format="csr", random_state=0,
+                          dtype=np.float32)
+        var = pd.DataFrame({"gene": [f"g{i}" for i in range(groups)]},
+                           index=[f"v{i}" for i in range(groups)])
+        obs = pd.DataFrame(index=[f"cell-{i:07d}" for i in range(n_obs)])
+        src = tmp_path / f"in{n_obs}.h5ad"
+        ad.AnnData(X, obs=obs, var=var).write_h5ad(src)
+        out = tmp_path / f"out{n_obs}"
+        measured = peak_rss(["split", src, "--by", "gene", "--axis", "var", "-o", out,
+                             "--no-manifest"]).added
+        got = ad.read_h5ad(out / "g7.h5ad")
+        assert list(got.obs_names[:2]) == ["cell-0000000", "cell-0000001"]
+        np.testing.assert_array_equal(_dense(got.X), _dense(X[:, [7]]))
+        return measured
+
+    small, large = added(50_000), added(250_000)
+    # 200,000 more names of 12 bytes in each of the 48 outputs' caches
+    # would be 115 MB, and their counts 77 MB more.
+    assert large - small <= 40e6, (
+        f"200,000 more cells added {(large - small) / 1e6:.0f} MB to a split "
+        f"into {groups} groups"
+    )
 
 
 # ---------------------------------------------------------------------------
