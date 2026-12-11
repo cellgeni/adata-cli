@@ -32,7 +32,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -419,19 +419,83 @@ def _comparison(column: str, op: str, value: str) -> Predicate:
 
 
 def _membership(column: str, options: Sequence[str], negate: bool) -> Predicate:
+    """`column in (options)`, each chunk matched against the whole list at
+    once (`np.isin`), the list parsed once for each dtype it meets.
+
+    A number or boolean column was compared once for every value of the
+    list (`_equal`): 10,000 values over 2,000,000 rows took 3.2 s, 546 times
+    `np.isin` (F231). The list now meets the column as `_equal` meets each
+    value (`_listed`), so the rows it keeps are the same.
+    """
     wanted = list(dict.fromkeys(options))
+    nan = any(_is_nan(option) for option in wanted)
+    rest = [option for option in wanted if not _is_nan(option)]
+    parsed: Dict[Any, Tuple[np.ndarray, Optional[np.ndarray]]] = {}
 
     def run(cols: Dict[str, Any]) -> np.ndarray:
         values = _column(cols, column)
-        if _kind(values) == "text":
+        kind = _kind(values)
+        if kind == "text":
             mask = np.isin(values.values, wanted)
         else:
-            mask = np.zeros(len(values.values), dtype=bool)
-            for option in wanted:
-                mask |= _equal(values, column, option)
+            dtype = values.values.dtype
+            if dtype not in parsed:
+                parsed[dtype] = _listed(rest, dtype, column, kind)
+            same, wider = parsed[dtype]
+            mask = np.isin(values.values, same)
+            if wider is not None:
+                mask |= np.isin(values.values.astype(np.float64), wider)
+            missing = values.is_missing()
+            mask &= ~missing
+            if nan:
+                mask |= missing
         return np.logical_not(mask) if negate else mask
 
     return run
+
+
+def _listed(
+    options: Sequence[str], dtype: np.dtype, name: str, kind: str
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """The values of an `in` list (`nan` aside) that a column of `dtype`
+    can equal, at `dtype`; and for an integer column, its fractional
+    values, at float64. As `==` meets a Python number (`_equal`): a float
+    column meets each at its own dtype (`10**40` is float32 inf), an
+    integer column meets an integer out of its range nowhere and a fraction
+    at float64. A value the column cannot meet raises the error `_equal`
+    raises for it, for the first such value in the list."""
+    if kind == "boolean":
+        flags = []
+        for option in options:
+            flag = _boolean(option)
+            if flag is None:
+                raise QueryError(
+                    f"Column {name!r} holds true/false values; compare it with "
+                    f"true or false, not {option!r}."
+                )
+            flags.append(flag)
+        return np.array(flags, dtype=dtype), None
+    numbers: List[Union[int, float]] = []
+    for option in options:
+        number = _number(option)
+        if number is None:
+            raise QueryError(
+                f"Column {name!r} holds numbers, so it compares with a number, "
+                f"not {option!r}."
+            )
+        if dtype.kind == "f" and isinstance(number, int):
+            # An integer past float64's range: the OverflowError `==` gives,
+            # here and not after a later value's error.
+            float(number)
+        numbers.append(number)
+    if dtype.kind == "f":
+        with np.errstate(over="ignore"):
+            return np.array(numbers, dtype=dtype), None
+    info = np.iinfo(dtype)
+    whole = [n for n in numbers if isinstance(n, int) and info.min <= n <= info.max]
+    fractions = [n for n in numbers if isinstance(n, float)]
+    wider = np.array(fractions, dtype=np.float64) if fractions else None
+    return np.array(whole, dtype=dtype), wider
 
 
 def compile_query(expr: str) -> Predicate:

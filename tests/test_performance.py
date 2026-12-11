@@ -2516,9 +2516,18 @@ def test_peak_memory_is_a_small_share_of_the_input(
 
     def measure(n: int) -> int:
         source, _ = _grid_store(grid_dir, layout, axis, n)
-        with count_allocations() as peak:
-            run(source, tmp_path / f"out{n}.h5ad", GRID_ROWS[axis])
-        return peak[0]
+        peaks = []
+        # Twice, keeping the smaller. CPython rebuilds its table of interned
+        # strings when they pass a size (3,844,800 bytes at 2**18 slots; see
+        # `count_allocations`), and where in a run that lands depends on
+        # every test before it: on #172's py3.12 job it landed in this
+        # guard's window, a subset of a CSC X peaking at 4.35 MB where it
+        # holds 0.51. It happens once, so one of the two misses it.
+        for attempt in range(2):
+            with count_allocations() as peak:
+                run(source, tmp_path / f"out{n}-{attempt}.h5ad", GRID_ROWS[axis])
+            peaks.append(peak[0])
+        return min(peaks)
 
     assert_memory_is_a_fraction_of_the_input(
         measure,
@@ -2632,8 +2641,9 @@ def test_csc_densify_and_sparsify_read_blocks_set_by_the_chunk(tmp_path, fmt, la
     )
 
 
-# CSC's pass 2 reads the source, so it runs on sharded Zarr v3 too; CSR's
-# pass 3 reads the transpose's own scratch, the same on either.
+# CSC's pass 2 reads the source, so it runs on sharded Zarr v3 too. Pass 3
+# reads the transpose's buckets, a plain file these counters do not see
+# (F229): test_recast.py counts those reads.
 @pytest.mark.parametrize(
     "fmt,source", [("h5ad", "csc"), ("zarr3", "csc"), ("h5ad", "csr")]
 )
