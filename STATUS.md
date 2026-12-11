@@ -7,6 +7,7 @@ moves; the plan of record for the current item is in the section below.
 
 | Version | What | Issues |
 |---|---|---|
+| 0.17.13 | December audit fixes, wave 3 (streaming): reads bounded by bytes, not by what a file claims (text decoded value by value; fixed-width text, MTX lines and the names a converter holds whole within set limits, crafted claims refused); converters write each Zarr chunk once, MuData reads sparse blocks bounded in bytes, text copied from Zarr to h5ad compressed; the streaming transpose no longer slows with the square of its nonzeros, `split` into many groups no longer holds every cell per group, a numeric `in` list in one pass | #143, #144, #145 |
 | 0.17.12 | December audit fixes, wave 2 (fidelity): `concat` pads an outer join as anndata does (NaN in dense matrices, var columns before `--merge`, a text column's missing value); queries of thousands of terms; names files with a byte-order mark; `split` names in every script, long labels cut; float16 sparse matrices widened, `--make-unique` names kept for export, Flex target sets, quoted MTX names, loom graphs checked first; the image on typer 0.29, rich 15 and numpy 2.5 | #141, #142, #159 |
 | 0.17.11 | December audit fixes, wave 1 (safety): HDF5, Zarr, pickle and image inputs checked more closely; a failed swap of several outputs undone whole, a dead run's lock taken over by one run at a time, a killed run's scratch named (Xenium's unpack folder aside); every `import` checks before it copies, and an imported `obs` column is one anndata reads; a reader that stops early ends any command with exit 0; only a reviewed tag on `main` publishes | #135, #136, #137, #138, #139, #140 |
 | 0.17.10 | numcodecs 0.16.6 or later, which refuses to unpickle unless asked; the image no longer ships 0.16.5 | #134 |
@@ -38,10 +39,10 @@ codecs that ran code, in 0.17.9 with advisory GHSA-q5v7-469m-2xj2; and B0b
 (#134), a patched numcodecs, in 0.17.10. Wave 1 (B1-B6, #135-#140), on
 safety, is done in 0.17.11, with advisory GHSA-44m4-cx93-4p4p for B3's
 image formats. Wave 2 (B7 and B8, #141 and #142), on fidelity, is done in
-0.17.12. Next is wave 3 (B9, B10 and B11, #143-#145, on streaming) for
-0.17.13, with wave 4 (B12 and B13, #146 and #147). F251, which B3's review
-found, and an outer join's dropped layers, which B7's found, have no batch
-yet (below).
+0.17.12, and wave 3 (B9, B10 and B11, #143-#145), on streaming, in
+0.17.13. Next is wave 4 (B12 and B13, #146 and #147). F251, which B3's
+review found, and an outer join's dropped layers, which B7's found, have
+no batch yet (below).
 
 Repository settings: the workflow token, the publishing environments and
 the tag ruleset were applied on 2026-12-04, and the `quay` environment,
@@ -71,6 +72,69 @@ below are October's.
 
 ## Follow-ups noticed
 
+- From wave 3 of the December audit fixes (0.17.13):
+  - Beside a Zarr output the transpose's buckets are now an uncompressed
+    file, 16 bytes and the value an entry: about 50 GB for the audit's
+    115,000 × 2.34M matrix, several times what its compressed group in
+    the store took, and a Zarr output gets no free-space check. Narrower
+    records (int32 offsets and columns where they fit: 12 bytes for
+    float32, not 20) would cut that by 40% (#172).
+  - The transpose's writes are still blocks × buckets; a second
+    distribution pass would make them sub-quadratic for nnz / chunk well
+    beyond 10⁴ (#172).
+  - `split --axis var`: `_SparseOutput.remap` holds an int64 lookup of
+    every minor for each output, and each output gathers every block's
+    entries: 19 MB a group for a CSR of 2.34M peaks (2.4 GB at 128), and
+    128 passes over each block. A shared owner-and-position lookup for
+    disjoint selections would fix both. `CsrAppender.counts` keeps an
+    int64 count a row for each destination of `write_runs`, as
+    `_SparseOutput` did (#172).
+  - concat's `_ColumnBuckets` writes small slices into contiguous HDF5
+    datasets and pays HDF5's sieve buffer on each; it could use
+    `bucket_scratch`. The writers that hold many HDF5 outputs open
+    (`convert --split-feature-types`, the MuData export, `parse
+    --all-samples`) could bound each output's metadata cache as `split`
+    now does (#172).
+  - Stale text: `concat.py`'s `_ColumnBuckets` docstring, `mudata.py`'s
+    note that the buckets go under `scratch`, and `test_mudata.py`'s two
+    `__csr_scratch__` name tests, which pass without testing a collision
+    now that no such group is made. `count_io` does not see the plain
+    scratch file's I/O; `test_csr_build.py` and `test_recast.py` count it
+    by hooking the sorter (#172).
+  - Blocks still written straight into chunks they do not line up with:
+    the loom import's attribute columns and obsm/varm, `tenx._copy_cast`,
+    and SCope's clusterings and embeddings. On Zarr, `RowScatter`'s
+    scratch inside the output is encoded once a run: 29 MB of scratch for
+    1.6 MB of output, for a shuffled 20,000-cell Xenium table (#170).
+  - `convert text --transpose --dense` writes X uncompressed and
+    contiguous to h5ad, and ignores `--compression` on Zarr too, since
+    `core/recast.densify` takes no compression (#170).
+  - The MuData export sizes its row blocks by the mean entries a row, so
+    a skewed matrix's block can read more than 32 MiB, by up to the skew.
+    The import's `_take_sparse` reads a row or column longer than a block
+    in parts, but `csr_build`'s in-order path then holds all of it (#170).
+  - `elements/write.create_categorical` makes its codes in zarr's own
+    chunks, uncut. `create_rows` and `as_stored` belong in `storage/`,
+    which would let `features.py` and `spatial.py` stop importing
+    `formats/table.py` (#170).
+  - Reads still sized by a count or a claim rather than by bytes:
+    `subset`'s `aligned_rows` / `_take_rows` read fixed-width text
+    `--chunk` rows at a time whatever the width (`read_block` would bound
+    them); `write_text_column` keeps up to 65,536 distinct values whatever
+    their length; `export dict` reads each array whole, up to
+    `--max-elements`; `spatial.BarcodeJoin` reads barcodes in the table's
+    blocks; numeric arrays are not checked against their chunks; and a
+    loom's or 10x matrix's declared shape still sizes what is held whole.
+    Zarr's variable-length text is compressed inside its chunks, so a
+    block can inflate past its stored size, and can only be bounded as it
+    is read (#171).
+  - `query.Column.labels()` could return object (kind `O`) and
+    `StringDType` (kind `T`) text as it is, rather than render it to
+    `<U`; `select.py` setting `Column.text` makes that unnecessary for now
+    (#172).
+  - 0.17.12's Linux benchmark showed the transpose peaking 17 MB higher.
+    numpy 2.4.1 and 2.5.5 peak alike on macOS, so it is not reproduced
+    there; 0.17.13's benchmark will show whether it persists (#172).
 - From wave 2 of the December audit fixes (0.17.12):
   - `concat --join outer` leaves out a layer, or an obsm entry, that only
     some inputs have; `anndata.concat` keeps it, padded as it pads X. This
@@ -150,12 +214,11 @@ below are October's.
     tied to it, so no later run names it (#157).
   - Free-space estimates still run low in places (#157): each of a split's
     stores has its own HDF5 structure, which is counted once (a 30-group
-    split of a small store came out about 12% low); a Zarr source
-    compresses what an HDF5 output may not (about 9% low in one check); and
-    the transpose's buckets take whole 65,536-entry chunks, which neither
-    recast's estimate nor `sparsify`'s check counts (about 6% of the
-    buckets' share at the CLI's chunk; F229's fixed regions, in #145, make
-    it exact).
+    split of a small store came out about 12% low); and a Zarr source
+    compresses what an HDF5 output may not (about 9% low in one check).
+    The transpose's buckets, which took whole 65,536-entry chunks, are
+    counted exactly since F229 made them fixed regions of one file (#145,
+    0.17.13).
   - Staging: a suffix-less Zarr output `out` and `out.zarr` in one folder
     share the temporary name `out.adata-tmp.zarr` (#157).
   - `view` and `export` on a Zarr store whose tampered metadata keeps zarr
@@ -242,9 +305,6 @@ below are October's.
     metadata" without a round trip of the whole frame).
 - From waves 3 and 4 of the October audit fixes (those the December audit
   filed are in #149):
-  - The transpose's scratch lives inside a Zarr output and is appended to
-    unbuffered, about 135 times its writes; an HDF5 scratch beside the
-    output, as concat has, would fix it (B3b, B6a, B6b).
   - recast's sparse reads are a fixed million entries, not `--chunk`; and
     `concat`, `recast` and `export` read `--chunk` rows where one chunk
     height is over the read budget, with column tiles only in `subset`,
