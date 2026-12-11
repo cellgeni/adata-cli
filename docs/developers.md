@@ -351,11 +351,15 @@ larger work ahead of a release (0.17.8's reached `main` through
    `pyproject.toml` and `docs/changelog.md`, tests (`tests.yml`, including
    a build and smoke test of the image), and publishes to PyPI once you
    approve the `pypi` deployment. Then, side by side, it calls
-   `quay-on-tag.yml` to build the image for linux/amd64 and linux/arm64,
-   with an SBOM and provenance, check that it runs on each, and push that
-   image, and creates the GitHub release from the changelog section, each
-   wrapped paragraph joined into one line (a failed image does not hold the
-   release back). If the tests fail or a check
+   `quay-on-tag.yml`, and creates the GitHub release from the changelog
+   section, each wrapped paragraph joined into one line (a failed image
+   does not hold the release back). `quay-on-tag.yml` runs the steps of
+   `tests.yml`'s `container image` job word for word, so every pull request
+   has run them: one build of linux/amd64 and linux/arm64, with an SBOM and
+   provenance, into a registry of the job's own, then
+   `.github/scripts/smoke-image.sh` on each platform. Only then does it log
+   in to Quay, with the `quay` environment's secrets on stdin, and copy
+   that index, by the digest that ran. If the tests fail or a check
    does not pass, nothing is published. `:latest` and GitHub's Latest move
    only to the highest `X.Y.Z` tag. Don't create the release by hand.
 5. Last, `publish.yml` starts `benchmark.yml`, which pushes the benchmark

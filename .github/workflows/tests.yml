@@ -283,15 +283,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: uvx zizmor==1.31.1 --format github .github/workflows
 
-  # The Docker image, built and run as quay-on-tag.yml will push it, but not
-  # pushed. On a tag this workflow runs inside publish.yml, so an image that
-  # does not build or run stops the release before PyPI has it.
+  # The Docker image, built and checked as quay-on-tag.yml will push it,
+  # but not pushed. On a tag this workflow runs inside publish.yml, so an
+  # image that does not build or run stops the release before PyPI has it.
   #
-  # One build makes both platforms, arm64 under QEMU, with an SBOM and
-  # provenance, and pushes them to a registry of the job's own: the
-  # runner's Docker holds one platform at a time and drops attestations.
-  # Each platform is then pulled from it and run. Up to 0.17.13 the image
-  # was amd64 alone, with no SBOM, and neither extra was run.
+  # From the checkout to the smoke script, these are quay-on-tag.yml's own
+  # steps, word for word (tests/test_packaging.py checks it), so a pull
+  # request runs everything a release does but Quay's login and the copy to
+  # Quay. One build makes both platforms, arm64 under QEMU, with an SBOM and
+  # provenance, and pushes them to a registry of the job's own: the runner's
+  # Docker holds one platform at a time and drops attestations. Each
+  # platform is then run from there. Up to 0.17.13 the image was amd64
+  # alone, with no SBOM, and neither extra was run.
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -314,6 +317,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # A release is given its version, already checked against
+      # pyproject.toml; here it is read from there.
+      - name: The version this builds
+        run: echo "VERSION=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
 
       # QEMU runs arm64's build steps, and its image, on this amd64 runner.
       # Its binaries come from the image named here, pinned as the base is;
@@ -350,6 +358,40 @@ jobs:
             exit 1
           fi
 
+      # :latest is the newest final release. Up to 0.17.4 it moved for any
+      # tag without a hyphen, which takes in 1.0.0rc1 and a backport tagged
+      # after a later release. Those keep their own tag and leave :latest be.
+      - name: Is this the newest release?
+        id: latest
+        # GitHub runs a bare `run:` without pipefail, which would let a failed
+        # ls-remote pass for "no newer release" and leave :latest behind.
+        run: |
+          set -o pipefail
+          newest=$(git ls-remote --tags --refs origin \
+            | sed 's#.*refs/tags/##' \
+            | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+            | sort -V | tail -n 1)
+          echo "newest release: ${newest:-none}; this one: $VERSION"
+          if [ "$VERSION" = "$newest" ]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The labels the image carries (version, revision, source and so on),
+      # and the tags a release copies it to.
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: quay.io/cellgeni/adata-cli
+          tags: |
+            type=raw,value=${{ env.VERSION }}
+            type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}
+
+      # No cache from earlier runs, and no secret or token: the context is a
+      # path, so the action passes the build no GitHub token, and nothing has
+      # logged in to Quay yet.
       - name: Build
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -359,6 +401,7 @@ jobs:
           platforms: ${{ env.PLATFORMS }}
           push: true
           tags: ${{ env.CANDIDATE }}
+          labels: ${{ steps.meta.outputs.labels }}
           sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           provenance: mode=max
 
@@ -372,16 +415,15 @@ jobs:
           docker buildx imagetools inspect "$CANDIDATE@$DIGEST" \
             --format '{{ json .SBOM }}' > "$RUNNER_TEMP/sbom.json"
           python3 - <<'PY'
-          import json, os, re, sys, tomllib
+          import json, os, re, sys
           sboms = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "sbom.json")))
-          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
           dockerfile = open("Dockerfile").read().replace("\\\n", " ")
           pinned = dict(
               arg.split("=", 1)
               for line in re.findall(r"apt-get install ([^&]*)", dockerfile)
               for arg in line.split() if "=" in arg
           )
-          wanted = {"pyadata-cli": version, "pandas": None, "scipy": None, "pyarrow": None, **pinned}
+          wanted = {"pyadata-cli": os.environ["VERSION"], "pandas": None, "scipy": None, "pyarrow": None, **pinned}
           built = set(os.environ["PLATFORMS"].split(","))
           if set(sboms) != built:
               sys.exit(f"SBOMs for {sorted(sboms)}, but built {sorted(built)}")
@@ -399,24 +441,15 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          version=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
-          image="$CANDIDATE@$DIGEST"
           for platform in ${PLATFORMS//,/ }; do
             echo "::group::$platform"
-            export DOCKER_DEFAULT_PLATFORM=$platform
-            machine=$(docker run --rm "$image" uname -m)
-            case "$platform:$machine" in
-              linux/amd64:x86_64 | linux/arm64:aarch64) ;;
-              *) echo "::error::$platform ran as $machine"; exit 1 ;;
-            esac
-            bash .github/scripts/smoke-image.sh "$image" "$version"
-            docker run --rm --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp "$image" \
-              python -c "import pandas, scipy.sparse, pyarrow.parquet"
+            bash .github/scripts/smoke-image.sh "$CANDIDATE@$DIGEST" "$VERSION" "$platform"
             echo "::endgroup::"
           done
 
-      # Each extra converting in the image, on each platform, with the
-      # suite's fixtures as input and anndata reading back the output.
+      # The pull request's own: each extra converting in the image, on each
+      # platform, with the suite's fixtures as input and anndata reading back
+      # the output. Not in the release job, which installs nothing.
       - name: Set up uv
         uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:

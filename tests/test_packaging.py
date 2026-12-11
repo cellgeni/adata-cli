@@ -66,7 +66,9 @@ def _workflow_uvs() -> set:
 def _image_uv() -> str:
     """The uv in the image's base, which runs `uv sync` there."""
     (base,) = re.findall(r"^FROM\s+(\S+)", (ROOT / "Dockerfile").read_text(), re.M)
-    return re.fullmatch(r"ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)-\S+@sha256:[0-9a-f]{64}", base)[1]
+    found = re.fullmatch(r"ghcr\.io/astral-sh/uv:(\d+\.\d+\.\d+)-\S+@sha256:[0-9a-f]{64}", base)
+    assert found, f"{base} names no uv version: say here which uv the image runs"
+    return found[1]
 
 
 @dataclass
@@ -235,13 +237,17 @@ PLATFORMS = "linux/amd64,linux/arm64"
 DIGEST_PINNED = re.compile(r"\S+@sha256:[0-9a-f]{64}")
 
 
+def _uses(steps, action):
+    return [s for s in steps if s.get("uses", "").startswith(f"{action}@")]
+
+
 @pytest.mark.parametrize("workflow, job", IMAGE_JOBS, ids=["pull request", "release"])
 def test_each_image_job_builds_every_platform_with_an_sbom_and_runs_each(workflow, job):
     """F242: the image was built for amd64 alone and carried no SBOM or
     provenance, and the job that checked it ran neither the arm64 image nor
     either extra. Both jobs now build linux/amd64 and linux/arm64 in one
-    build, with an SBOM and provenance, into the job's own registry; run
-    the smoke script on each platform; and the pull request's job converts
+    build, with an SBOM and provenance, into the job's own registry, and run
+    the smoke script on each platform; the pull request's job also converts
     with each extra on each platform (tests/test_image.py). The images that
     do the work (QEMU, the registry, the SBOM's scanner) are pinned by
     digest, as the base is."""
@@ -249,7 +255,7 @@ def test_each_image_job_builds_every_platform_with_an_sbom_and_runs_each(workflo
     steps = spec["steps"]
     assert spec["env"]["PLATFORMS"] == PLATFORMS
 
-    (build,) = [s for s in steps if s.get("uses", "").startswith("docker/build-push-action@")]
+    (build,) = _uses(steps, "docker/build-push-action")
     options = build["with"]
     assert options["platforms"] == "${{ env.PLATFORMS }}"
     assert options.get("push") is True and "load" not in options
@@ -260,17 +266,117 @@ def test_each_image_job_builds_every_platform_with_an_sbom_and_runs_each(workflo
 
     registry = spec["services"]["registry"]
     assert DIGEST_PINNED.fullmatch(registry["image"]) and registry["ports"] == ["5000:5000"]
-    (qemu,) = [s for s in steps if s.get("uses", "").startswith("docker/setup-qemu-action@")]
+    (qemu,) = _uses(steps, "docker/setup-qemu-action")
     assert DIGEST_PINNED.fullmatch(qemu["with"]["image"])
     assert qemu["with"]["platforms"] == "arm64"
     assert str(qemu["with"]["cache-image"]).lower() == "false", "no cache in a release job"
-    (buildx,) = [s for s in steps if s.get("uses", "").startswith("docker/setup-buildx-action@")]
+    (buildx,) = _uses(steps, "docker/setup-buildx-action")
     assert buildx["with"]["driver-opts"] == "network=host", "the builder reaches the registry"
 
-    smoke = [s for s in steps if "smoke-image.sh" in s.get("run", "")]
-    assert len(smoke) == 1
-    script = smoke[0]["run"]
-    assert "DOCKER_DEFAULT_PLATFORM" in script and "PLATFORMS" in script
-    assert steps.index(build) < steps.index(smoke[0])
-    assert smoke[0]["env"]["DIGEST"] == "${{ steps.build.outputs.digest }}"
-    assert build["id"] == "build"
+    (smoke,) = [s for s in steps if "smoke-image.sh" in s.get("run", "")]
+    assert steps.index(build) < steps.index(smoke)
+    assert smoke["env"]["DIGEST"] == f"${{{{ steps.{build['id']}.outputs.digest }}}}"
+    assert "for platform in ${PLATFORMS//,/ }" in smoke["run"]
+    assert 'smoke-image.sh "$CANDIDATE@$DIGEST" "$VERSION" "$platform"' in smoke["run"]
+
+
+def _release_only(step) -> bool:
+    """Quay's login and the copy to Quay: what only a release runs."""
+    return "secrets." in str(step) or "imagetools create" in step.get("run", "")
+
+
+def test_a_release_runs_the_pull_requests_image_steps_and_then_only_login_and_copy():
+    """F242: every pull request runs, word for word, the steps that build
+    and check the image a release pushes: both platforms, the SBOM and
+    provenance, the job's own registry, and the smoke script on each
+    platform. All a tag adds is Quay's login and one copy, by digest, of
+    what ran, so a mistake anywhere else shows on a pull request."""
+    pull_request = _load("tests.yml")["jobs"]["image"]
+    release = _load("quay-on-tag.yml")["jobs"]["docker"]
+
+    shared = [s for s in release["steps"] if not _release_only(s)]
+    order = [pull_request["steps"].index(s) for s in shared if s in pull_request["steps"]]
+    assert len(order) == len(shared), [s.get("name", s.get("uses")) for s in shared if s not in pull_request["steps"]]
+    assert order == sorted(order), "in the same order"
+    smoke = next(s for s in shared if "smoke-image.sh" in s.get("run", ""))
+    assert shared[-1] is smoke, "a release runs nothing of its own before the smoke script"
+
+    login, copy = release["steps"][len(shared):]
+    assert [s for s in release["steps"] if _release_only(s)] == [login, copy]
+    assert "imagetools create" in copy["run"] and '"$CANDIDATE@$DIGEST"' in copy["run"]
+    assert pull_request["services"] == release["services"]
+    assert {k: v for k, v in release["env"].items() if k != "VERSION"} == pull_request["env"]
+    assert release["env"]["VERSION"] == "${{ inputs.version }}"
+    assert "environment" not in pull_request and release["environment"] == "quay"
+
+
+def test_quays_secrets_reach_only_the_login_and_go_to_it_on_stdin():
+    """F242: Quay's credentials go to `docker login` through the login
+    step's environment and its stdin, never on a command line or to an
+    action; the build before it gets no secret, token or build argument
+    (provenance at mode=max records the build's arguments), and runs from a
+    path, for which build-push-action passes no GitHub token."""
+    release = _load("quay-on-tag.yml")["jobs"]["docker"]
+    steps = release["steps"]
+    holding = [s for s in steps if "secrets." in str(s)]
+    assert len(holding) == 1
+    (login,) = holding
+    assert login["env"] == {
+        "QUAY_USERNAME": "${{ secrets.QUAY_USERNAME }}",
+        "QUAY_TOKEN": "${{ secrets.QUAY_TOKEN }}",
+    }
+    assert "--password-stdin" in login["run"] and "secrets." not in login["run"]
+    assert '"$QUAY_TOKEN" |' in login["run"], "the token goes in on stdin"
+    assert not _uses(steps, "docker/login-action")
+
+    (build,) = _uses(steps, "docker/build-push-action")
+    assert build["with"]["context"] == "."
+    assert not {"secrets", "secret-files", "secret-envs", "build-args", "ssh", "github-token"} & set(build["with"])
+    smoke = next(s for s in steps if "smoke-image.sh" in s.get("run", ""))
+    assert steps.index(build) < steps.index(smoke) < steps.index(login)
+
+
+def _stand_in_docker(tmp_path, machine):
+    """A `docker` on PATH that logs each call and answers as an image would,
+    with `uname -m` answering `machine`."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "calls"
+    (bin_dir / "docker").write_text(
+        "#!/bin/sh\n"
+        # One line a call, though an argument (python -c's code) spans lines.
+        f"printf '%s\\n' \"$(echo \"$*\" | tr '\\n' ' ')\" >> \"{log}\"\n"
+        'case "$*" in\n'
+        f'  *"uname -m") echo {machine} ;;\n'
+        '  *"adata --version") echo 9.9.9 ;;\n'
+        '  *"id -u") echo 10001 ;;\n'
+        "esac\n"
+    )
+    (bin_dir / "docker").chmod(0o755)
+    return log, f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+
+
+@pytest.mark.parametrize(
+    "platform, machine, ok",
+    [("linux/arm64", "aarch64", True), ("linux/amd64", "x86_64", True),
+     ("linux/arm64", "x86_64", False), ("linux/s390x", "s390x", False)],
+)
+def test_the_smoke_script_runs_every_check_on_the_platform_it_names(tmp_path, platform, machine, ok):
+    """F242: the smoke script ran whatever Docker picked, so the arm64 image
+    was never run. Given a platform it now runs each check on that
+    platform's image, after checking that the image runs as that machine,
+    and loads each extra through adata's own code."""
+    log, path = _stand_in_docker(tmp_path, machine)
+    done = subprocess.run(
+        ["bash", str(ROOT / ".github" / "scripts" / "smoke-image.sh"), "image@sha256:1", "9.9.9", platform],
+        env={**os.environ, "PATH": path, "RUNNER_TEMP": str(tmp_path)},
+        capture_output=True, text=True,
+    )
+    assert (done.returncode == 0) is ok, done.stdout + done.stderr
+    calls = log.read_text().splitlines() if log.exists() else []
+    assert all(c.startswith(f"run --rm --platform {platform} ") for c in calls), calls
+    if ok:
+        assert len(calls) > 5
+        assert any("pyarrow.parquet" in c and "scipy.sparse" in c and "--read-only" in c for c in calls)
+    else:
+        assert len(calls) <= 1, "nothing runs on a platform it cannot name, or the wrong machine"

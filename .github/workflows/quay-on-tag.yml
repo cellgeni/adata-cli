@@ -31,11 +31,14 @@ jobs:
     permissions:
       contents: read
 
-    # As in tests.yml's `container image` job, one build makes both
-    # platforms, with an SBOM and provenance, into a registry of the job's
-    # own, and each platform is run from there. Then that index, by the
-    # digest that ran, is copied to Quay, so nothing is rebuilt after the
-    # check. Up to 0.17.13 the image was amd64 alone, with no SBOM.
+    # Up to the smoke script, these are the steps of tests.yml's `container
+    # image` job, word for word (tests/test_packaging.py checks it), which
+    # every pull request runs: one build makes both platforms, with an SBOM
+    # and provenance, into a registry of the job's own, and each platform is
+    # run from there. Only the last two steps are a release's own: Quay's
+    # login, and one copy of that index to Quay, by the digest that ran, so
+    # nothing is rebuilt after the check. Up to 0.17.13 the image was amd64
+    # alone, with no SBOM.
     services:
       registry:
         image: registry:3.1.4@sha256:638d463b27fba27db23aede408d3460dbf887a5062d5035d05cfeea5505df1e7
@@ -43,6 +46,7 @@ jobs:
           - 5000:5000
 
     env:
+      VERSION: ${{ inputs.version }}
       PLATFORMS: linux/amd64,linux/arm64
       CANDIDATE: localhost:5000/adata-cli:candidate
 
@@ -66,13 +70,31 @@ jobs:
         with:
           driver-opts: network=host
 
+      # Docker's own reading of .dockerignore: the context, copied whole
+      # into an empty image and written out here.
+      - name: The build context holds only what the image needs
+        run: |
+          printf 'FROM scratch\nCOPY . /\n' > "$RUNNER_TEMP/context.Dockerfile"
+          docker buildx build --file "$RUNNER_TEMP/context.Dockerfile" \
+            --output "type=local,dest=$RUNNER_TEMP/context" .
+          du -sh "$RUNNER_TEMP/context"
+          found=$(cd "$RUNNER_TEMP/context" && find . -mindepth 1 -maxdepth 1 \
+            | sed 's#^\./##' | LC_ALL=C sort | tr '\n' ' ')
+          expected=".python-version LICENSE README.md pyproject.toml src uv.lock "
+          if [ "$found" != "$expected" ]; then
+            echo "::error::the build context holds $found; expected $expected"
+            exit 1
+          fi
+          if find "$RUNNER_TEMP/context" -name __pycache__ | grep -q .; then
+            echo "::error::the build context holds compiled Python"
+            exit 1
+          fi
+
       # :latest is the newest final release. Up to 0.17.4 it moved for any
       # tag without a hyphen, which takes in 1.0.0rc1 and a backport tagged
       # after a later release. Those keep their own tag and leave :latest be.
       - name: Is this the newest release?
         id: latest
-        env:
-          VERSION: ${{ inputs.version }}
         # GitHub runs a bare `run:` without pipefail, which would let a failed
         # ls-remote pass for "no newer release" and leave :latest behind.
         run: |
@@ -88,19 +110,20 @@ jobs:
             echo "latest=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # The labels the image carries (version, revision, source and so on),
+      # and the tags a release copies it to.
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: quay.io/cellgeni/adata-cli
           tags: |
-            type=raw,value=${{ inputs.version }}
+            type=raw,value=${{ env.VERSION }}
             type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}
 
-      # Built into the job's registry, checked, and then that same index is
-      # copied to Quay: nothing is rebuilt after the check. No cache from
-      # earlier runs: a release image is built from the pinned base, Debian
-      # packages, duckdb and lock alone.
+      # No cache from earlier runs, and no secret or token: the context is a
+      # path, so the action passes the build no GitHub token, and nothing has
+      # logged in to Quay yet.
       - name: Build
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -114,32 +137,55 @@ jobs:
           sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           provenance: mode=max
 
-      - name: The image runs on each platform, as its own user and as the caller's
+      # The SBOM is syft's reading of each platform's image, so it also
+      # says what is installed: the package at this version, both extras,
+      # and each Debian package at the version the Dockerfile pins.
+      - name: Each platform's SBOM lists the package, the extras and the pinned Debian packages
         env:
-          VERSION: ${{ inputs.version }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          image="$CANDIDATE@$DIGEST"
+          docker buildx imagetools inspect "$CANDIDATE@$DIGEST" \
+            --format '{{ json .SBOM }}' > "$RUNNER_TEMP/sbom.json"
+          python3 - <<'PY'
+          import json, os, re, sys
+          sboms = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "sbom.json")))
+          dockerfile = open("Dockerfile").read().replace("\\\n", " ")
+          pinned = dict(
+              arg.split("=", 1)
+              for line in re.findall(r"apt-get install ([^&]*)", dockerfile)
+              for arg in line.split() if "=" in arg
+          )
+          wanted = {"pyadata-cli": os.environ["VERSION"], "pandas": None, "scipy": None, "pyarrow": None, **pinned}
+          built = set(os.environ["PLATFORMS"].split(","))
+          if set(sboms) != built:
+              sys.exit(f"SBOMs for {sorted(sboms)}, but built {sorted(built)}")
+          for platform, sbom in sorted(sboms.items()):
+              found = {}
+              for package in sbom["SPDX"]["packages"]:
+                  found.setdefault(package["name"], set()).add(package.get("versionInfo"))
+              for name, want in wanted.items():
+                  if name not in found or (want and want not in found[name]):
+                      sys.exit(f"{platform}: the SBOM has {name} {sorted(found.get(name, []))}, not {want or 'any version'}")
+              print(f"{platform}: {len(sbom['SPDX']['packages'])} packages, all of {sorted(wanted)} as pinned")
+          PY
+
+      - name: The image runs on each platform, as its own user and as the caller's
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
           for platform in ${PLATFORMS//,/ }; do
             echo "::group::$platform"
-            export DOCKER_DEFAULT_PLATFORM=$platform
-            machine=$(docker run --rm "$image" uname -m)
-            case "$platform:$machine" in
-              linux/amd64:x86_64 | linux/arm64:aarch64) ;;
-              *) echo "::error::$platform ran as $machine"; exit 1 ;;
-            esac
-            bash .github/scripts/smoke-image.sh "$image" "$VERSION"
-            docker run --rm --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp "$image" \
-              python -c "import pandas, scipy.sparse, pyarrow.parquet"
+            bash .github/scripts/smoke-image.sh "$CANDIDATE@$DIGEST" "$VERSION" "$platform"
             echo "::endgroup::"
           done
 
-      - name: Login to Quay
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: quay.io
-          username: ${{ secrets.QUAY_USERNAME }}
-          password: ${{ secrets.QUAY_TOKEN }}
+      # The release's own two steps. Quay's secrets reach only this one,
+      # through its environment, and go to `docker login` on stdin.
+      - name: Log in to Quay
+        env:
+          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+          QUAY_TOKEN: ${{ secrets.QUAY_TOKEN }}
+        run: printf '%s' "$QUAY_TOKEN" | docker login quay.io --username "$QUAY_USERNAME" --password-stdin
 
       # One copy of the index that ran, under every tag, with its SBOM and
       # provenance; then Quay is asked what each tag now names.

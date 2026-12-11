@@ -362,14 +362,18 @@ an item to Released when its tag is out.
     Docker image), builds and publishes to PyPI once the maintainer
     approves. If the tests fail or a check does not pass, nothing is
     published;
-  - then, side by side, calls `quay-on-tag.yml` to build the image for
-    linux/amd64 and linux/arm64, with an SBOM and provenance, check that it
-    runs on each, and push that image to `quay.io/cellgeni/adata-cli`, and
-    creates the GitHub release with the changelog section as its notes,
-    each wrapped paragraph joined into one line (a failed image does not
-    hold the release back). `:latest` and GitHub's Latest move only to the
-    highest `X.Y.Z` tag. Don't create the release by hand: that step was
-    missed from 0.12.0 on, and releases had to be backfilled;
+  - then, side by side, calls `quay-on-tag.yml` and creates the GitHub
+    release with the changelog section as its notes, each wrapped paragraph
+    joined into one line (a failed image does not hold the release back).
+    `quay-on-tag.yml` runs the steps of `tests.yml`'s `container image`
+    job, word for word, so every pull request has run them: one build of
+    linux/amd64 and linux/arm64, with an SBOM and provenance, into a
+    registry of the job's own, then `.github/scripts/smoke-image.sh` on each
+    platform. Only then does it log in to Quay, with the `quay`
+    environment's secrets on stdin, and copy that index, by the digest that
+    ran, to `quay.io/cellgeni/adata-cli`. `:latest` and GitHub's Latest move
+    only to the highest `X.Y.Z` tag. Don't create the release by hand: that
+    step was missed from 0.12.0 on, and releases had to be backfilled;
   - last, starts `benchmark.yml`, which reruns `benchmarks/`, pushes the
     results (`docs/reference/benchmarks.md` and
     `docs/benchmarks/<tag>.json`) to a branch `benchmark/<tag>`, and appends
