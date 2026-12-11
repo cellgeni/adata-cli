@@ -48,6 +48,7 @@ from adata.storage import (
     copy_attrs,
     create_dataset,
     dataset_create_kwargs,
+    entry_read_size,
     fit_chunks,
     is_dataset,
     is_group,
@@ -409,8 +410,11 @@ def cast_sparse(
         _sparse_dataset(group, "indices", index_dtype, nnz, source_indices)
     )
 
-    for start in range(0, nnz, chunk):
-        end = min(start + chunk, nnz)
+    read_entries = entry_read_size(chunk, entry_bytes=(
+        max(source_data.dtype.itemsize, data_dtype.itemsize)
+        + max(source_indices.dtype.itemsize, index_dtype.itemsize)))
+    for start in range(0, nnz, read_entries):
+        end = min(start + read_entries, nnz)
         out_data.write(np.asarray(source_data[start:end]).astype(data_dtype, copy=False))
         out_indices.write(
             np.asarray(source_indices[start:end]).astype(index_dtype, copy=False)
@@ -504,8 +508,8 @@ def transpose_sparse_streaming(
 
     1. count nonzeros per output major, by streaming `indices` alone. That
        gives the output `indptr` by cumulative sum.
-    2. stream the input again, `chunk` entries at a time, splitting each
-       block's entries into buckets by which slice of the output they land
+    2. stream the input again, with a byte floor on source reads but at most
+       `chunk` entries per scatter, splitting entries into buckets by which slice of the output they land
        in, and write each bucket's share into its fixed region of a scratch
        file (`csr_build.BucketSorter`).
     3. read one bucket at a time, sort it, and append to the output in order.
@@ -528,9 +532,12 @@ def transpose_sparse_streaming(
 
     # Pass 1: how many entries land in each output major.
     counts = np.zeros(n_major_out, dtype=np.int64)
-    for start in range(0, nnz, chunk):
-        block = np.asarray(source_indices[start : min(start + chunk, nnz)], dtype=np.int64)
-        count_keys(counts, block)
+    read_entries = entry_read_size(chunk, entry_bytes=max(8, source_indices.dtype.itemsize))
+    for start in range(0, nnz, read_entries):
+        block = np.asarray(source_indices[start : min(start + read_entries, nnz)], dtype=np.int64)
+        for offset in range(0, len(block), chunk):
+            count_keys(counts, block[offset:offset + chunk])
+        del block
     out_indptr = np.concatenate(([0], np.cumsum(counts)))
 
     bounds = _transpose_bounds(out_indptr, chunk=chunk, bucket_entries=bucket_entries)
@@ -555,18 +562,25 @@ def transpose_sparse_streaming(
     with bucket_scratch(dst_parent) as scratch:
         sorter = BucketSorter(scratch, out_indptr, bounds, src.dtype)
 
-        # Pass 2: scatter the input into buckets, `chunk` entries at a time.
+        # Pass 2: scatter the input into buckets. Source reads use the byte
+        # floor; bucket boundaries and reads still use the requested chunk.
         # It stepped by majors of average size, so on a skewed matrix a step
         # covered several majors far above the average -- adjacent genes
         # expressed in every cell -- and read many times the chunk at once,
         # more as n_obs grew (F077). A major holding more than the chunk is
         # split across blocks.
-        for start in range(0, nnz, chunk):
-            end = min(start + chunk, nnz)
+        read_entries = entry_read_size(chunk, entry_bytes=max(8, source_indices.dtype.itemsize) + src.dtype.itemsize)
+        for start in range(0, nnz, read_entries):
+            end = min(start + read_entries, nnz)
             minor = np.asarray(source_indices[start:end], dtype=np.int64)
             values = np.asarray(source_data[start:end])
-            # The input's minor axis is the output's major one.
-            sorter.add(minor, _majors_of(indptr, start, end), values)
+            # The input's minor axis is the output's major one. Keep the
+            # scatter's sort and record arrays at the original chunk size.
+            for offset in range(0, end - start, chunk):
+                stop = min(offset + chunk, end - start)
+                sorter.add(minor[offset:stop], _majors_of(indptr, start + offset, start + stop),
+                           values[offset:stop])
+            del minor, values
 
         # Pass 3: each bucket in turn, in output order, written a whole
         # shard at a time: a bucket at a time rewrote the shard (F036).
@@ -1137,7 +1151,9 @@ def plan_conversion(
     report: Optional[CastReport] = None
     if dtype is not None and data_dtype != src.dtype:
         values = src.obj["data"] if src.sparse else src.obj
-        report = check_cast(values, data_dtype, chunk=chunk, rows=chunk_rows)
+        read_entries = (entry_read_size(chunk, entry_bytes=max(src.dtype.itemsize, data_dtype.itemsize))
+                        if src.sparse else chunk)
+        report = check_cast(values, data_dtype, chunk=read_entries, rows=chunk_rows)
         message = report.describe(src.dtype, data_dtype)
         if not report.lossless and not force:
             raise ValueError(f"{name}: {message}. Pass --force to convert anyway.")

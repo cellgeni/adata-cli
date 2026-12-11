@@ -1716,6 +1716,20 @@ def _is_string_src(src: Any) -> bool:
 #: million-row copy spends nearly all of its time waiting. 32 MiB sits
 #: comfortably above a typical 1 MiB Lustre stripe while bounding peak memory.
 TARGET_READ_BYTES = 32 * 1024 * 1024
+SPARSE_READ_BYTES = TARGET_READ_BYTES
+
+
+def entry_read_size(entries: int, *, entry_bytes: int, minimum_bytes: Optional[int] = None) -> int:
+    """A sparse input read's entry count, with a byte-aware filesystem floor.
+
+    `entries` is the command's requested block, never reduced here.
+    Callers include every simultaneously read array and any wider cast in
+    `entry_bytes`. This sizes source reads only: sorting buckets and their
+    workspace retain their own limits, even when reads are made larger.
+    """
+    floor = SPARSE_READ_BYTES if minimum_bytes is None else minimum_bytes
+    return max(1, int(entries), int(floor) // max(1, int(entry_bytes)))
+
 
 #: Fallback width of a variable-length string element, used only when the
 #: real width cannot be sampled. h5py reports `itemsize` 8 for vlen strings

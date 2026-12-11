@@ -32,6 +32,21 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 sparse read sizing
+
+Work is isolated on `codex/0.18-read-sizing`, above the gzip writer and the
+merged B11 audit (`b470486`). Source reads in concat/recast use the common
+32 MiB byte floor; scratch buckets keep their existing limits. CSR concat
+coalesces whole small rows and bounds temporaries for long empty runs.
+
+- [x] Account for data/index widths and widened casts, while preserving
+  output layout and separating reads from bucket planning and bucket reads.
+- [x] scipy/anndata and physical-I/O checks; full unit coverage: 5,047
+  passed, 9 skipped, 96.38%; cost guards: 287 passed, 1 skipped, Python
+  3.12.13. Scatter/count/sort batches retain their original sizes; source
+  buffers are released before the next block is read.
+- [ ] Record end-to-end local/Lustre evidence with the final baseline.
+
 ### 0.18 worker foundation
 
 Work is isolated on `codex/0.18-workers`, based on `214c623` (B10 merged).

@@ -60,6 +60,7 @@ from adata.storage import (
     copy_tree,
     create_dataset,
     dataset_create_kwargs,
+    entry_read_size,
     fit_chunks,
     is_dataset,
     is_zarr_group,
@@ -870,6 +871,35 @@ def _entries_per_block(nnz: int, n_major: int, chunk_rows: int) -> int:
     return max(1, chunk_rows) * max(1, -(-nnz // max(1, n_major)))
 
 
+def _input_entry_bytes(source: Any, dtype: Any = None) -> int:
+    """Data and indices held by concat, including their widened types."""
+    data = source["data"].dtype
+    values = max(data.itemsize, np.dtype(dtype).itemsize if dtype is not None else 0)
+    return values + max(8, source["indices"].dtype.itemsize)
+
+
+def _csr_row_blocks(indptr: np.ndarray, chunk_rows: int, entry_bytes: int) -> Iterator[Tuple[int, int]]:
+    """Coalesce small CSR row reads without changing a large row's sort.
+
+    A block still owns whole rows, so column remapping can sort each row
+    once. Only add rows while their entries fit the read floor. Empty rows
+    count against a separate pointer/count allowance: a long empty tail
+    must not create a whole-axis count or arange temporary.
+    """
+    if chunk_rows < 1:
+        raise ValueError("--chunk must be at least 1.")
+    floor = entry_read_size(1, entry_bytes=entry_bytes)
+    row_limit = max(chunk_rows, entry_read_size(1, entry_bytes=32))
+    start, rows = 0, len(indptr) - 1
+    while start < rows:
+        end = min(start + chunk_rows, rows)
+        if int(indptr[end]) - int(indptr[start]) < floor:
+            stop = int(np.searchsorted(indptr, int(indptr[start]) + floor, side="right")) - 1
+            end = max(end, min(stop, start + row_limit, rows))
+        yield start, end
+        start = end
+
+
 def _concat_sparse(
     dst_parent: Any,
     name: str,
@@ -905,12 +935,10 @@ def _concat_sparse(
         source = inputs.get(i, path)
         src_indptr = np.asarray(source["indptr"][...], dtype=np.int64)
         src_data, src_indices = source["data"], source["indices"]
-        n_src_rows = len(src_indptr) - 1
         kept_cols = col_map[col_map >= 0]
         increasing = bool(np.all(kept_cols[1:] > kept_cols[:-1]))
 
-        for start in range(0, n_src_rows, chunk_rows):
-            end = min(start + chunk_rows, n_src_rows)
+        for start, end in _csr_row_blocks(src_indptr, chunk_rows, _input_entry_bytes(source, dtype)):
             lo, hi = int(src_indptr[start]), int(src_indptr[end])
             block_idx = (
                 np.asarray(src_indices[lo:hi], dtype=np.int64)
@@ -921,24 +949,31 @@ def _concat_sparse(
                 np.asarray(src_data[lo:hi]) if hi > lo else np.empty(0, dtype=dtype)
             )
 
-            rows = np.repeat(
-                np.arange(end - start), np.diff(src_indptr[start : end + 1])
-            )
-            mapped = col_map[block_idx]
-            keep = mapped >= 0
-            rows, mapped, values = rows[keep], mapped[keep], block_data[keep]
-            if not increasing:
-                # Rows stay in order and each row's entries sort by target
-                # column: one sort per block, not one per row.
-                order = np.lexsort((mapped, rows))
-                mapped, values = mapped[order], values[order]
+            # Coalescing disk reads must not coalesce sorting/count arrays.
+            for first in range(start, end, chunk_rows):
+                last = min(first + chunk_rows, end)
+                begin, stop = int(src_indptr[first]) - lo, int(src_indptr[last]) - lo
+                rows = np.repeat(
+                    np.arange(last - first), np.diff(src_indptr[first : last + 1])
+                )
+                mapped = col_map[block_idx[begin:stop]]
+                keep = mapped >= 0
+                rows, mapped, values = rows[keep], mapped[keep], block_data[begin:stop][keep]
+                if not increasing:
+                    # Rows stay in order and each row's entries sort by target
+                    # column: one sort per block, not one per row.
+                    order = np.lexsort((mapped, rows))
+                    mapped, values = mapped[order], values[order]
+                    del order
 
-            counts = np.bincount(rows, minlength=end - start)
-            indptr[row + 1 : row + 1 + end - start] = nnz + np.cumsum(counts)
-            row += end - start
-            nnz += int(counts.sum())
-            _append(out_indices, mapped)
-            _append(out_data, values.astype(dtype))
+                counts = np.bincount(rows, minlength=last - first)
+                indptr[row + 1 : row + 1 + last - first] = nnz + np.cumsum(counts)
+                row += last - first
+                nnz += int(counts.sum())
+                _append(out_indices, mapped)
+                _append(out_data, values.astype(dtype))
+                del rows, mapped, values, keep, counts
+            del block_data, block_idx
         # Let go of this input's pointers before reading the next one's,
         # rather than hold both: 8 bytes a row more at the peak.
         del src_indptr
@@ -1202,14 +1237,21 @@ def _concat_csc(
                 src_data, src_indices = source["data"], source["indices"]
                 first = int(src_indptr[0]) if src_indptr.size else 0
                 stored = int(src_indptr[-1]) if src_indptr.size else 0
-                for lo in range(first, stored, entries):
-                    hi = min(lo + entries, stored)
-                    cols = np.searchsorted(src_indptr, np.arange(lo, hi), side="right") - 1
-                    target = col_map[cols]
-                    keep = target >= 0
-                    rows = np.asarray(src_indices[lo:hi], dtype=np.int64)[keep] + offset
-                    values = np.asarray(src_data[lo:hi])[keep].astype(dtype, copy=False)
-                    buckets.add(target[keep], rows, values)
+                read_entries = entry_read_size(entries, entry_bytes=_input_entry_bytes(source, dtype))
+                for lo in range(first, stored, read_entries):
+                    hi = min(lo + read_entries, stored)
+                    block_idx = np.asarray(src_indices[lo:hi], dtype=np.int64)
+                    block_data = np.asarray(src_data[lo:hi])
+                    for begin in range(0, hi - lo, entries):
+                        end = min(begin + entries, hi - lo)
+                        cols = np.searchsorted(src_indptr, np.arange(lo + begin, lo + end), side="right") - 1
+                        target = col_map[cols]
+                        keep = target >= 0
+                        rows = block_idx[begin:end][keep] + offset
+                        values = block_data[begin:end][keep].astype(dtype, copy=False)
+                        buckets.add(target[keep], rows, values)
+                        del cols, target, keep, rows, values
+                    del block_idx, block_data
                 offset += n_src_rows
             for rows, values in buckets.runs(entries):
                 _append(out_indices, rows.astype(index_dtype, copy=False))
@@ -1505,13 +1547,19 @@ def _entries_on(obj: Any, col_map: np.ndarray, entries: int) -> Iterator[Tuple[n
     indptr = np.asarray(obj["indptr"][...], dtype=np.int64)
     first = int(indptr[0]) if indptr.size else 0
     stored = int(indptr[-1]) if indptr.size else 0
-    for lo in range(first, stored, entries):
-        hi = min(lo + entries, stored)
-        major = col_map[np.searchsorted(indptr, np.arange(lo, hi), side="right") - 1]
-        minor = col_map[np.asarray(obj["indices"][lo:hi], dtype=np.int64)]
-        values = np.asarray(obj["data"][lo:hi])
-        keep = (major >= 0) & (minor >= 0)
-        yield major[keep], minor[keep], values[keep]
+    read_entries = entry_read_size(entries, entry_bytes=_input_entry_bytes(obj))
+    for lo in range(first, stored, read_entries):
+        hi = min(lo + read_entries, stored)
+        block_idx = np.asarray(obj["indices"][lo:hi], dtype=np.int64)
+        block_data = np.asarray(obj["data"][lo:hi])
+        for begin in range(0, hi - lo, entries):
+            end = min(begin + entries, hi - lo)
+            major = col_map[np.searchsorted(indptr, np.arange(lo + begin, lo + end), side="right") - 1]
+            minor = col_map[block_idx[begin:end]]
+            keep = (major >= 0) & (minor >= 0)
+            yield major[keep], minor[keep], block_data[begin:end][keep]
+            del major, minor, keep
+        del block_idx, block_data
 
 
 #: Seeds for the two halves of a sparse entry's 128-bit digest.

@@ -920,6 +920,14 @@ whole one at a time:
   A MuData conversion, which has no `--chunk`, reads 32 MiB of `data` and
   `indices` a block, the least `subset` reads (or a row's entries, if a
   row holds more on average).
+- Sparse source reads in `concat` and `recast` also use a 32 MiB target,
+  counting data and indices together and allowing for widened values.
+  Requested blocks larger than that remain larger. CSR concat adds whole
+  rows only while they fit; a requested row block or single row already
+  larger than the target retains its existing size. Long empty runs have
+  a separate bound on their pointer/count arrays. CSC concat and recast's
+  transpose keep their sorting buckets and bucket reads at the original
+  sizes: larger source reads do not enlarge that scratch workspace.
 - A Zarr v3 shard's index is read once per command, not once a read.
 
 ## Zarr format selection

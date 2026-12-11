@@ -287,6 +287,12 @@ These are easy to break without any test noticing straight away:
   command budget and remain held while results wait or are being consumed.
   Close the iterator on early exit, and do not retain yielded blocks.
 
+- **Keep sparse read size separate from sorting workspace.**
+  `storage.entry_read_size` gives source reads a 32 MiB floor, accounting
+  for all arrays read together and widened dtypes. Do not pass that larger
+  size to transpose/CSC scatters, sorts, bucket planning or bucket reads. CSR concat keeps
+  whole rows for canonical sorting and separately bounds empty-row counts.
+
 ## Tests
 
 - `tests/conftest.py::new_store` is parametrised over `h5ad`, `zarr2` and
