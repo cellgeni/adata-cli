@@ -353,8 +353,15 @@ def iter_entries(
     Values are int64 for `integer` and `pattern` (all ones) files and float64
     for `real` ones. Coordinates are checked against the size line, and the
     number of entries against the count it gives.
+
+    One triple per input block, at any thread count. The block is parsed in
+    spans (`_parse_spans`), on workers when there are any, and the spans'
+    entries are gathered back here in file order. Yielded span by span, a
+    file not grouped by output row took one bucket write per span instead of
+    one per block: 157 scratch writes where 4 had done (`BucketSorter.add`).
     """
     seen = 0
+    value_dtype = np.float64 if header.field == "real" else np.int64
     with open_binary(header.path) as fh:
         line = _skip_header(fh, header.path)[4] + 1
         blocks = iter_line_blocks(fh, block_bytes, MAX_LINE_BYTES)
@@ -365,23 +372,41 @@ def iter_entries(
                 raise line_too_long(header.path, line, MAX_LINE_BYTES) from None
             if block is None:
                 break
+            newlines = block.count(b"\n")
             spans = _parse_spans(block)
             task_bytes = max((end - start for start, end in spans), default=0) * PARSE_EXPANSION + (1 << 16)
             tasks = _parse_tasks(block, header, line, spans)
+            # Room for the block's entries; each span's arrays are let go
+            # once copied in. Every bound holds: an entry is a line of two
+            # fields and a space at least, so four bytes with its newline
+            # (three for a last line without one), and no more may arrive
+            # than the size line has left.
+            room = max(0, min(newlines + 1, (len(block) + 1) // 4, header.nnz - seen))
+            gathered = (
+                np.empty(room, dtype=np.int64),
+                np.empty(room, dtype=np.int64),
+                np.empty(room, dtype=value_dtype),
+            )
+            filled = 0
             # Drain this input block before reading another. That keeps
             # gzip inflation on the caller and preserves error order even
             # if a later read fails while an earlier parse is still busy.
             with closing(workers.ordered_map(_parse_entries, tasks, task_bytes=task_bytes)) as parsed:
-                for rows, cols, values in parsed:
-                    n = rows.size
+                for part in parsed:
+                    n = part[0].size
                     seen += n
                     if seen > header.nnz:
                         break
-                    if n:
-                        yield rows, cols, values
-            line += block.count(b"\n")
+                    for into, piece in zip(gathered, part):
+                        into[filled:filled + n] = piece
+                    filled += n
+                    del part, piece
+            line += newlines
             if seen > header.nnz:
                 break
+            if filled:
+                yield tuple(array[:filled] for array in gathered)
+            del gathered
     if seen != header.nnz:
         raise ValueError(
             f"{header.path.name} has {'more than ' if seen > header.nnz else ''}"

@@ -45,6 +45,13 @@ ordered complete members; one worker keeps the ordinary gzip stream.
 - [x] Validate 1,581 affected-path tests with MTX codecs at one and four
   workers; 283 full-suite cost guards passed (1 skipped). Six pinned scanpy
   readbacks passed. The R Matrix reader check is added but awaits Rscript.
+- [x] Review fix: each input block's parse spans are gathered back into one
+  triple, so an unsorted import writes each scratch bucket once per block
+  again at any `--threads` (a 20 MB by-gene file: 157 writes back to 4).
+- [x] Changed from 0.17: MTX entry errors are chosen 256 KiB of lines at a
+  time in file order (fields, then numbers, then ranges), the same at any
+  `--threads`, where 0.17 counted a 16 MiB block's fields first. Documented
+  under Worker threads and pinned in `test_mtx_workers.py`.
 - [ ] Measure end-to-end Lustre/local benefit in Job S before inclusion.
   Fractional-MTX and CSV process prototypes remain a separate Job T gate.
 

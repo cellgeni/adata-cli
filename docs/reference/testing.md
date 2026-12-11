@@ -66,7 +66,7 @@ before PyPI has it.
 | `test_storage_root_attrs.py` | The root's AnnData attributes: written when a store is opened for writing, and a warning on reading a store that lacks them, though not for anndata 0.7's layout, which never had them |
 | `test_deflate.py` | Raw gzip chunks against h5py, filter/dtype fallbacks, partial writes, staging failures, anndata readback and physical write counts |
 | `test_workers.py` | Worker limits, ordered results, a shared byte budget, failure cleanup and command-scoped configuration |
-| `test_mtx_workers.py` | Matrix Market worker output against serial bytes and scipy, deterministic gzip members, ordered parser errors, caller-owned I/O, failure cleanup and byte/queue memory bounds |
+| `test_mtx_workers.py` | Matrix Market worker output against serial bytes and scipy, deterministic gzip members, parser errors chosen span by span in file order, one scratch write per bucket and input block, caller-owned I/O, failure cleanup and byte/queue memory bounds |
 | `test_staging.py` | `util/staging.py` on its own: write beside and rename into place, several outputs together, a failed swap put back by renaming whatever else fails, leftovers refused rather than deleted (scratch named after its output among them), and a dead run's lock taken over by one run at a time |
 | `test_write_safety.py` | Every way a command used to destroy or corrupt a store while reporting success, or leave a half-written one: outputs that alias the input, failed selections, `--inplace`, failed closes, a full disk and the estimates that guard it, two runs on one output, SIGTERM, and the scratch a SIGKILL leaves |
 | `test_formats.py` | `.npy`, `.mtx`, image and JSON export/import, including their failure modes |
