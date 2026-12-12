@@ -8,7 +8,6 @@ overwrite stays with HDF5. No worker receives a dataset or calls HDF5.
 
 from __future__ import annotations
 
-import itertools
 import math
 import zlib
 from contextlib import closing
@@ -65,8 +64,17 @@ class Plan:
             return False
 
         def tiles():
-            axes = [range(0, n, c) for n, c in zip(values.shape, self.chunks)]
-            for relative in itertools.product(*axes):
+            # The chunk grid, one position at a time, in C order. Both
+            # itertools.product and np.ndindex (built on it in numpy 2) make
+            # a tuple of every chunk along each axis first: for a block of a
+            # million one-byte chunks, 40 times the block.
+            counts = [-(-n // c) for n, c in zip(values.shape, self.chunks)]
+            for flat in range(math.prod(counts)):
+                index = []
+                for count in reversed(counts):
+                    flat, i = divmod(flat, count)
+                    index.append(i)
+                relative = tuple(i * c for i, c in zip(reversed(index), self.chunks))
                 selection = tuple(slice(a, min(a + c, n)) for a, c, n in zip(
                     relative, self.chunks, values.shape
                 ))

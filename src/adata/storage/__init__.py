@@ -1959,7 +1959,9 @@ class RowWriter:
     rows (in those columns) come to more than `budget` -- one the backend
     chose, where `fit_chunks` cut none -- is not held: rows are written as
     they come, as they were before. Call `flush` after the last rows: what
-    is still buffered is written then, and nothing before.
+    is still buffered is written then, and nothing before. A writer that
+    starts part way into a unit (`start`) writes up to the next boundary
+    first, so its later units are the store's own.
     """
 
     def __init__(
@@ -2000,11 +2002,17 @@ class RowWriter:
             self._put(values)
             return
         at = 0
-        if self.filled:
-            # Complete the unit already begun.
-            at = self._buffer(values[: self.unit - self.filled])
-            if self.filled == self.unit:
-                self._put(self.buffer)
+        lead = self.written % self.unit
+        if self.filled or lead:
+            # Complete the unit already begun, up to the store's next unit
+            # boundary: a writer started part way into a unit (a later
+            # input of `concat`) writes a short first unit, so that every
+            # later one is whole. Counted from its start instead, none
+            # was, and every write fell back to rewriting parts of two.
+            room = self.unit - lead
+            at = self._buffer(values[: room - self.filled])
+            if self.filled == room:
+                self._put(self.buffer[: room])
                 self.filled = 0
         whole = (values.shape[0] - at) // self.unit * self.unit
         if whole:
