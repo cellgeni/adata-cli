@@ -1,12 +1,13 @@
 """CLI for AnnData stores (.h5ad / .zarr) with export and import subcommands."""
 
 import errno
+import functools
 import io
 import os
 import sys
 import warnings
 from pathlib import Path
-from typing import Any, List, Optional, Sequence, TextIO
+from typing import Any, Callable, List, Optional, Sequence, TextIO
 
 from rich.console import Console
 import typer
@@ -32,6 +33,7 @@ from adata.commands import (
 
 from adata.commands import export_image as export_image_cmd
 from adata.util.markup import literal
+from adata.util import workers
 
 # Help text is Rich markup on every typer the floor allows: typer 0.21 made
 # that the default, but 0.20 printed it raw, so the escaped brackets of
@@ -175,6 +177,49 @@ def _chunk_option(default: int, help: str, *aliases: str, hidden: bool = False):
     return typer.Option(
         default, "--chunk", "-C", *aliases, min=1, help=help, hidden=hidden
     )
+
+
+def _parse_threads(value: str) -> Optional[int]:
+    """--threads, or ADATA_THREADS as click resolved it; None for blank text.
+
+    Only checks the value: the run itself is entered around the command
+    body (`_with_workers`), so a later option that fails to parse leaves
+    nothing configured behind it.
+    """
+    try:
+        return workers.requested_threads(value)
+    except ValueError:
+        raise typer.BadParameter(f"{value!r} is not a positive integer.") from None
+
+
+def _threads_option():
+    """Compute workers, for the commands wrapped in `_with_workers`."""
+    return typer.Option(
+        None, "--threads", envvar="ADATA_THREADS", parser=_parse_threads, metavar="N",
+        help="Compute worker threads (default: up to 8 available CPUs); more workers use more memory",
+    )
+
+
+def _with_workers(command: Callable[..., Any]) -> Callable[..., Any]:
+    """Run `command` inside one worker run, from its `threads` parameter.
+
+    The run is entered once every option has parsed, and left when the
+    command returns or fails, before click closes its context. Entering
+    it in the option's callback left it current, pool and all, after a
+    later option failed: click never closes a context it failed to make.
+    """
+
+    @functools.wraps(command)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        # `threads` was checked as it parsed (`_parse_threads`), and click
+        # has already read ADATA_THREADS into it: the run reads no more.
+        with workers.configure(
+            kwargs.get("threads"), environment=False,
+            report=lambda message: console.print(literal(message)),
+        ):
+            return command(*args, **kwargs)
+
+    return run
 
 
 def _space_check_option():
@@ -404,6 +449,7 @@ def ls(
 # SUBSET command
 # ============================================================================
 @app.command()
+@_with_workers
 def subset(
     file: Path = typer.Argument(
         ...,
@@ -460,6 +506,7 @@ def subset(
         help="Zarr spec version to write (defaults to the source store's)",
     ),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Subset an AnnData store by obs and/or var.
@@ -507,6 +554,7 @@ def subset(
 # CONCAT command
 # ============================================================================
 @app.command("concat")
+@_with_workers
 def concat(
     files: List[Path] = typer.Argument(
         ...,
@@ -564,6 +612,7 @@ def concat(
         help="Zarr spec version to write (defaults to the inputs' when they agree)",
     ),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Concatenate stores along the obs axis.
@@ -700,6 +749,7 @@ def _given(ctx: typer.Context, flags: dict) -> List[str]:
 
 
 @app.command("convert", context_settings={"allow_extra_args": True})
+@_with_workers
 def convert(
     ctx: typer.Context,
     file: Path = typer.Argument(
@@ -941,6 +991,7 @@ def convert(
     in_memory: bool = typer.Option(False, "--in-memory", hidden=True),
     chunk_rows: int = _chunk_option(1024, "Row chunk size", hidden=True),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Convert a store to another format.
@@ -1125,6 +1176,7 @@ def convert(
 # RECAST command
 # ============================================================================
 @app.command("recast")
+@_with_workers
 def recast(
     file: Path = typer.Argument(
         ...,
@@ -1188,6 +1240,7 @@ def recast(
         help="Zarr spec version to write (defaults to the source store's)",
     ),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Change a matrix's dtype, layout or density.
@@ -1244,6 +1297,7 @@ def recast(
 # SPLIT command
 # ============================================================================
 @app.command("split")
+@_with_workers
 def split(
     file: Path = typer.Argument(
         ...,
@@ -1283,6 +1337,7 @@ def split(
         help="Zarr spec version to write (defaults to the source store's)",
     ),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Split a store into one file per distinct value of a column.
@@ -1325,6 +1380,7 @@ def split(
 # EXPORT subcommands
 # ============================================================================
 @export_app.command("dataframe")
+@_with_workers
 def export_dataframe(
     file: Path = typer.Argument(
         ...,
@@ -1352,6 +1408,7 @@ def export_dataframe(
     head: Optional[int] = typer.Option(
         None, "--head", "-n", help="Output only the first n entries"
     ),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Export any dataframe-encoded group to CSV.
@@ -1432,6 +1489,7 @@ def export_array(
 
 
 @export_app.command("sparse")
+@_with_workers
 def export_sparse(
     file: Path = typer.Argument(
         ...,
@@ -1464,6 +1522,7 @@ def export_sparse(
         "-m",
         help="Load the entire sparse matrix into memory before exporting (may be faster for small matrices)",
     ),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Export a sparse matrix (CSR/CSC) to Matrix Market (.mtx) format.
@@ -1585,6 +1644,7 @@ def export_image(
 # IMPORT subcommands
 # ============================================================================
 @import_app.command("dataframe")
+@_with_workers
 def import_dataframe(
     file: Path = typer.Argument(
         ...,
@@ -1631,6 +1691,7 @@ def import_dataframe(
         "--auto-categorical/--no-auto-categorical",
         help="Make text columns that repeat a value categoricals, as anndata does",
     ),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Import a CSV file as a dataframe.
@@ -1736,6 +1797,7 @@ def import_array(
 
 
 @import_app.command("sparse")
+@_with_workers
 def import_sparse(
     file: Path = typer.Argument(
         ...,
@@ -1765,6 +1827,7 @@ def import_sparse(
         help="Replace the source; the new store is written beside it first",
     ),
     no_space_check: bool = _space_check_option(),
+    threads: Optional[int] = _threads_option(),
 ) -> None:
     """
     Import a Matrix Market (.mtx) file as a CSR sparse matrix.

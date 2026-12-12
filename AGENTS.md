@@ -281,6 +281,13 @@ These are easy to break without any test noticing straight away:
   `formats/table.create_rows` (zarr's own chunks, cut to what `RowWriter`
   holds), and gives it text in the array's own dtype (`as_stored`).
 
+- **CPU work goes through `util/workers`.** Configure one run per command
+  (`@_with_workers` with `_threads_option()`, never in an option callback);
+  workers never read or write HDF5. `ordered_map` requires a conservative
+  `task_bytes` bound for input, workspace and result. Reservations share one
+  command budget and remain held while results wait or are being consumed.
+  Close the iterator on early exit, and do not retain yielded blocks.
+
 ## Tests
 
 - `tests/conftest.py::new_store` is parametrised over `h5ad`, `zarr2` and

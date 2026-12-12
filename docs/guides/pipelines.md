@@ -219,3 +219,11 @@ anndata reads Zarr v3 from 0.12, which needs zarr-python 3; for an older
 reader downstream, write v2. A writable Zarr store's consolidated metadata is
 rewritten when `adata` closes it, so anndata, which trusts that index, sees
 the new members.
+
+## Worker threads
+
+Set `ADATA_THREADS` or pass `--threads` to commands that offer it. Both are
+capped by process affinity and the batch allocation: `LSB_DJOB_NUMPROC`
+for LSF, `SLURM_CPUS_PER_TASK` for SLURM. Without a requested count the
+limit is eight available CPUs. Use one worker when memory is tight or when
+comparing with serial execution. See the [worker memory limits](../reference/commands.md#worker-threads).
