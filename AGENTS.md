@@ -44,9 +44,11 @@ uv run python -m benchmarks.report results.json
 ```
 
 Test markers:
-- `integration` tests build uv environments with real anndata releases (0.7.8
-  to 0.13) and the oracles (scanpy, PyTables and others), all pinned exactly
-  in `tests/reference_stores.py`, so they need the network on the first run.
+- `integration` tests need what the unit suite does not. Most build uv
+  environments with real anndata releases (0.7.8 to 0.13) and the oracles
+  (scanpy, PyTables and others), all pinned exactly in
+  `tests/reference_stores.py`, so they need the network on the first run;
+  `tests/test_image.py` needs Docker and an image, named in `ADATA_IMAGE`.
   Every file that has them is run by one of CI's integration jobs, and a
   new one must be added to one (`test_release_pipeline.py` checks).
 - `perf` marks the cost guards (all of `tests/test_performance.py`, and a
@@ -68,14 +70,21 @@ CI (`.github/workflows/tests.yml`) runs on every pull request:
   inside a function is caught only on the paths it runs;
 - the unit suite at each direct dependency's floor, on 3.12 and 3.13, with
   every other package held at the version `uv.lock` pins;
-- the `integration` tests, in two jobs: `anndata 0.7.8-0.13 compatibility`
-  (`test_anndata_versions.py`, `test_concat_versions.py`) and `converters
-  against external readers` (`test_external_readers.py`, `test_loom.py`).
-  `.github/scripts/check_ran.py` fails each if a case skips that it does
-  not allow by name;
+- the `integration` tests, in three jobs:
+  `anndata 0.7.8-0.13 compatibility` (`test_anndata_versions.py`,
+  `test_concat_versions.py`), `converters against external readers`
+  (`test_external_readers.py`, `test_loom.py`) and `container image`
+  (`test_image.py`, below). `.github/scripts/check_ran.py` fails each if a
+  case skips that it does not allow by name;
 - `workflow lint` (actionlint and zizmor, and a check of the Node.js each
-  pinned action runs on) and `container image`, which builds the Docker
-  image and smoke-tests it.
+  pinned action runs on);
+- `container image`: every step `quay-on-tag.yml` runs before Quay's login,
+  word for word (`test_packaging.py` checks). One build of linux/amd64 and
+  linux/arm64, with an SBOM and provenance, into a registry of the job's
+  own; the build context and each platform's SBOM checked; and
+  `.github/scripts/smoke-image.sh` on each platform. Then the release's
+  copy to Quay as a `--dry-run`, and `test_image.py` converting with each
+  extra on each platform.
 
 Don't import click: typer 0.26 and later no longer install it. Compare the
 enums typer hands back (such as `ParameterSource`) by `.name`.
@@ -157,7 +166,9 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     every 10x-style format shares (var names, feature-type splits, var to
     id/name/type on export) is in `features.py`; reuse it;
   - add Cell Ranger-style h5py fixtures in `tests/conftest.py`;
-  - add a scanpy comparison in `tests/test_external_readers.py`.
+  - add a scanpy comparison in `tests/test_external_readers.py`;
+  - give it a page under `docs/reference/formats/` and a row in the tables
+    of the formats index and of `convert` in `docs/reference/commands.md`.
 
   Content sniffing runs before extensions, because extensions lie (`.h5`).
   A format with no extension, such as an MTX folder (`10x-mtx`), is chosen as
@@ -166,10 +177,11 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
   10x matrix) goes before the general one, and an output extension picks the
   first format that can be written. The folder formats `visium` and `xenium`
   go before `10x-mtx`, which would take a Space Ranger `outs/` for a Cell
-  Ranger 2 genome layout. `conversion/spatial.py` matches a table to a
-  matrix's barcodes while `scan_table` reads it (`on_index`), and writes it
-  in the matrix's order; it also reads the `analysis/` (clusters, UMAP, PCA)
-  that Xenium and Space Ranger (spots, bins and cells) share.
+  Ranger 2 genome layout. For a format that pairs a 10x matrix with a table
+  (`visium.py`, `xenium.py`), `conversion/spatial.py` matches the table to
+  the matrix's barcodes while `scan_table` reads it (`on_index`), and writes
+  it in the matrix's order; it also reads the `analysis/` (clusters, UMAP,
+  PCA) that Xenium and Space Ranger (spots, bins and cells) share.
 - **`formats/`**: the per-file-type halves of `export` and `import`: npy, mtx,
   csv, json and images, with `validate.py` checking an element's kind and
   dimensions before an import writes it. Beside them are what converters
@@ -353,6 +365,9 @@ an item to Released when its tag is out.
 
 ## Releases
 
+- `main` is what is released, and most pull requests go to it. `dev`
+  gathers larger work ahead of a release (0.17.8's reached `main` through
+  `release/0.17.8`), and is brought up to date by merging `main` into it.
 - Use a branch `release/X.Y.Z`.
 - Set the version in `pyproject.toml` and in the `pyadata-cli` entry of `uv.lock`.
 - Add a `## X.Y.Z` section to `docs/changelog.md` (the root `CHANGELOG.md`
@@ -368,13 +383,19 @@ an item to Released when its tag is out.
     Docker image), builds and publishes to PyPI once the maintainer
     approves. If the tests fail or a check does not pass, nothing is
     published;
-  - then, side by side, calls `quay-on-tag.yml` to build the image, check
-    that it runs, and push that image to `quay.io/cellgeni/adata-cli`, and
-    creates the GitHub release with the changelog section as its notes,
-    each wrapped paragraph joined into one line (a failed image does not
-    hold the release back). `:latest` and GitHub's Latest move only to the
-    highest `X.Y.Z` tag. Don't create the release by hand: that step was
-    missed from 0.12.0 on, and releases had to be backfilled;
+  - then, side by side, calls `quay-on-tag.yml` and creates the GitHub
+    release with the changelog section as its notes, each wrapped paragraph
+    joined into one line (a failed image does not hold the release back).
+    Every step `quay-on-tag.yml` runs before Quay's login is one of
+    `tests.yml`'s `container image` job's, word for word, so every pull
+    request has run it: one build of
+    linux/amd64 and linux/arm64, with an SBOM and provenance, into a
+    registry of the job's own, then `.github/scripts/smoke-image.sh` on each
+    platform. Only then does it log in to Quay, with the `quay`
+    environment's secrets on stdin, and copy that index, by the digest that
+    ran, to `quay.io/cellgeni/adata-cli`. `:latest` and GitHub's Latest move
+    only to the highest `X.Y.Z` tag. Don't create the release by hand: that
+    step was missed from 0.12.0 on, and releases had to be backfilled;
   - last, starts `benchmark.yml`, which reruns `benchmarks/`, pushes the
     results (`docs/reference/benchmarks.md` and
     `docs/benchmarks/<tag>.json`) to a branch `benchmark/<tag>`, and appends
@@ -401,5 +422,13 @@ an item to Released when its tag is out.
   Dependabot (`.github/dependabot.yml`) proposes new pins monthly, for the
   actions, `uv.lock` and the image's base. Vulnerabilities are reported
   privately (`SECURITY.md`).
+- Two pins move by hand. The image's Debian packages come from a dated
+  snapshot of Debian's archive (`DEBIAN_SNAPSHOT`), pinned to their
+  versions there, so a release's image can always be built again, but
+  Debian's fixes arrive only when the snapshot and the versions move
+  together, as the Dockerfile says. And the `uv_build` range in
+  `pyproject.toml`, which must hold the uv the workflows install and the
+  image's base's uv, so each builds the package with its own backend
+  (`tests/test_packaging.py` says when it does not).
 - `docs/reference/benchmarks.md` is generated. To change its wording, edit
   `benchmarks/page_template.md`.

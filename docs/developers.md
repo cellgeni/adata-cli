@@ -26,7 +26,8 @@ floor: CI's floors job installs each direct dependency at its floor and runs
 the unit suite on them.
 anndata, pandas, scipy and pyarrow come with the `dev` extra, as the
 reference the tests check against; scanpy, loompy, mudata and older anndata releases are
-installed by the `integration` tests in environments of their own.
+installed by the `integration` tests in environments of their own, each
+pinned exactly in `tests/reference_stores.py`.
 
 ## Repository layout
 
@@ -66,16 +67,20 @@ element faithfully).
   pipe, neither writes colour, cursor or spinner codes, and a message on
   stderr stays on one line. `raise _fail(e)` turns an exception into that
   line, `Error: ...`, and exit code 1, but a BrokenPipeError, a reader that
-  stopped early (`| head`), into a quiet exit 0; `out_console` hands one on to
+  stopped early (`| head`), into a quiet exit 0 (`_reader_stopped`);
+  `out_console` hands one on to
   it, where Rich's console would exit 1, and `console` drops a message whose
   reader has gone and lets the command finish, so its exit code still says
   whether a store was written. `main(argv)` runs the arguments it is given and
   raises `SystemExit` for the caller; run as the command, a failed run ends
-  the process at once. For the run it turns off numpy's requests for huge
-  pages, which stall on a node with fragmented memory, unless
+  the process at once (`_leave`), past h5py's teardown, which can crash after
+  a failed write. For the run it turns off numpy's requests for huge
+  pages (`_small_pages`), which stall on a node with fragmented memory, unless
   `NUMPY_MADVISE_HUGEPAGE` is set, and prints Python's warnings as one
-  `Warning:` line. `--chunk` and `--no-space-check` are defined once, as
+  `Warning:` line (`_show_warning`). `--chunk` and `--no-space-check` are defined once, as
   `_chunk_option` and `_space_check_option`; a new command reuses them.
+  Compare the enums typer hands back, such as `ParameterSource`, by `.name`:
+  where click is installed too, its enum never equals typer's.
 - **`commands/`** orchestrates one command: what to read, what to refuse, what
   to write where, and which Zarr version.
 - **`core/`** holds the algorithms that stream. `subset.py`'s writer serves
@@ -83,7 +88,9 @@ element faithfully).
   `csr_build.py` builds CSR from entries in any order through row-range buckets
   on disk; the transpose and every out-of-order reader use it. `scatter.py`
   does the same for the rows of a table that comes in another order than the
-  matrix beside it.
+  matrix beside it. `concat.py` concatenates on disk, `recast.py` changes
+  dtype, layout and density, with an out-of-core transpose, and `query.py`
+  and `select.py` hold the expression language behind `--obs-query`.
 - **`elements/spec.py`** is the single source of truth for `encoding-type` and
   `encoding-version`. `read.py` accepts every layout from anndata 0.7 on;
   `write.py` always writes the current one; `strings.py` reconciles how HDF5
@@ -93,6 +100,23 @@ element faithfully).
   a Zarr store that names a codec off the lists; use its `is_group`,
   `is_dataset`, `create_dataset` and `copy_tree` rather than branching on
   h5py or zarr.
+- **`formats/`** holds the file types of `export` and `import`, with
+  `validate.py` checking an element's kind and dimensions before an import
+  writes it, and what the converters read: `parquet.py` (Visium HD's
+  positions), `pickled.py` (pycisTopic's pickles, through an allowlist),
+  `pandas_frame.py` (pandas frames as anndata writes them) and `geojson.py`
+  (Space Ranger 4's cell outlines, a feature at a time, with each polygon's
+  centroid and area). pandas and scipy, the `pickle` extra's, are imported
+  only by `pickled.py`, `pandas_frame.py` and `conversion/cistopic.py`, and
+  pyarrow, the `spatial` extra's, only by `parquet.py`. `mtx.py` streams
+  Matrix Market (two passes in, block writes out) for `import sparse`,
+  `export sparse` and the `10x-mtx` and `parse` converters, through
+  `textio.py`'s gzip-aware block I/O. `table.py` reads CSV as a stream, typing columns as
+  pandas does, and its `write_text_column` writes any text column as
+  anndata would (categorical when values repeat).
+- **`util/`** holds `staging.py` and `path.py` (see the rules below),
+  `names.py`, which makes labels into file names and names unique, and
+  `markup.py` (`literal` and `visible`).
 
 ### Adding a format to `convert`
 
@@ -103,11 +127,15 @@ a converter to another format.
    sniffer. The first sniffer to match wins, so a specific format
    (`cellbender`, which is also a 10x matrix) goes before a general one, and
    the folder formats (`visium`, `xenium`) go before `10x-mtx`, which would
-   otherwise claim their MEX subfolders.
+   otherwise claim their MEX subfolders. Sniffing runs before extensions,
+   which lie (`.h5`); a format with none, such as an MTX folder, is an
+   output only with `--to`, and an output's extension picks the first
+   format that can write it.
 2. Write the converter module; `tenx.py` is the model, and `features.py` holds
    the feature table every 10x-style format shares. A format that pairs a 10x
    matrix with a table (`visium.py`, `xenium.py`) uses `spatial.py` to match
-   the table to the matrix's barcodes and write it in their order, and to
+   the table to the matrix's barcodes while `scan_table` reads it, and write
+   it in their order, and to
    read the `analysis/` folder Xenium and Space Ranger (spots, bins and
    cells) share.
 3. Add fixtures shaped like the real tool's output to `tests/conftest.py`, and
@@ -125,20 +153,27 @@ before changing anything that writes:
 - **Never write a store in place.** Every write goes through
   `util/staging.staged_outputs`: write to `out.adata-tmp.<ext>`, move an
   existing output aside to `out.adata-old.<ext>`, rename into place, then
-  delete the old one. It refuses to start over leftovers (naming them all),
-  claims each output with a lock file (`out.h5ad.adata-lock`, taken over
-  when its process is dead on this host, by one run at a time) so two runs
-  cannot write one output, undoes a swap that fails part way by renaming,
+  delete the old one once every new output is in place. It refuses to start
+  over leftovers (naming them all),
+  claims each output for the whole write with a lock file created `O_EXCL`
+  (`out.h5ad.adata-lock`, holding host and pid) so two runs cannot write one
+  output, and takes over a lock whose process is dead on this host, one run
+  at a time (the one holding the `O_EXCL` guard `*.adata-lock.takeover`). It
+  undoes a swap that fails part way by renaming; a cleanup step that fails
+  is a warning, never in place of the original error. It
   follows an output that is a symlink, turns SIGTERM and SIGHUP into
-  its cleanup, and syncs a replacement and gives it the old output's mode and
+  `Terminated` (a `SystemExit`), so a scheduler's kill gets the same cleanup
+  as a failure, and syncs a replacement and gives it the old output's mode and
   group before the old one goes. With `--inplace` the source is the output, so open it
   *inside* the staging block, where it is closed before being renamed aside.
   Scratch beside an output comes from `staging.scratch_file`, which names it
   after the output (`out.h5ad.adata-scratch-*.h5`), so that the scratch of a
-  run killed outright is among the leftovers the next run names.
+  run killed outright is among the leftovers the next run names; never give
+  it a name of its own (`mkstemp`, a `TemporaryDirectory`).
 - **`Store.close` raises.** A failed HDF5 flush or Zarr consolidation leaves
   an incomplete store; raising it is what lets staging discard it. It stays
-  quiet only while another exception propagates.
+  quiet only while another exception propagates (`__exit__`). Never catch
+  and drop an error from closing a store you wrote.
 - **zarr builds only the codecs on the lists.** Importing `adata.storage`
   keeps numcodecs and zarr from building any codec outside `ZARR_V2_CODECS`
   or `ZARR_V3_CODECS` in the process (`restrict_zarr_codecs`): numcodecs'
@@ -147,20 +182,23 @@ before changing anything that writes:
   array. Code that opens a store with zarr itself, as the import's
   pre-check does, names it by passing any failure to open through
   `name_refused_codec`, the helper `open_store` passes zarr's codec errors
-  to. Widen a list only after reading the codec's `decode()`.
+  to. Widen a list only after reading the codec's `decode()`, and never for
+  one that builds Python objects.
 - **Check the output before opening anything**, with
   `util/path.output_target` (for commands with `--inplace`) or
   `check_output`. One check for every writer: the output may not be the
-  input under any alias (hard links and case-only aliases included), lie
+  input under any alias (`same_path` asks the filesystem, so hard links and
+  case-only aliases count), lie
   inside a Zarr input, or be a folder or non-HDF5 file that a store would
   replace; and `--inplace` with `-o` is refused. A symlinked `--inplace`
   source is followed, so the link survives. Opening a Zarr output for writing
   empties the directory being read.
 - **Check free space before writing a large HDF5 store**, with
-  `util/staging.check_free_space`, giving the estimate as a function so a
-  Zarr output never measures the source. A full disk part way through an
-  HDF5 write can abort inside the library, past any cleanup.
-  `--no-space-check` skips it.
+  `util/staging.check_free_space`, giving the estimate (`disk_size` of the
+  source) as a function so a Zarr output, which is not checked, never
+  measures the source; a full disk there is an ordinary error. A full disk
+  part way through an HDF5 write can abort inside the library, past any
+  cleanup. `--no-space-check` skips it.
 - **Validate before the output exists.** Resolve selections, check casts and
   plan, so that a refusal writes nothing. An empty selection is a refusal,
   not an empty store. What only the data can show, such as an index out of
@@ -173,20 +211,23 @@ before changing anything that writes:
   line, progress description and tree label; it escapes as
   `rich.markup.escape` does, but a trailing backslash prints once whatever
   follows. Never write brackets around a value in a template: a value with
-  an unclosed `[` closes into a tag there. Help text is markup too, so a
+  an unclosed `[` closes into a tag there, so escape the whole
+  `obs[column]` instead. Help text is markup too, so a
   literal `[` in a docstring is written `\\[`. `literal` also shows control
   characters (C0, DEL, C1) as escapes such as `\x1b`, since in a name a
   store's author chose they would steer the terminal; text written without
   Rich (`ls --plain`) goes through `util/markup.visible`, which does only
   that.
 - **Open an untrusted image through `formats/image.open_image`**, naming the
-  formats the docs list: PNG, JPEG and TIFF for `import image`, PNG for
-  Space Ranger's tissue images. Left to itself, Pillow picks a decoder from
+  formats the docs list: PNG, JPEG and TIFF for `import image`
+  (`IMPORT_FORMATS`), PNG for Space Ranger's tissue images
+  (`conversion/spatial.open_tissue_image`). Left to itself, Pillow picks a decoder from
   the file's first bytes among all of its plugins, and some of them hand the
   file to another program.
 - **Zarr outputs keep the source's version.** Pass `zarr_format=` to
   `open_store`; without it zarr-python writes v3, upgrading a v2 input.
-  `concat` uses the version its Zarr inputs share.
+  Commands read the source's version from `Store.zarr_format`; `concat`
+  uses the version its Zarr inputs share.
 - **Outputs keep the source's index dtypes, chunking and compression.**
   Changing them is `recast`'s job, or an explicit flag's. Zarr v3 shards are
   kept too: `fit_chunks` clamps them with the chunk, and given `itemsize`
@@ -194,7 +235,8 @@ before changing anything that writes:
 - **A streamed output is written through `storage.RowWriter`**, flushed after
   the last block. A write to part of a Zarr shard rewrites the whole shard,
   and Zarr keeps no chunk cache, so a `--chunk` block written straight into
-  the array costs a whole unit a block. A converter creates an array it
+  the array costs a whole unit a block. `_growable_like` returns one for a
+  sparse matrix's `data` and `indices`. A converter creates an array it
   fills a block at a time with `formats/table.create_rows` (zarr's own
   chunks, cut to what `RowWriter` holds), and gives it text in the array's
   own dtype (`as_stored`).
@@ -208,6 +250,11 @@ before changing anything that writes:
 
 - **Every backend in one test body.** `tests/conftest.py::new_store` is
   parametrised over `h5ad`, `zarr2` and `zarr3`.
+- **CLI tests read messages as plain words.** They run the app through a
+  module-level `CliRunner`, and strip ANSI codes and collapse whitespace
+  before matching a message, most through an `_out(result)` helper:
+  `FORCE_COLOR` brings the codes back, and help text and stdout's trees
+  wrap at Rich's width.
 - **An oracle, not self-consistency.** anndata reads back what is written,
   scipy checks `recast`, scanpy, loompy and mudata check the conversions.
   `test_anndata_versions.py` builds environments with anndata 0.7.8 to 0.13,
@@ -240,22 +287,33 @@ ADATA_REQUIRE_VERSION_FIXTURES=1 uv run pytest tests/test_anndata_versions.py -m
 ```
 
 `integration` tests need the network on their first run, to build their
-environments. CI runs the unit suite and the cost guards on Python 3.12,
-3.13 and 3.14, and the unit suite again at each dependency's floor (with
-every other package at the version `uv.lock` pins), and sends the unit
-suite's coverage to Codecov. It runs the tests that depend on the
-filesystem on macOS, where it folds case, and the anndata-release and
-external-reader tests as jobs of their own; those jobs and the macOS one
-fail if a case skips that they do not allow by name, and every file with
-`integration` tests belongs to one of them. It lints the workflows, and
-reads the Node.js each pinned action runs on, and builds and smoke-tests
-the image. It also installs the package alone from a fresh resolution,
-without the lock, imports every module and runs `convert`, so a
-module-level import of something undeclared fails there. Don't import click, which typer 0.26
-and later no longer install. House style: test names read as sentences, a regression test's
-docstring says what used to go wrong, and comments say why. No linter or
-formatter runs on the code (CI lints only the workflows); match the code
-around you.
+environments, but for `test_image.py`'s, which need Docker and an image,
+named in `ADATA_IMAGE`. CI runs the unit suite and the cost guards on
+Python 3.12, 3.13 and 3.14, and the unit suite again at each dependency's
+floor (with every other package at the version `uv.lock` pins), and sends
+the unit suite's coverage to Codecov. It runs the tests that depend on the
+filesystem (`test_write_safety.py`, `test_staging.py`,
+`test_zarr_safety.py`, `test_split_names.py`) on macOS, where it folds
+case. The `integration` tests run in three jobs of their own: the
+anndata releases (`test_anndata_versions.py`, `test_concat_versions.py`),
+the external readers (`test_external_readers.py`, `test_loom.py`) and the
+image (`test_image.py`, below). Those jobs and the macOS one fail if a
+case skips that they do not allow by name (`.github/scripts/check_ran.py`),
+and every file with `integration` tests belongs to one of them. CI lints
+the workflows, and reads the Node.js each pinned action runs on. It builds
+the image with every step `quay-on-tag.yml` runs before Quay's login, word
+for word (`test_packaging.py` checks): linux/amd64 and linux/arm64 in one
+build, with an SBOM and provenance, into a registry of the job's own, the
+build context and each platform's SBOM checked, and
+`.github/scripts/smoke-image.sh` on each platform. Then it rehearses the
+release's copy to Quay with `--dry-run`, and converts with each extra on
+each platform (`test_image.py`). It also installs the package alone from
+a fresh resolution, without the lock, imports every module and runs
+`convert`, so a module-level import of something undeclared fails there.
+Don't import click, which typer 0.26 and later no longer install. House
+style: test names read as sentences, a regression test's docstring says
+what used to go wrong, and comments say why. No linter or formatter runs
+on the code (CI lints only the workflows); match the code around you.
 
 [Testing](reference/testing.md) has the detail: what each file covers, what the
 guards count and why, and the anndata releases checked.
@@ -267,7 +325,9 @@ from `docs/` on `main`. Each page needs `title` and `nav_order` front matter,
 and `parent` (and `grand_parent` under Formats) to sit in the sidebar. Link
 between pages as `page.md`, relative to the page; anything else needs an
 absolute URL, since pages are served at `/page/`. A page that moves keeps its
-old URL with `redirect_from`.
+old URL with `redirect_from`. [Commands](reference/commands.md) keeps one
+section per command; what a format maps to, and its own flags, go on its
+page under `reference/formats/`.
 
 To preview it, with Ruby and Bundler:
 
@@ -294,6 +354,10 @@ request into `main`. It reports and never gates; the complexity guards gate.
 
 ## Releases
 
+`main` is what is released, and most pull requests go to it. `dev` gathers
+larger work ahead of a release (0.17.8's reached `main` through
+`release/0.17.8`), and is brought up to date by merging `main` into it.
+
 1. Branch `release/X.Y.Z`.
 2. Set the version in `pyproject.toml` and in the `pyadata-cli` entry of
    `uv.lock`.
@@ -305,9 +369,16 @@ request into `main`. It reports and never gates; the complexity guards gate.
    `pyproject.toml` and `docs/changelog.md`, tests (`tests.yml`, including
    a build and smoke test of the image), and publishes to PyPI once you
    approve the `pypi` deployment. Then, side by side, it calls
-   `quay-on-tag.yml` to build the image, check that it runs, and push that
-   image, and creates the GitHub release from the changelog section, each
-   wrapped paragraph joined into one line. If the tests fail or a check
+   `quay-on-tag.yml`, and creates the GitHub release from the changelog
+   section, each wrapped paragraph joined into one line (a failed image
+   does not hold the release back). Every step `quay-on-tag.yml` runs
+   before Quay's login is one of `tests.yml`'s `container image` job's,
+   word for word, so every pull request has run it: one build of
+   linux/amd64 and linux/arm64, with an SBOM and
+   provenance, into a registry of the job's own, then
+   `.github/scripts/smoke-image.sh` on each platform. Only then does it log
+   in to Quay, with the `quay` environment's secrets on stdin, and copy
+   that index, by the digest that ran. If the tests fail or a check
    does not pass, nothing is published. `:latest` and GitHub's Latest move
    only to the highest `X.Y.Z` tag. Don't create the release by hand.
 5. Last, `publish.yml` starts `benchmark.yml`, which pushes the benchmark
@@ -335,7 +406,14 @@ comment, and pass tags and inputs to scripts through `env:`.
 Dependabot proposes new pins monthly, for the actions, `uv.lock` and the
 image's base. Vulnerabilities are reported privately, as
 [SECURITY.md](https://github.com/cellgeni/adata-cli/blob/main/SECURITY.md)
-says.
+says. Two pins move by hand. The image's Debian packages come from a
+dated snapshot of Debian's archive (`DEBIAN_SNAPSHOT`), pinned to their
+versions there, so a release's image can always be built again, but
+Debian's fixes arrive only when the snapshot and the versions move
+together, as the Dockerfile says. And the `uv_build` range in
+`pyproject.toml`, which must hold the uv the workflows install and the
+image's base's uv, so each builds the package with its own backend
+(`tests/test_packaging.py` says when it does not).
 
-`h5ad` as a command name, `info` and `convert` with `recast`'s flags are
-deprecated and stay until 1.0.0.
+`h5ad` as a command name (`main_deprecated`), `info` and `convert` with
+`recast`'s flags are deprecated and stay until 1.0.0.

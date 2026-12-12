@@ -23,17 +23,27 @@ keywords = [
     "single-cell",
     "cli",
 ]
+# The classifiers claim only what is tested. The Python versions are the
+# legs of tests.yml's unit suite. The systems are Linux, where CI runs, and
+# macOS, where the suite is developed: both POSIX, as staging's locks,
+# signals and renames need, while their Windows branches are untested, so
+# up to 0.17.13 "OS Independent" claimed too much. Every system a tests.yml
+# job runs on must be named here. "Typing :: Typed" and py.typed went too:
+# nothing type-checks src/adata, and the package is a command, not a
+# library API. tests/test_packaging.py checks the metadata of the wheel
+# `uv build` makes.
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Science/Research",
-    "Operating System :: OS Independent",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
-    "Typing :: Typed",
 ]
 
 # Every module src/adata imports is declared, here or in an extra, rather
@@ -106,7 +116,13 @@ dev = [
 ]
 
 [build-system]
-requires = ["uv_build>=0.8.0,<0.9.0"]
+# Every uv that builds this package lies in the range, so each builds it
+# with its own backend and fetches nothing from outside the lock: the uv
+# the workflows install (0.13.1), which builds the release, and the image's
+# base (0.9.30, the last uv with a bookworm image). Up to 0.17.13 the range
+# ended below 0.9, so both fetched uv_build 0.8 from PyPI. Moving either
+# uv moves the range with it; tests/test_packaging.py checks both.
+requires = ["uv_build>=0.9.30,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
