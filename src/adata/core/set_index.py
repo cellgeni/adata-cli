@@ -8,18 +8,29 @@ from typing import Any, Callable, Iterator, Optional, Sequence
 
 import numpy as np
 
-from adata.core.frame import TEXT_BYTES, TEXT_ROWS, aligned_frames, name_blocks
-from adata.core.keys import SortedRecords, row_key, row_number
+from adata.core.frame import (
+    TEXT_BYTES, TEXT_ROWS, _rows_array, aligned_frames, label_cost, label_rows, name_blocks, text_layout,
+)
+from adata.core.keys import SortedRecords, _field_bytes, row_key, row_number
 from adata.elements import spec
 from adata.elements.read import categories_dataset, dataframe_columns, element_len, resolve_index
 from adata.elements.strings import is_string_dtype
 from adata.elements.write import set_column_order
 from adata.storage import (
-    RowWriter, copy_attrs, copy_tree, create_dataset, dataset_create_kwargs,
+    VLEN_ELEMENT_BYTES, RowWriter, copy_attrs, copy_tree, create_dataset,
     is_dataset, is_group, is_zarr_group,
 )
 from adata.util.names import column_name_problem, same_file_key
 from adata.util.path import norm_path
+
+#: What `keys.unique_names` may add to a name: '-' and a 64-bit counter.
+SUFFIX_CHARS = 1 + len(str(2**64 - 1))
+#: The names anndata keeps for a frame's own members, compared as a file
+#: system that ignores case compares them on a Zarr output.
+_RESERVED_KEYS = frozenset(same_file_key(name) for name in spec.RESERVED_DATAFRAME_KEYS)
+#: Attributes of the column or index a rewritten index replaces that a
+#: plain string array does not take: a categorical's, and a masked array's.
+_NOT_TEXT_ATTRS = ("categories", "ordered", "na-value")
 
 
 def _frame(root: Any, path: str) -> Any:
@@ -40,18 +51,31 @@ def _frame(root: Any, path: str) -> Any:
     return node
 
 
-def _namespace(names: Sequence[str], *, portable: bool) -> None:
-    taken = set()
+def _namespace(names: Sequence[str], *, portable: bool, during: Sequence[str] = ()) -> None:
+    """Refuse a frame whose members after the change, `names`, are invalid
+    or alike. `during` are members that stay beside them until the change
+    is done -- an old index, deleted last -- which must not be a different
+    spelling of one of them either: on a file system that ignores case, a
+    Zarr output's `BARCODE` and `barcode` are one directory, and deleting
+    the old one deleted the new one with it."""
+    taken = {}
     for name in names:
         problem = column_name_problem(name)
         if "\x00" in name:
             problem = "a name cannot contain a NUL character"
+        if not problem and portable and same_file_key(name) in _RESERVED_KEYS:
+            problem = "anndata keeps it, in another case, for a frame's own index and categories"
         if problem:
             raise ValueError(f"Index/column name {name!r} is invalid: {problem}.")
         key = same_file_key(name) if portable else name
         if key in taken:
             raise ValueError(f"Index/column name {name!r} collides with another frame member.")
-        taken.add(key)
+        taken[key] = name
+    for name in during:
+        key = same_file_key(name) if portable else name
+        if taken.get(key, name) != name:
+            raise ValueError(f"Index/column name {taken[key]!r} collides with {name!r}, which the frame "
+                             "holds until the change is done, in a Zarr copy.")
 
 
 def _copyable_namespace(frame: Any, portable: bool) -> None:
@@ -99,10 +123,13 @@ class IndexPlan:
     aligned: Sequence[str]
     owner: Optional[str]
     rows: int
+    #: What the widest new label costs held as text (`label_cost`), its
+    #: suffix from --make-unique not included.
+    cost: int
 
 
 def plan_index(root: Any, path: str, column: str, *, keep_old: Optional[str],
-               drop_old: bool, portable: bool) -> IndexPlan:
+               drop_old: bool, portable: bool, chunk: int = TEXT_ROWS) -> IndexPlan:
     path = norm_path(path).strip("/")
     if keep_old is not None and drop_old:
         raise ValueError("--keep-old and --drop-old are mutually exclusive.")
@@ -126,7 +153,7 @@ def plan_index(root: Any, path: str, column: str, *, keep_old: Optional[str],
     _check_column(frame[column], frame, n)
     keep = None if drop_old else keep_old if keep_old is not None else ("index" if index == "_index" else index)
     final = ([keep] if keep is not None else []) + [name for name in columns if name != column]
-    _namespace([column, *final], portable=portable)
+    _namespace([column, *final], portable=portable, during=[index])
     aligned = tuple(str(child.name).strip("/") for child in aligned_frames(root, path))
     for child_path in aligned:
         child = root[child_path]
@@ -134,33 +161,41 @@ def plan_index(root: Any, path: str, column: str, *, keep_old: Optional[str],
         old_child, child_index = resolve_index(child)
         if element_len(old_child) != n:
             raise ValueError(f"Aligned dataframe {child_path!r} has a different row count from {path!r}.")
-        _namespace([column, *dataframe_columns(child, child_index)], portable=portable)
+        _namespace([column, *dataframe_columns(child, child_index)], portable=portable,
+                   during=[child_index])
     owner = None
     for mapping, axis in (("obsm/", "obs"), ("varm/", "var"), ("raw/varm/", "raw/var")):
         if path.startswith(mapping):
             if "/" in path[len(mapping):]:
                 raise ValueError(f"{path!r} is inside an aligned element, not an independent dataframe.")
             owner = axis
-    return IndexPlan(path, column, index, keep, tuple(final), aligned, owner, n)
+    return IndexPlan(path, column, index, keep, tuple(final), aligned, owner, n,
+                     label_cost(frame[column], frame, chunk))
+
+
+def _labels(root: Any, plan: IndexPlan, chunk: int) -> Iterator[np.ndarray]:
+    """The new labels in blocks of whole chunks (`label_rows`), validated
+    and made text as anndata's names would hold them."""
+    frame = root[plan.path]
+    column = frame[plan.column]
+    yield from name_blocks(column, frame, rows=label_rows(column, chunk, plan.cost), as_index=True)
 
 
 def index_records(root: Any, plan: IndexPlan, chunk: int) -> Iterator[tuple]:
     """Validate labels while streaming raw UTF-8 keys to the external sort."""
-    frame = root[plan.path]
     row = 0
-    for block in name_blocks(frame[plan.column], frame, rows=chunk, present=True):
+    for block in _labels(root, plan, chunk):
         for label in block:
             if "\x00" in label:
                 raise ValueError(f"New index has a NUL character at row {row + 1:,}.")
-            yield label.encode("utf-8"), row_key(row)
+            yield _field_bytes(label), row_key(row)
             row += 1
 
 
 def result_blocks(root: Any, plan: IndexPlan, chunk: int,
                   renamed: Optional[SortedRecords] = None) -> Iterator[np.ndarray]:
     if renamed is None:
-        frame = root[plan.path]
-        yield from name_blocks(frame[plan.column], frame, rows=chunk)
+        yield from _labels(root, plan, chunk)
         return
     # Unique names are sorted by original row on disk, never as a list of
     # every label. Charge decoded text too, including unusually long names.
@@ -171,7 +206,7 @@ def result_blocks(root: Any, plan: IndexPlan, chunk: int,
                 raise ValueError("Index scratch has a missing or repeated row.")
             label = value.decode("utf-8")
             cost = 64 + 4 * len(label)
-            if block and (len(block) >= min(chunk, TEXT_ROWS) or held + cost > TEXT_BYTES):
+            if block and (len(block) >= chunk or held + cost > TEXT_BYTES):
                 yield np.asarray(block, dtype=object)
                 block, held = [], 0
             block.append(label)
@@ -213,31 +248,33 @@ def copy_for_index(src: Any, dst: Any, paths: Sequence[str], prefix: str = "") -
             copy_tree(src[name], dst, name)
 
 
-def _write_index(frame: Any, name: str, blocks: Callable, n: int) -> None:
+def _write_index(frame: Any, name: str, blocks: Callable, n: int, cost: int) -> None:
+    """Write the new names as `frame[name]`, a string array laid out as the
+    array it replaces (the column, or the old index) with each write unit
+    cut to the rows `cost` lets `RowWriter` hold (`text_layout`), so each
+    unit is encoded once. Kept whole, anndata 0.13's shard of a whole
+    column was encoded again for every block written into it."""
     old, _ = resolve_index(frame)
     template = frame[name] if name in frame else old
-    attrs = dict(template.attrs)
+    attrs = {key: value for key, value in template.attrs.items() if key not in _NOT_TEXT_ATTRS}
     backend = "zarr" if is_zarr_group(frame) else "hdf5"
-    layout = template
-    if is_group(layout):
-        layout = layout["values"] if "values" in layout else layout["codes"]
-    kw = dataset_create_kwargs(layout, target_backend=backend, dst_parent=frame)
-    for key in ("scaleoffset", "shuffle", "fletcher32", "fillvalue", "fill_value", "filters"):
-        kw.pop(key, None)
+    rows = max(1, TEXT_BYTES // max(1, cost))
+    kw = text_layout(_rows_array(template), frame, n, rows, None)
     if name in frame:
         del frame[name]
     target = create_dataset(frame, name, shape=(n,), dtype=str, **kw)
-    copy_attrs({key: value for key, value in attrs.items() if key not in ("categories", "ordered")},
-               target.attrs, target_backend=backend)
+    copy_attrs(attrs, target.attrs, target_backend=backend)
     spec.set_encoding(target, spec.STRING_ARRAY)
-    widest = max((max((64 + 4 * len(value) for value in block), default=1) for block in blocks()), default=1)
-    writer = RowWriter(target, budget=max(1, TEXT_BYTES // widest) * target.dtype.itemsize)
+    writer = RowWriter(target, budget=rows * int(getattr(target.dtype, "itemsize", 0) or VLEN_ELEMENT_BYTES))
     for block in blocks():
         writer.write(np.asarray(block, dtype=target.dtype))
     writer.flush()
 
 
 def apply_index(dst: Any, plan: IndexPlan, blocks: Callable, *, rewrite: bool) -> None:
+    """`rewrite` is set when --make-unique renamed some labels: every name
+    is then written, each up to `SUFFIX_CHARS` longer than its label."""
+    cost = plan.cost + 4 * SUFFIX_CHARS if rewrite else plan.cost
     frame = dst[plan.path]
     old, old_name = resolve_index(frame)
     if plan.keep is not None and plan.keep != old_name:
@@ -247,11 +284,11 @@ def apply_index(dst: Any, plan: IndexPlan, blocks: Callable, *, rewrite: bool) -
     selected = frame[plan.column]
     direct = is_dataset(selected) and is_string_dtype(selected.dtype) and "categories" not in selected.attrs
     if rewrite or not direct:
-        _write_index(frame, plan.column, blocks, plan.rows)
+        _write_index(frame, plan.column, blocks, plan.rows, cost)
     for path in plan.aligned:
         child = dst[path]
         _, child_index = resolve_index(child)
-        _write_index(child, plan.column, blocks, plan.rows)
+        _write_index(child, plan.column, blocks, plan.rows, cost)
         if child_index != plan.column:
             del child[child_index]
         child.attrs["_index"] = plan.column

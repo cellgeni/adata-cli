@@ -120,6 +120,9 @@ class Hdf5Import(Converter):
             )
         name = Path(source).name
         warnings: List[str] = []
+        # Until 1.0.0 an HDF5 dataset may still be named with --key, which
+        # `convert_store` hands on as `dataset_key`; its errors name it so.
+        flag = "--key" if "--key" in options.given and "--dataset-key" not in options.given else "--dataset-key"
         with h5py.File(source, "r") as handle:
             key = options.dataset_key
             if key is None:
@@ -133,7 +136,7 @@ class Hdf5Import(Converter):
                     else f"a {obj.ndim}-D {obj.dtype} dataset"
                 )
                 raise ValueError(
-                    f"--dataset-key {key}: {name} holds {what} there, not a 2-D numeric "
+                    f"{flag} {key}: {name} holds {what} there, not a 2-D numeric "
                     f"dataset. {_listing(handle)}"
                 )
             rows, cols = obj.shape

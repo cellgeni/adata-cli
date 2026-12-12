@@ -1327,7 +1327,7 @@ def set_index(
     keep_old: Optional[str] = typer.Option(None, "--keep-old", help="Column for old names (default: old index name, or index)"),
     drop_old: bool = typer.Option(False, "--drop-old", help="Discard the old index instead of retaining it"),
     make_unique: bool = typer.Option(False, "--make-unique", help="Add -1, -2, … to duplicate new names, as anndata does"),
-    chunk: int = _chunk_option(4096, "Maximum labels read per block, also capped by text bytes"),
+    chunk: int = _chunk_option(4096, "Labels read per block, raised to whole chunks where they fit the text budget"),
     no_space_check: bool = _space_check_option(),
 ) -> None:
     """Promote a column to the dataframe index, retaining the original names.

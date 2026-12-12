@@ -130,7 +130,12 @@ a converter to another format.
 3. Add fixtures shaped like the real tool's output to `tests/conftest.py`, and
    a comparison against the reader people use in
    `tests/test_external_readers.py`.
-4. Give it a page under `docs/reference/formats/` and a row in the tables on
+4. An importer writing AnnData declares `obs_schemas(plan)`: one schema per
+   output, the obs columns it will write. The sample options (`--key`,
+   `--index-unique`, `--label`, `--keep-obs-names`) check their columns
+   against it before any output exists, then change obs, and the indexes of
+   obsm's dataframes, inside the staged write without visiting a matrix.
+5. Give it a page under `docs/reference/formats/` and a row in the tables on
    the formats index and the `convert` section of
    [Commands](reference/commands.md#convert).
 
@@ -361,8 +366,3 @@ behind. CPU transforms use `ordered_map` with a conservative
 byte allowance per task (input, workspace and result); every active map
 shares the command's budget. Keep HDF5 reads and writes on the caller,
 consume each block before the next, and close the iterator on early exit.
-
-A converter writing AnnData declares one `obs_schemas(plan)` entry per
-output. Sample identity validates the complete output namespace before any
-store is created, then updates obs and its aligned dataframe indexes inside
-the existing staged transaction. It never makes a second matrix copy.

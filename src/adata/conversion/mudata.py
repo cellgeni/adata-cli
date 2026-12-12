@@ -444,10 +444,12 @@ class MudataImport(Converter):
         )
 
     def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        from adata.conversion.sample import require_obs
+
         schemas = []
         with open_store(plan.source, "r", require_anndata=False) as source:
             for mod in plan.detail.mods:
-                schema = FrameSchema.read(source.root["mod"][mod.name]["obs"])
+                schema = FrameSchema.read(require_obs(source.root["mod"][mod.name], f"Modality {mod.name!r}"))
                 columns = [*schema.columns, *(name for _, name in mod.axes[0].columns)]
                 schemas.append(FrameSchema(schema.index, columns))
         return schemas
