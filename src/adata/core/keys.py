@@ -25,6 +25,8 @@ FILE_BUFFER = 16 << 10
 _PAIR = struct.Struct("<QQ")
 _OFFSET = struct.Struct("<Q")
 _ROW = struct.Struct(">Q")
+#: What `unique_names` may add to a name: '-' and a 64-bit counter's digits.
+_SUFFIX_BYTES = 1 + len(str(2**64 - 1))
 Record = Tuple[bytes, bytes]
 
 
@@ -39,11 +41,34 @@ def row_number(value: bytes) -> int:
     return _ROW.unpack(value)[0]
 
 
-def composite_key(fields: Sequence[Optional[str]]) -> Optional[bytes]:
+def _field_bytes(field: object) -> bytes:
+    """A key field as UTF-8: text as given, bytes (h5py's vlen text) checked.
+
+    h5py hands back text as bytes where Zarr hands back str; both name the
+    same key. Anything else is refused rather than passed through str(),
+    which turned b'AAAC-1' into a key that silently matched nothing.
+    """
+    if isinstance(field, str):
+        try:
+            return field.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError(f"A key field cannot be written as UTF-8: {error.reason}.") from None
+    if isinstance(field, bytes):
+        try:
+            field.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"A key field is not valid UTF-8 (byte {error.start}).") from None
+        return bytes(field)
+    raise TypeError(f"A key field must be text, not {type(field).__name__}; "
+                    "format numbers and categories as their text first.")
+
+
+def composite_key(fields: Sequence[Optional[object]]) -> Optional[bytes]:
     """Lossless UTF-8 fields; None means an unmatched missing source key.
 
-    Lengths and arity distinguish empty fields, separators inside fields,
-    and keys with different numbers of columns. No text is normalised.
+    Fields are str, or bytes holding UTF-8. Lengths and arity distinguish
+    empty fields, separators inside fields, and keys with different numbers
+    of columns. No text is normalised.
     """
     if not fields:
         raise ValueError("A key needs at least one field.")
@@ -51,9 +76,32 @@ def composite_key(fields: Sequence[Optional[str]]) -> Optional[bytes]:
         return None
     parts = [_ROW.pack(len(fields))]
     for field in fields:
-        value = field.encode("utf-8")
+        value = _field_bytes(field)
         parts.extend((_ROW.pack(len(value)), value))
     return b"".join(parts)
+
+
+def decode_key(key: bytes) -> Tuple[str, ...]:
+    """The text fields of a `composite_key`, for messages."""
+    if not isinstance(key, bytes) or len(key) < _ROW.size:
+        raise ValueError("Not a composite key.")
+    arity, at = _ROW.unpack_from(key)[0], _ROW.size
+    fields = []
+    for _ in range(arity):
+        if at + _ROW.size > len(key):
+            raise ValueError("Not a composite key.")
+        size = _ROW.unpack_from(key, at)[0]
+        at += _ROW.size
+        if at + size > len(key):
+            raise ValueError("Not a composite key.")
+        try:
+            fields.append(key[at:at + size].decode("utf-8"))
+        except UnicodeDecodeError:
+            raise ValueError("Not a composite key.") from None
+        at += size
+    if at != len(key) or not fields:
+        raise ValueError("Not a composite key.")
+    return tuple(fields)
 
 
 class _Scratch:
@@ -86,6 +134,18 @@ def _exact(handle: BinaryIO, n: int) -> bytes:
     return data
 
 
+def _raw_exact(handle: BinaryIO, n: int) -> bytes:
+    """`n` bytes from an unbuffered handle, which may return fewer at once."""
+    parts, need = [], n
+    while need:
+        data = handle.read(need)
+        if not data:
+            raise ValueError("Key scratch changed or was truncated while it was read.")
+        parts.append(data)
+        need -= len(data)
+    return b"".join(parts)
+
+
 def _records(handle: BinaryIO, start: int, end: int, limit: int) -> Iterator[Record]:
     handle.seek(start)
     while handle.tell() < end:
@@ -110,13 +170,14 @@ class _Runs:
     index: Path
     count: int
     records: int
+    largest_key: int = 0
 
 
 def _initial(records: Iterable[Record], scratch: _Scratch, budget: int, limit: int) -> _Runs:
     runs = _Runs(scratch.new(), scratch.new(), 0, 0)
     pending = []
     held = 0
-    with runs.data.open("wb", buffering=FILE_BUFFER) as data, runs.index.open("wb") as index:
+    with runs.data.open("wb", buffering=FILE_BUFFER) as data, runs.index.open("wb", buffering=FILE_BUFFER) as index:
         def flush():
             if not pending:
                 return
@@ -143,13 +204,16 @@ def _initial(records: Iterable[Record], scratch: _Scratch, budget: int, limit: i
             pending.append((key, value))
             held += cost
             runs.records += 1
+            runs.largest_key = max(runs.largest_key, len(key))
         flush()
     return runs
 
 
 def _merge(runs: _Runs, scratch: _Scratch, fan_in: int, limit: int) -> _Runs:
-    merged = _Runs(scratch.new(), scratch.new(), 0, runs.records)
-    with runs.index.open("rb") as old_index, merged.data.open("wb", buffering=FILE_BUFFER) as data, merged.index.open("wb") as index:
+    merged = _Runs(scratch.new(), scratch.new(), 0, runs.records, runs.largest_key)
+    with runs.index.open("rb", buffering=FILE_BUFFER) as old_index, \
+            merged.data.open("wb", buffering=FILE_BUFFER) as data, \
+            merged.index.open("wb", buffering=FILE_BUFFER) as index:
         for first in range(0, runs.count, fan_in):
             start = data.tell()
             with ExitStack() as stack:
@@ -172,6 +236,7 @@ class SortedRecords:
 
     def __init__(self, runs: _Runs, scratch: _Scratch, limit: int):
         self.path, self.count, self.limit = runs.data, runs.records, limit
+        self.largest_key = runs.largest_key
         self.size = self.path.stat().st_size
         self._scratch = scratch
         self._offsets = None
@@ -183,27 +248,34 @@ class SortedRecords:
 
     @contextmanager
     def search(self):
-        """An on-disk membership lookup, without a Python set of names."""
+        """An on-disk membership lookup, without a Python set of names.
+
+        Each probe reads only the bytes it compares, unbuffered. A buffered
+        handle refills its whole buffer after every seek, and with Python's
+        default buffering that buffer is the file system's block size: 1 to
+        16 MiB on Lustre and GPFS, read again for each step of each lookup.
+        """
         if self._offsets is None:
             self._offsets = self._scratch.new()
-            with self.path.open("rb", buffering=FILE_BUFFER) as data, self._offsets.open("wb") as offsets:
+            with self.path.open("rb", buffering=FILE_BUFFER) as data, \
+                    self._offsets.open("wb", buffering=FILE_BUFFER) as offsets:
                 for _ in range(self.count):
                     offsets.write(_OFFSET.pack(data.tell()))
                     key_size, value_size = _PAIR.unpack(_exact(data, _PAIR.size))
                     if key_size + value_size > self.limit or data.tell() + key_size + value_size > self.size:
                         raise ValueError("Key scratch has an invalid record size.")
                     data.seek(key_size + value_size, 1)
-        with self.path.open("rb", buffering=FILE_BUFFER) as data, self._offsets.open("rb") as offsets:
+        with self.path.open("rb", buffering=0) as data, self._offsets.open("rb", buffering=0) as offsets:
             def contains(key: bytes) -> bool:
                 lo, hi = 0, self.count
                 while lo < hi:
                     mid = (lo + hi) // 2
                     offsets.seek(mid * _OFFSET.size)
-                    data.seek(_OFFSET.unpack(_exact(offsets, _OFFSET.size))[0])
-                    key_size, _ = _PAIR.unpack(_exact(data, _PAIR.size))
+                    data.seek(_OFFSET.unpack(_raw_exact(offsets, _OFFSET.size))[0])
+                    key_size, _ = _PAIR.unpack(_raw_exact(data, _PAIR.size))
                     if key_size > self.limit:
                         raise ValueError("Key scratch has an invalid record size.")
-                    found = _exact(data, key_size)
+                    found = _raw_exact(data, key_size)
                     if found == key:
                         return True
                     if found < key:
@@ -214,6 +286,16 @@ class SortedRecords:
             yield contains
 
 
+def record_limit(budget: int, fan_in: int) -> int:
+    """The largest record a sort with this allowance and fan-in accepts."""
+    if budget < 4096 or not 2 <= fan_in <= 64:
+        raise ValueError("Key sorting needs at least 4096 bytes and a fan-in from 2 to 64.")
+    limit = budget // (fan_in + 2) - 256
+    if limit < 16:
+        raise ValueError("The key budget is too small for the requested merge fan-in.")
+    return limit
+
+
 @contextmanager
 def sorted_records(records: Iterable[Record], beside: Path, *, budget: int = SORT_BYTES,
                    fan_in: int = MERGE_INPUTS) -> Iterator[SortedRecords]:
@@ -222,11 +304,7 @@ def sorted_records(records: Iterable[Record], beside: Path, *, budget: int = SOR
     Run boundaries live on disk too. A single record is limited to a share
     of the allowance so merging never holds `fan_in` oversized records.
     """
-    if budget < 4096 or not 2 <= fan_in <= 64:
-        raise ValueError("Key sorting needs at least 4096 bytes and a fan-in from 2 to 64.")
-    limit = budget // (fan_in + 2) - 256
-    if limit < 16:
-        raise ValueError("The key budget is too small for the requested merge fan-in.")
+    limit = record_limit(budget, fan_in)
     scratch = _Scratch(beside)
     try:
         runs = _initial(records, scratch, budget, limit)
@@ -268,7 +346,17 @@ def unique_names(records: SortedRecords, beside: Path, *, budget: int = SORT_BYT
     name ends in '-' and a canonical positive integer, so different base
     names cannot generate the same candidate. Only the original names need
     a membership lookup; a growing in-memory set is unnecessary.
+
+    A renamed record is the row and the name with its suffix, so room for
+    the longest suffix is reserved before anything is sorted: a name that
+    could not take one is refused here, not part way through the sort.
     """
+    limit = record_limit(budget, fan_in)
+    room = limit - _ROW.size - _SUFFIX_BYTES
+    if records.largest_key > room:
+        raise ValueError(f"A name of {records.largest_key:,} bytes leaves no room for a '-N' suffix "
+                         f"within the {limit:,}-byte record allowance (at most {max(room, 0):,} bytes).")
+
     def renamed():
         previous = None
         counter = 0
@@ -289,10 +377,22 @@ def unique_names(records: SortedRecords, beside: Path, *, budget: int = SORT_BYT
         yield result
 
 
+def _key_fields(key: bytes) -> Tuple[str, ...]:
+    """A key's text fields: a `composite_key`'s, or a raw UTF-8 name."""
+    try:
+        return decode_key(key)
+    except ValueError:
+        return (key.decode("utf-8", "backslashreplace"),)
+
+
 class DuplicateKey(ValueError):
+    """A table key seen twice. Rows count data rows from 1, not file lines."""
+
     def __init__(self, key: bytes, first_row: int, second_row: int):
         self.key, self.first_row, self.second_row = key, first_row, second_row
-        super().__init__(f"Duplicate table key {key!r} at rows {first_row + 1} and {second_row + 1}.")
+        self.fields = _key_fields(key)
+        shown = repr(self.fields[0]) if len(self.fields) == 1 else "(" + ", ".join(map(repr, self.fields)) + ")"
+        super().__init__(f"Duplicate table key {shown} at data rows {first_row + 1} and {second_row + 1}.")
 
 
 @dataclass
