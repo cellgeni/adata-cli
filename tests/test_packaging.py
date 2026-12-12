@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tomllib
 import zipfile
@@ -97,9 +98,13 @@ def built(tmp_path_factory) -> Built:
 
     # Offline, with an empty cache: only the running uv's own backend can
     # build it, and a backend fetched from PyPI would be outside the lock.
+    # With the Python running these tests: uv otherwise looks for the one
+    # .python-version names, which a leg on another Python may not have, and
+    # offline it cannot fetch it.
     out = tmp_path_factory.mktemp("dist")
     done = subprocess.run(
-        [uv, "build", "--offline", "--no-cache", "--out-dir", str(out), str(ROOT)],
+        [uv, "build", "--offline", "--no-cache", "--python", sys.executable,
+         "--out-dir", str(out), str(ROOT)],
         capture_output=True, text=True,
     )
     assert done.returncode == 0, done.stdout + done.stderr
