@@ -14,9 +14,11 @@ GitHub read them.
 from __future__ import annotations
 
 import email.parser
+import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -200,10 +202,58 @@ DEBIAN_PACKAGE = re.compile(r"[a-z0-9][a-z0-9.+-]*")
 DEBIAN_VERSION = re.compile(r"(\d+:)?[0-9][A-Za-z0-9.+~:-]*")
 
 
-#: An apt install, however its options are placed (`-o` takes a value), up
-#: to the next command.
-APT_INSTALL = re.compile(r"\bapt(?:-get)?\s+(?:(?:-o\s+\S+|-\S+)\s+)*install\s+([^&;|]*)")
-APT_OPTION = re.compile(r"(?:^|\s)-o\s+\S+")
+def _run_commands(dockerfile) -> list:
+    """Each RUN instruction's commands, a command as its words: comment
+    lines dropped and continued lines joined, as Docker reads the file,
+    then split at `&&`, `;` and `|`, none of which the Dockerfile quotes."""
+    kept = [line for line in dockerfile.splitlines() if not line.lstrip().startswith("#")]
+    runs = []
+    for instruction in "\n".join(kept).replace("\\\n", " ").splitlines():
+        keyword, _, script = instruction.partition(" ")
+        if keyword == "RUN":
+            for separator in ("&&", ";", "|"):
+                script = script.replace(separator, "\n")
+            runs.append([command.split() for command in script.splitlines() if command.split()])
+    return runs
+
+
+@dataclass(frozen=True)
+class Apt:
+    subcommand: str | None
+    arguments: tuple
+    options: tuple
+
+
+def _apt(words) -> Apt | None:
+    """A command's words as apt reads them, if it is apt: options come
+    anywhere, `-o` takes the next word as its value, the first other word
+    is the subcommand and the rest are its arguments.
+
+    Read a word at a time, as the image jobs' SBOM step reads them. A
+    pattern for this is ambiguous, `-o` being an option alone as well as
+    one with a value, and the one first used here backtracked exponentially
+    on '-o -! ' repeated (CodeQL's py/redos)."""
+    if words[:1] not in (["apt"], ["apt-get"]):
+        return None
+    options, plain, rest = [], [], iter(words[1:])
+    for word in rest:
+        if word == "-o":
+            options.append(f"-o {next(rest, '')}")
+        elif word.startswith("-"):
+            options.append(word)
+        else:
+            plain.append(word)
+    return Apt(plain[0] if plain else None, tuple(plain[1:]), tuple(options))
+
+
+def _pinned(dockerfile) -> dict:
+    """Each package an apt install names, to the version it pins ('' if none)."""
+    return {
+        name: version
+        for run in _run_commands(dockerfile) for command in run
+        if (apt := _apt(command)) and apt.subcommand == "install"
+        for name, _, version in [package.partition("=") for package in apt.arguments]
+    }
 
 
 def test_the_image_installs_each_debian_package_at_a_pinned_version():
@@ -214,30 +264,31 @@ def test_the_image_installs_each_debian_package_at_a_pinned_version():
     against the live archive, which keeps only a package's newest version,
     a release's image could not have been built again once Debian
     published a fix. The live sources are put back after the install."""
-    dockerfile = (ROOT / "Dockerfile").read_text().replace("\\\n", " ")
-    installs = APT_INSTALL.findall(dockerfile)
-    assert installs
-    packages = [
-        arg for line in installs for arg in APT_OPTION.sub(" ", line).split()
-        if not arg.startswith("-")
-    ]
-    assert packages
-    for package in packages:
-        name, equals, version = package.partition("=")
-        assert equals and DEBIAN_PACKAGE.fullmatch(name), package
-        assert DEBIAN_VERSION.fullmatch(version), package
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    runs = _run_commands(dockerfile)
+    assert not [c for run in runs for c in run if {"apt", "apt-get"} & set(c[1:])], (
+        "apt starts its command, where _apt reads it"
+    )
+    pinned = _pinned(dockerfile)
+    assert pinned
+    for name, version in pinned.items():
+        assert DEBIAN_PACKAGE.fullmatch(name) and DEBIAN_VERSION.fullmatch(version), (name, version)
 
     (snapshot,) = re.findall(r"^ARG DEBIAN_SNAPSHOT=(\S+)$", dockerfile, re.M)
     assert re.fullmatch(r"\d{8}T\d{6}Z", snapshot), "a fixed moment, not a moving one"
-    (run,) = [r for r in re.findall(r"^RUN (.*)$", dockerfile, re.M) if APT_INSTALL.search(r)]
-    assert "https://snapshot.debian.org/archive/$archive/$DEBIAN_SNAPSHOT" in run
-    assert "for archive in debian debian-security" in run and "bookworm-security" in run
-    update = re.search(r"apt-get(?:\s+-o\s+\S+)*\s+update", run)
-    install = APT_INSTALL.search(run)
-    assert run.index("snapshot.sources") < update.start() < install.start()
-    assert install.start() < run.rindex("debian.sources.live /etc/apt/sources.list.d/debian.sources")
+    (run,) = [run for run in runs if any(_apt(command) for command in run)]
+    script = " ".join(" ".join(command) for command in run)
+    assert "https://snapshot.debian.org/archive/$archive/$DEBIAN_SNAPSHOT" in script
+    assert "for archive in debian debian-security" in script and "bookworm-security" in script
+    apt = {i: _apt(command) for i, command in enumerate(run) if _apt(command)}
+    (update,) = [i for i, a in apt.items() if a.subcommand == "update"]
+    installs = [i for i, a in apt.items() if a.subcommand == "install"]
+    written = next(i for i, command in enumerate(run) if "/etc/apt/sources.list.d/snapshot.sources" in command)
+    restored = run.index(["mv", "/etc/apt/debian.sources.live", "/etc/apt/sources.list.d/debian.sources"])
+    assert written < update < min(installs) and max(installs) < restored
     # snapshot.debian.org is a server like any other: each fetch is retried.
-    assert "-o Acquire::Retries=" in update[0] and "-o Acquire::Retries=" in install[0]
+    for i in (update, *installs):
+        assert [o for o in apt[i].options if o.startswith("-o Acquire::Retries=")], run[i]
 
 
 def test_the_build_context_is_only_what_uv_sync_needs():
@@ -417,3 +468,80 @@ def test_the_smoke_script_runs_every_check_on_the_platform_it_names(tmp_path, pl
         assert any("pyarrow.parquet" in c and "scipy.sparse" in c and "--read-only" in c for c in calls)
     else:
         assert len(calls) <= 1, "nothing runs on a platform it cannot name, or the wrong machine"
+
+
+#: apt's options every way the SBOM step reads them: before and after the
+#: subcommand, and `-o` among the packages; before an update, enough `-o -!`
+#: to have kept the first pattern busy for years; and an install in a
+#: comment, which that pattern read as one.
+APT_EVERY_WAY = (
+    "FROM scratch\n"
+    "RUN apt-get" + " -o -!" * 50 + " update \\\n"
+    "    && apt-get install -y \\\n"
+    "         a=1 \\\n"
+    "         -o Dpkg::Options::=--force-confold \\\n"
+    "         b=2:3.4-5 \\\n"
+    "    && apt -qq -o Acquire::Retries=5 install c=6~deb12u1; true\n"
+    "# apt-get install commented=1\n"
+)
+
+
+def _check_sbom(work, dockerfile, sbom) -> subprocess.CompletedProcess:
+    """The image jobs' SBOM step, run in `work` on `dockerfile`, with a
+    stand-in `docker` that gives each platform an SBOM of `sbom` (name to
+    version)."""
+    (step,) = [s for s in _load("tests.yml")["jobs"]["image"]["steps"] if "json .SBOM" in s.get("run", "")]
+    (work / "temp").mkdir(parents=True)
+    (work / "bin").mkdir()
+    packages = [{"name": name, "versionInfo": version} for name, version in sbom.items()]
+    answer = dict.fromkeys(PLATFORMS.split(","), {"SPDX": {"packages": packages}})
+    (work / "answer.json").write_text(json.dumps(answer))
+    (work / "bin" / "docker").write_text(f'#!/bin/sh\ncat "{work / "answer.json"}"\n')
+    (work / "bin" / "docker").chmod(0o755)
+    (work / "Dockerfile").write_text(dockerfile)
+    # A session of its own, so that a timeout ends the step's python3 as
+    # well as its bash: the pattern this replaced would have run for years.
+    step_run = subprocess.Popen(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+        cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        env={
+            **os.environ, "PATH": f"{work / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            "RUNNER_TEMP": str(work / "temp"), "PLATFORMS": PLATFORMS, "VERSION": "9.9.9",
+            "CANDIDATE": "localhost:5000/adata-cli:candidate", "DIGEST": "sha256:1",
+        },
+    )
+    try:
+        stdout, stderr = step_run.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        os.killpg(step_run.pid, signal.SIGKILL)
+        step_run.communicate()
+        raise
+    return subprocess.CompletedProcess(step_run.args, step_run.returncode, stdout, stderr)
+
+
+@pytest.mark.parametrize("which", ["Dockerfile", "apt every way"])
+def test_the_sbom_step_wants_each_version_the_dockerfile_pins(tmp_path, which):
+    """F242: the step that checks each platform's SBOM reads the versions
+    the Dockerfile pins for itself, and read them with a pattern that,
+    ambiguous about `-o` (an option alone, or one with a value), could
+    backtrack exponentially (CodeQL's py/redos), and that took an install
+    in a comment for one. It now reads apt's words one at a time. Run here with a stand-in `docker`, it wants exactly the
+    versions `_pinned` finds, in the image's Dockerfile and in one that
+    places apt's options every way the step allows, and fails when the
+    SBOM has another."""
+    if which == "Dockerfile":
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        pinned = _pinned(dockerfile)
+    else:
+        dockerfile = APT_EVERY_WAY
+        pinned = {"a": "1", "b": "2:3.4-5", "c": "6~deb12u1"}
+        assert _pinned(dockerfile) == pinned
+    sbom = {"pyadata-cli": "9.9.9", "pandas": "3.0.0", "scipy": "1.15.0", "pyarrow": "18.0.0", **pinned}
+    done = _check_sbom(tmp_path / "same", dockerfile, sbom)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.count(f"all of {sorted(sbom)} as pinned") == 2, done.stdout
+
+    name = min(pinned)
+    done = _check_sbom(tmp_path / "other", dockerfile, {**sbom, name: "0"})
+    assert done.returncode != 0, done.stdout
+    assert f"has {name} ['0'], not {pinned[name]}" in done.stderr, done.stderr

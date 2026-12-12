@@ -431,15 +431,31 @@ jobs:
           docker buildx imagetools inspect "$CANDIDATE@$DIGEST" \
             --format '{{ json .SBOM }}' > "$RUNNER_TEMP/sbom.json"
           python3 - <<'PY'
-          import json, os, re, sys
+          import json, os, sys
           sboms = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "sbom.json")))
-          dockerfile = open("Dockerfile").read().replace("\\\n", " ")
-          pinned = dict(
-              arg.split("=", 1)
-              for line in re.findall(r"\bapt(?:-get)?\s+(?:(?:-o\s+\S+|-\S+)\s+)*install\s+([^&;|]*)", dockerfile)
-              for arg in re.sub(r"(?:^|\s)-o\s+\S+", " ", line).split()
-              if not arg.startswith("-") and "=" in arg
-          )
+          # The versions apt installs pin, read a word at a time: comment lines
+          # dropped and continued lines joined, as Docker does, then split into
+          # commands, an apt command's options anywhere and `-o` taking the next
+          # word, as apt does. (A pattern for that is ambiguous, and can backtrack
+          # exponentially.) tests/test_packaging.py runs this step.
+          dockerfile = "".join(line for line in open("Dockerfile") if not line.lstrip().startswith("#"))
+          commands = dockerfile.replace("\\\n", " ")
+          for separator in ("&&", ";", "|"):
+              commands = commands.replace(separator, "\n")
+          pinned = {}
+          for command in commands.splitlines():
+              words = command.split()
+              if words[:1] == ["RUN"]:
+                  words = words[1:]
+              if words[:1] in (["apt"], ["apt-get"]):
+                  plain, rest = [], iter(words[1:])
+                  for word in rest:
+                      if word == "-o":
+                          next(rest, None)
+                      elif not word.startswith("-"):
+                          plain.append(word)
+                  if plain[:1] == ["install"]:
+                      pinned.update(word.split("=", 1) for word in plain[1:] if "=" in word)
           wanted = {"pyadata-cli": os.environ["VERSION"], "pandas": None, "scipy": None, "pyarrow": None, **pinned}
           built = set(os.environ["PLATFORMS"].split(","))
           if set(sboms) != built:
