@@ -31,7 +31,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        # Every Python the classifiers name, and 3.14 since 0.17.14: the
+        # pickle reader overrides pure-Python pickle._Unpickler's opcodes and
+        # reads its private stacks, which a new Python may change (F233).
+        python-version: ["3.12", "3.13", "3.14"]
 
     name: tests (py${{ matrix.python-version }})
 
@@ -77,7 +80,7 @@ jobs:
             exit 1
           fi
 
-      # The cost guards (`perf`) run in the job below, at the same time.
+      # The cost guards (`perf`) run in a job of their own, at the same time.
       - name: Run tests with coverage
         run: |
           uv run pytest -v -W default tests/ -m "not integration and not perf" \
@@ -95,6 +98,7 @@ jobs:
           files: pytest-results-py${{ matrix.python-version }}.xml
           check_name: Test Results (py${{ matrix.python-version }})
 
+      # The `coverage` job below sends these to Codecov.
       - name: Upload coverage artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -106,12 +110,56 @@ jobs:
             pytest-results-py${{ matrix.python-version }}.xml
           retention-days: 30
 
+  # Coverage to Codecov, from the unit suite's legs. Up to 0.17.13 each leg
+  # uploaded without a token, which Codecov refuses for this repository
+  # ("Token required"), and `fail_ci_if_error: false` hid that on every run
+  # (F238). Codecov takes the run's OIDC token instead, so there is no
+  # secret to keep, and an upload that fails now fails the run. This job
+  # alone may ask GitHub for that token; the tests above run without it.
+  #
+  # It runs for a push to a branch and for a pull request, and so in no
+  # run publish.yml starts (a tag pushed, or a dispatch from any ref): a
+  # release needs no upload. GitHub gives no OIDC token to a pull request
+  # from a fork or from Dependabot, whose runs have a read-only token, so
+  # those skip it too; the coverage floor above still holds them.
+  coverage:
+    needs: [tests]
+    if: >-
+      ${{ (github.event_name == 'pull_request'
+           || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')))
+      && github.actor != 'dependabot[bot]'
+      && !github.event.pull_request.head.repo.fork }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    name: coverage upload
+
+    permissions:
+      contents: read
+      id-token: write   # Codecov's OIDC upload
+
+    steps:
+      # Codecov reads the commit and the files' paths from the checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-py*
+          path: coverage
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        if: always()
         with:
-          files: coverage.xml
-          fail_ci_if_error: false
+          use_oidc: true
+          fail_ci_if_error: true
+          # The action downloads Codecov's CLI, and checks its signature;
+          # left to itself it takes the newest, which could then fail this
+          # job with nothing changed here. Dependabot does not read this
+          # pin: move it by hand.
+          version: v11.3.2
+          directory: coverage
+          disable_search: false
 
   # The cost guards: what an operation reads, writes and holds, counted
   # rather than timed (tests/test_performance.py, and the few `perf` tests
@@ -128,7 +176,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        # The unit suite's Pythons: a new one can change what an operation
+        # holds (3.14's I/O buffers are 16 times 3.13's).
+        python-version: ["3.12", "3.13", "3.14"]
 
     name: cost guards (py${{ matrix.python-version }})
 
@@ -173,6 +223,52 @@ jobs:
           name: perf-py${{ matrix.python-version }}
           path: perf-results-py${{ matrix.python-version }}.xml
           retention-days: 30
+
+  # The tests whose outcome depends on the filesystem, on macOS. F082's
+  # tests of an output that is its input in another case skip unless the
+  # filesystem folds case, as macOS's does and Linux's does not, so up to
+  # 0.17.13, with Ubuntu alone, they never ran anywhere (F236). Here they
+  # must: the job fails if any case skips. With them run staging's renames
+  # and locks, the Zarr guard's case-folded metadata names, and split's
+  # output names. Not the whole suite: the Ubuntu jobs run that.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    name: write safety on macOS
+
+    permissions:
+      contents: read
+
+    env:
+      UV_PYTHON: "3.13"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "0.13.1"
+          enable-cache: false
+
+      - name: Install dependencies (frozen)
+        run: uv sync --extra dev --frozen
+
+      - name: Run the write-safety tests
+        run: |
+          uv run --frozen pytest -v -W default -m "not integration and not perf" \
+            tests/test_write_safety.py tests/test_staging.py \
+            tests/test_zarr_safety.py tests/test_split_names.py \
+            --junitxml=macos-results.xml
+
+      - name: Confirm every case ran, the case-insensitive ones among them
+        if: always()
+        run: |
+          python3 .github/scripts/check_ran.py macos-results.xml --at-least 351 \
+            --must-pass test_a_case_only_alias_of_the_input_is_refused \
+            --must-pass test_split_will_not_write_a_group_over_its_input_in_another_case
 
   # What `pip install pyadata-cli` gets today, not what uv.lock pins. 0.7.0
   # to 0.17.2 imported click, which typer had stopped installing in 0.26, so
@@ -246,10 +342,11 @@ jobs:
 
   # publish.yml, quay-on-tag.yml and benchmark.yml run only on a tag, so no
   # pull request runs them. actionlint parses every workflow as GitHub will
-  # and shellchecks its scripts; zizmor audits them for injection, unpinned
-  # actions and excess permissions. Both are pinned, but zizmor's online
-  # audits still ask GitHub, and a new advisory against a pinned action
-  # fails this job.
+  # and shellchecks its scripts; zizmor audits them, and Dependabot's
+  # config, for injection, unpinned actions and excess permissions; and
+  # each action's own action.yml is read for the Node.js it runs on. All
+  # are pinned, but zizmor's online audits and the runtime check still ask
+  # GitHub, and a new advisory against a pinned action fails this job.
   #
   # Not on a tag: there this workflow runs inside publish.yml, and the
   # release PR has already been linted. A new advisory, or GitHub's API
@@ -281,7 +378,15 @@ jobs:
           # Read-only. The online audits ask GitHub whether each pinned commit
           # belongs to its action and whether that version has an advisory.
           GH_TOKEN: ${{ github.token }}
-        run: uvx zizmor==1.31.1 --format github .github/workflows
+        run: uvx zizmor==1.31.1 --format github .github
+
+      # GitHub retires old Node.js runtimes, and an action still on one
+      # stops every job that uses it, publish.yml's included. Up to 0.17.11
+      # every Node-based action here was on node20 (F232).
+      - name: No action runs on a retired Node.js
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --no-project --with pyyaml==6.0.3 python .github/scripts/check_action_runtimes.py
 
   # The Docker image, built and checked as quay-on-tag.yml will push it,
   # but not pushed. On a tag this workflow runs inside publish.yml, so an
@@ -542,13 +647,18 @@ jobs:
               sys.exit(f"expected both extras on both platforms, 4 cases; {ran} ran")
           PY
 
-  # Builds a store with each pinned anndata release and checks the CLI against
-  # it. Split out because it assembles six environments with uv, which needs
-  # the network and is far slower than the unit suite.
+  # Builds a store with each anndata release that tests/reference_stores.py
+  # pins, 0.7.8 to 0.13, and checks the CLI against it:
+  # test_anndata_versions.py reads each one, and from 0.8 has the release
+  # read back what subset, convert, split and concat write;
+  # test_concat_versions.py has it read back concat's joins. Up to 0.17.13
+  # the latter ran in no job (F241). A job of its own because it assembles
+  # an environment per release with uv, which needs the network and is far
+  # slower than the unit suite.
   compatibility:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    name: anndata 0.8-0.13 compatibility
+    name: anndata 0.7.8-0.13 compatibility
 
     permissions:
       contents: read
@@ -572,32 +682,32 @@ jobs:
           # otherwise a broken pin leaves it green having checked nothing.
           ADATA_REQUIRE_VERSION_FIXTURES: "1"
         run: |
-          uv run pytest -v -W default tests/test_anndata_versions.py \
-            -m integration --junitxml=compat-results.xml
+          uv run pytest -v -W default -m integration \
+            tests/test_anndata_versions.py tests/test_concat_versions.py \
+            --junitxml=compat-results.xml
 
-      - name: Confirm the compatibility cases actually ran
+      # A marker typo or a collection mistake would make the step above pass
+      # while running nothing, and a skip passes as surely as a pass. The
+      # only skips allowed are anndata 0.7's, which predates what adata
+      # writes and so only has its stores read, and that of the one test
+      # about nullable columns, for the releases that wrote none.
+      - name: Confirm the compatibility cases ran
         if: always()
         run: |
-          # Belt and braces: a marker typo or a collection mistake would make
-          # the step above pass while executing nothing at all.
-          python - <<'EOF'
-          import sys, xml.etree.ElementTree as ET
-          root = ET.parse("compat-results.xml").getroot()
-          suite = root.find("testsuite") if root.tag == "testsuites" else root
-          total = int(suite.get("tests", 0))
-          skipped = int(suite.get("skipped", 0))
-          ran = total - skipped
-          print(f"{ran} compatibility cases ran ({skipped} skipped of {total})")
-          if ran < 150:
-              sys.exit(f"expected at least 150 cases to run, got {ran}")
-          EOF
+          python3 .github/scripts/check_ran.py compat-results.xml --at-least 304 \
+            --skip-allowed "anndata 0\.7 cannot read the current encoding" \
+            --skip-allowed "this release did not write a nullable column"
 
-  # scanpy and PyTables read the 10x files `convert` writes, and scanpy is
-  # the reference for what it reads. Each runs in its own uv environment.
+  # Each converter checked by the reader people use for its format, each
+  # reader in its own uv environment: scanpy for 10x and MTX, PyTables for
+  # Cell Ranger's HDF5, loompy's validator and anndata for looms, squidpy
+  # and 10x's own recipes for Visium and Xenium, and so on
+  # (test_external_readers.py, and test_loom.py's check of the looms the
+  # audit fixes write, which up to 0.17.13 ran in no job: F241).
   external-readers:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    name: 10x h5 against scanpy and PyTables
+    name: converters against external readers
 
     permissions:
       contents: read
@@ -620,21 +730,16 @@ jobs:
           # An environment that will not build must fail the job, not skip.
           ADATA_REQUIRE_VERSION_FIXTURES: "1"
         run: |
-          uv run pytest -v -W default tests/test_external_readers.py \
-            -m integration --junitxml=external-results.xml
+          uv run pytest -v -W default -m integration \
+            tests/test_external_readers.py tests/test_loom.py \
+            --junitxml=external-results.xml
 
-      - name: Confirm the cases actually ran
+      # Up to 0.17.13 this passed once 8 cases had run, while a case whose
+      # oracle failed to import skipped, so most of the job could skip and
+      # stay green (F239). Every case must run now.
+      - name: Confirm every case ran
         if: always()
-        run: |
-          python - <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          root = ET.parse("external-results.xml").getroot()
-          suite = root.find("testsuite") if root.tag == "testsuites" else root
-          ran = int(suite.get("tests", 0)) - int(suite.get("skipped", 0))
-          print(f"{ran} external reader cases ran")
-          if ran < 8:
-              sys.exit(f"expected at least 8 cases to run, got {ran}")
-          PY
+        run: python3 .github/scripts/check_ran.py external-results.xml --at-least 52
 
   # The unit suite once more, on the lowest version of each direct dependency
   # that pyproject.toml allows. The jobs above install the lock, which holds
@@ -649,8 +754,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every Python the classifiers name: an old release may have wheels
-        # for one and not the next.
+        # Not 3.14: three floors predate it and have no wheels for it
+        # (scipy 1.15, pyarrow 18 and shapely 2.0.6; the first with them are
+        # 1.16.1, 22 and 2.1.2), so on 3.14 no installer picks them.
         python-version: ["3.12", "3.13"]
 
     name: tests at the dependency floors (py${{ matrix.python-version }})
@@ -659,22 +765,50 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # uv.lock's history, for when it last changed (below).
+          fetch-depth: 0
 
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           version: "0.13.1"
           enable-cache: true
 
-      # Resolved apart from uv.lock, so that each direct dependency is at its
-      # floor and the rest at their newest, as a pip install would give.
-      - name: Install the lowest versions pyproject.toml allows
+      # Each direct dependency at its floor, and everything else held still.
+      # Up to 0.17.13 the rest was resolved afresh, at the newest version on
+      # the day, so a release of any package this project does not name could
+      # turn this job red with no change here (F240). Now every package
+      # uv.lock pins is at the lock's version, as in the other jobs, and one
+      # the lock lacks (click, which only typer's floor needs) as it was when
+      # uv.lock last changed. They move when the lock does, in a pull request.
+      # Should the lock come to pin a package that needs a newer release of a
+      # direct dependency than its floor, the resolution below fails, on
+      # that pull request: raise the floor, with its reason, or hold the
+      # package back in the lock.
+      - name: When uv.lock last changed
+        id: locked
         run: |
-          uv venv --python ${{ matrix.python-version }}
+          at=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd -- uv.lock)
+          if [ -z "$at" ]; then
+            echo "::error::uv.lock has no history in this checkout"
+            exit 1
+          fi
+          echo "uv.lock last changed at $at"
+          echo "at=$at" >> "$GITHUB_OUTPUT"
+
+      - name: Install the lowest versions pyproject.toml allows
+        env:
+          LOCKED_AT: ${{ steps.locked.outputs.at }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          uv venv --python "$PYTHON_VERSION"
+          uv export --frozen --all-extras --no-hashes --no-emit-project -o locked.txt
+          python3 .github/scripts/floor_pins.py locked.txt > constraints.txt
           uv pip compile pyproject.toml --all-extras --resolution lowest-direct \
-            --python-version ${{ matrix.python-version }} -o floors.txt
+            --constraint constraints.txt --exclude-newer "$LOCKED_AT" \
+            --python-version "$PYTHON_VERSION" -o floors.txt
           uv pip sync floors.txt
           uv pip install --no-deps -e .
-          .venv/bin/python .github/scripts/check_floors.py
+          .venv/bin/python .github/scripts/check_floors.py --locked locked.txt
 
       # The pickle extra allows pandas 2.2.3, below the dev extra's 3.0, so
       # this runs pandas 3.0; tests/test_external_readers.py converts under

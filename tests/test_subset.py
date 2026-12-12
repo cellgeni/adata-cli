@@ -1,9 +1,25 @@
-"""Tests for subset.py module functions."""
+"""Tests for subset.py module functions.
 
-import pytest
+F235: up to 0.17.13 these compared each output with h5py's reads of the
+tool's own writing, so a defect that wrote the same wrong thing it read
+back passed. Each output is now read back by anndata (`read_elem` for an
+element, `read_h5ad` for a store) and compared with what anndata, pandas or
+scipy make of the source.
+"""
+
+from pathlib import Path
+
 import h5py
 import numpy as np
-from pathlib import Path
+import pytest
+from rich.console import Console
+
+# Not importorskip: a missing oracle must fail these, not skip them.
+import anndata as ad
+import pandas as pd
+import scipy.sparse as sp
+from anndata.io import read_elem
+
 from adata.commands.subset import (
     _read_name_file,
     indices_from_name_set,
@@ -12,7 +28,72 @@ from adata.commands.subset import (
     subset_sparse_matrix_group,
     subset_h5ad,
 )
-from rich.console import Console
+
+
+def _element(path: Path, key: str):
+    """An element of a file, as anndata reads it."""
+    with h5py.File(path, "r") as f:
+        return read_elem(f[key])
+
+
+def _same(got, want, what: str) -> None:
+    """Two matrices or arrays hold the same values, sparse or dense alike."""
+    assert sp.issparse(got) == sp.issparse(want), what
+    if sp.issparse(want):
+        assert got.format == want.format, what
+        got, want = got.toarray(), want.toarray()
+    assert got.shape == want.shape, what
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=what)
+
+
+def _matrix(path: Path, key: str = "X"):
+    """A hand-written sparse group as scipy builds it from its arrays.
+
+    The fixtures write `encoding-type` with no `encoding-version`, which
+    anndata will not read, so the source's matrix comes from scipy."""
+    with h5py.File(path, "r") as f:
+        group = f[key]
+        kind = group.attrs["encoding-type"]
+        kind = kind.decode() if isinstance(kind, bytes) else kind
+        cls = sp.csr_matrix if kind == "csr_matrix" else sp.csc_matrix
+        return cls(
+            (group["data"][...], group["indices"][...], group["indptr"][...]),
+            shape=tuple(int(n) for n in group.attrs["shape"]),
+        )
+
+
+def _sliced(matrix, obs=None, var=None):
+    """`matrix[obs, var]` as scipy slices it, in the matrix's own format."""
+    if obs is not None:
+        matrix = matrix[np.asarray(obs)]
+    if var is not None:
+        matrix = matrix[:, np.asarray(var)]
+    return matrix.asformat(matrix.format)
+
+
+def _assert_store_matches_anndata(out: Path, source, obs=None, var=None) -> None:
+    """The store at `out`, as anndata reads it, is `source[obs, var]` as
+    anndata slices it: names, obs and var, X and uns."""
+    got = ad.read_h5ad(out)
+    want = source[
+        slice(None) if obs is None else list(obs),
+        slice(None) if var is None else list(var),
+    ].copy()
+    assert list(got.obs_names) == list(want.obs_names)
+    assert list(got.var_names) == list(want.var_names)
+    for axis in ("obs", "var"):
+        got_frame, want_frame = getattr(got, axis), getattr(want, axis)
+        if len(want_frame.columns) == 0:
+            # pandas types an empty column index by how it was made, object
+            # or str; with no columns there is nothing else to compare.
+            assert len(got_frame.columns) == 0, axis
+            pd.testing.assert_index_equal(got_frame.index, want_frame.index, obj=axis)
+        else:
+            pd.testing.assert_frame_equal(got_frame, want_frame, obj=axis)
+    _same(got.X, want.X, "X")
+    assert sorted(got.uns) == sorted(want.uns)
+    for key in want.uns:
+        np.testing.assert_array_equal(got.uns[key], want.uns[key], err_msg=f"uns/{key}")
 
 
 class TestReadNameFile:
@@ -43,41 +124,39 @@ class TestReadNameFile:
         assert names == set()
 
 
+def _positions(path: Path, keep) -> list:
+    """Where `keep`'s names stand among the obs names, as pandas finds them."""
+    names = pd.Index(_element(path, "obs/obs_names").astype(str))
+    return np.flatnonzero(names.isin(list(keep))).tolist()
+
+
 class TestIndicesFromNameSet:
     """Tests for indices_from_name_set function."""
 
     def test_indices_from_name_set_all_found(self, sample_h5ad_file):
         """Test finding all names."""
+        keep = {"cell_1", "cell_3", "cell_5"}
         with h5py.File(sample_h5ad_file, "r") as f:
-            names_ds = f["obs"]["obs_names"]
-            keep = {"cell_1", "cell_3", "cell_5"}
-
-            indices, missing, repeated = indices_from_name_set(names_ds, keep)
-            assert len(indices) == 3
-            assert set(indices) == {0, 2, 4}
-            assert len(missing) == 0
-            assert repeated == 0
+            indices, missing, repeated = indices_from_name_set(f["obs"]["obs_names"], keep)
+        assert indices.tolist() == _positions(sample_h5ad_file, keep) == [0, 2, 4]
+        assert len(missing) == 0
+        assert repeated == 0
 
     def test_indices_from_name_set_some_missing(self, sample_h5ad_file):
         """Test with some missing names."""
+        keep = {"cell_1", "cell_99", "cell_3"}
         with h5py.File(sample_h5ad_file, "r") as f:
-            names_ds = f["obs"]["obs_names"]
-            keep = {"cell_1", "cell_99", "cell_3"}
-
-            indices, missing, repeated = indices_from_name_set(names_ds, keep)
-            assert len(indices) == 2
-            assert set(indices) == {0, 2}
-            assert missing == {"cell_99"}
+            indices, missing, repeated = indices_from_name_set(f["obs"]["obs_names"], keep)
+        assert indices.tolist() == _positions(sample_h5ad_file, keep) == [0, 2]
+        assert missing == {"cell_99"}
 
     def test_indices_from_name_set_none_found(self, sample_h5ad_file):
         """Test with no names found."""
+        keep = {"nonexistent_1", "nonexistent_2"}
         with h5py.File(sample_h5ad_file, "r") as f:
-            names_ds = f["obs"]["obs_names"]
-            keep = {"nonexistent_1", "nonexistent_2"}
-
-            indices, missing, repeated = indices_from_name_set(names_ds, keep)
-            assert len(indices) == 0
-            assert missing == {"nonexistent_1", "nonexistent_2"}
+            indices, missing, repeated = indices_from_name_set(f["obs"]["obs_names"], keep)
+        assert indices.tolist() == _positions(sample_h5ad_file, keep) == []
+        assert missing == {"nonexistent_1", "nonexistent_2"}
 
     def test_indices_from_name_set_chunked(self, temp_dir):
         """Test chunked processing with many names."""
@@ -90,15 +169,14 @@ class TestIndicesFromNameSet:
             names = [f"cell_{i}" for i in range(1000)]
             obs.create_dataset("obs_names", data=np.array(names, dtype="S"))
 
+        keep = {f"cell_{i}" for i in [0, 100, 500, 999]}
         with h5py.File(file_path, "r") as f:
-            names_ds = f["obs"]["obs_names"]
-            keep = {f"cell_{i}" for i in [0, 100, 500, 999]}
-
-            indices, missing, repeated = indices_from_name_set(names_ds, keep, chunk_size=100)
-            assert len(indices) == 4
-            assert set(indices) == {0, 100, 500, 999}
-            assert len(missing) == 0
-            assert repeated == 0
+            indices, missing, repeated = indices_from_name_set(
+                f["obs"]["obs_names"], keep, chunk_size=100
+            )
+        assert indices.tolist() == _positions(file_path, keep) == [0, 100, 500, 999]
+        assert len(missing) == 0
+        assert repeated == 0
 
     def test_a_repeated_name_is_found_in_every_chunk(self, temp_dir):
         """F014: the search stopped once every name had been seen, so a
@@ -115,8 +193,8 @@ class TestIndicesFromNameSet:
             indices, missing, repeated = indices_from_name_set(
                 f["obs"]["obs_names"], keep, chunk_size=100
             )
-        expected = [i for i, name in enumerate(names) if name in keep]
-        assert indices.tolist() == expected
+        assert indices.tolist() == _positions(file_path, keep)
+        assert len(indices) == 2 * 4 - 1  # cell_7 four times, cell_299 three
         assert missing == {"absent"}
         assert repeated == 2
 
@@ -127,339 +205,189 @@ class TestSubsetAxisGroup:
     def test_subset_axis_group_with_indices(self, sample_h5ad_file, temp_dir):
         """Test subsetting axis group with indices."""
         output = temp_dir / "subset.h5ad"
+        indices = np.array([0, 2, 4], dtype=np.int64)
 
         with h5py.File(sample_h5ad_file, "r") as src, h5py.File(output, "w") as dst:
-            indices = np.array([0, 2, 4], dtype=np.int64)
-            obs_dst = dst.create_group("obs")
+            subset_axis_group(src["obs"], dst.create_group("obs"), indices)
+            assert dict(dst["obs"].attrs) == dict(src["obs"].attrs)
 
-            subset_axis_group(src["obs"], obs_dst, indices)
-
-            # Check that obs_names were subsetted
-            assert obs_dst["obs_names"].shape[0] == 3
-            # Check that other datasets were subsetted
-            assert obs_dst["cell_type"].shape[0] == 3
-            assert obs_dst["n_counts"].shape[0] == 3
+        got, want = _element(output, "obs"), _element(sample_h5ad_file, "obs")
+        assert sorted(got) == sorted(want) == ["cell_type", "n_counts", "obs_names"]
+        for key in want:
+            np.testing.assert_array_equal(got[key], want[key][indices], err_msg=key)
 
     def test_subset_axis_group_no_indices(self, sample_h5ad_file, temp_dir):
         """Test copying axis group without subsetting."""
         output = temp_dir / "subset.h5ad"
 
         with h5py.File(sample_h5ad_file, "r") as src, h5py.File(output, "w") as dst:
-            obs_dst = dst.create_group("obs")
+            subset_axis_group(src["obs"], dst.create_group("obs"), None)
 
-            subset_axis_group(src["obs"], obs_dst, None)
+        got, want = _element(output, "obs"), _element(sample_h5ad_file, "obs")
+        assert sorted(got) == sorted(want)
+        for key in want:
+            np.testing.assert_array_equal(got[key], want[key], err_msg=key)
 
-            # Check that all data was copied
-            assert obs_dst["obs_names"].shape[0] == 5
-            assert obs_dst["cell_type"].shape[0] == 5
+    def test_subset_axis_group_categorical(self, temp_dir):
+        """Test subsetting axis group with categorical column.
 
-    def test_subset_axis_group_categorical(self, sample_categorical_h5ad, temp_dir):
-        """Test subsetting axis group with categorical column."""
+        The source is anndata's own (the conftest fixture's categorical has
+        no encoding-version, which anndata will not read): the frame read
+        back is pandas' `iloc` of it, which, like this function, keeps every
+        category."""
+        source = temp_dir / "categorical.h5ad"
+        ad.AnnData(
+            X=np.arange(8, dtype=np.float32).reshape(4, 2),
+            obs=pd.DataFrame(
+                {"cell_type": pd.Categorical(["TypeA", "TypeB", "TypeA", "TypeC"]),
+                 "n_counts": np.array([100, 200, 150, 300], dtype=np.int32)},
+                index=[f"cell_{i}" for i in range(1, 5)],
+            ),
+        ).write_h5ad(source)
         output = temp_dir / "subset.h5ad"
 
-        with (
-            h5py.File(sample_categorical_h5ad, "r") as src,
-            h5py.File(output, "w") as dst,
-        ):
-            indices = np.array([0, 2], dtype=np.int64)
-            obs_dst = dst.create_group("obs")
+        with h5py.File(source, "r") as src, h5py.File(output, "w") as dst:
+            subset_axis_group(src["obs"], dst.create_group("obs"), np.array([0, 2], dtype=np.int64))
 
-            subset_axis_group(src["obs"], obs_dst, indices)
-
-            # Check categorical structure is preserved
-            assert "cell_type" in obs_dst
-            assert "categories" in obs_dst["cell_type"]
-            assert "codes" in obs_dst["cell_type"]
-            # Categories should be copied as-is
-            assert obs_dst["cell_type"]["categories"].shape[0] == 3
-            # Codes should be subsetted
-            assert obs_dst["cell_type"]["codes"].shape[0] == 2
+        got = _element(output, "obs")
+        want = ad.read_h5ad(source).obs.iloc[[0, 2]]
+        pd.testing.assert_frame_equal(got, want)
+        assert list(got["cell_type"].cat.categories) == ["TypeA", "TypeB", "TypeC"]
 
 
 class TestSubsetDenseMatrix:
     """Tests for subset_dense_matrix function."""
 
-    def test_subset_dense_matrix_both_axes(self, sample_h5ad_file, temp_dir):
-        """Test subsetting dense matrix on both axes."""
+    @pytest.mark.parametrize(
+        "obs, var, chunk",
+        [([0, 2, 4], [0, 2], 2), ([1, 3], None, 1), (None, [1, 2], 2)],
+        ids=["both_axes", "obs_only", "var_only"],
+    )
+    def test_subset_dense_matrix(self, sample_h5ad_file, temp_dir, obs, var, chunk):
+        """Test subsetting dense matrix on both axes, or one."""
         output = temp_dir / "subset.h5ad"
+        obs_idx = None if obs is None else np.array(obs, dtype=np.int64)
+        var_idx = None if var is None else np.array(var, dtype=np.int64)
 
         with h5py.File(sample_h5ad_file, "r") as src, h5py.File(output, "w") as dst:
-            obs_idx = np.array([0, 2, 4], dtype=np.int64)  # 3 cells
-            var_idx = np.array([0, 2], dtype=np.int64)  # 2 genes
+            subset_dense_matrix(src["X"], dst, "X", obs_idx, var_idx, chunk_rows=chunk)
 
-            subset_dense_matrix(src["X"], dst, "X", obs_idx, var_idx, chunk_rows=2)
-
-            assert dst["X"].shape == (3, 2)
-            # Check some values
-            expected = src["X"][obs_idx, :][:, var_idx]
-            np.testing.assert_array_equal(dst["X"][...], expected)
-
-    def test_subset_dense_matrix_obs_only(self, sample_h5ad_file, temp_dir):
-        """Test subsetting dense matrix on obs axis only."""
-        output = temp_dir / "subset.h5ad"
-
-        with h5py.File(sample_h5ad_file, "r") as src, h5py.File(output, "w") as dst:
-            obs_idx = np.array([1, 3], dtype=np.int64)
-
-            subset_dense_matrix(src["X"], dst, "X", obs_idx, None, chunk_rows=1)
-
-            assert dst["X"].shape == (2, 4)
-
-    def test_subset_dense_matrix_var_only(self, sample_h5ad_file, temp_dir):
-        """Test subsetting dense matrix on var axis only."""
-        output = temp_dir / "subset.h5ad"
-
-        with h5py.File(sample_h5ad_file, "r") as src, h5py.File(output, "w") as dst:
-            var_idx = np.array([1, 2], dtype=np.int64)
-
-            subset_dense_matrix(src["X"], dst, "X", None, var_idx, chunk_rows=2)
-
-            assert dst["X"].shape == (5, 2)
+        want = _element(sample_h5ad_file, "X")
+        want = want if obs is None else want[obs]
+        want = want if var is None else want[:, var]
+        got = _element(output, "X")
+        assert got.dtype == want.dtype
+        _same(got, want, "X")
 
 
 class TestSubsetSparseMatrixGroup:
     """Tests for subset_sparse_matrix_group function."""
 
-    def test_subset_sparse_csr_both_axes(self, sample_sparse_csr_h5ad, temp_dir):
-        """Test subsetting CSR sparse matrix on both axes."""
+    @pytest.mark.parametrize(
+        "fixture, obs, var",
+        [
+            ("sample_sparse_csr_h5ad", [0, 2, 3], [0, 2]),
+            ("sample_sparse_csr_h5ad", [0, 3], None),
+            ("sample_sparse_csc_h5ad", [0, 2], [0, 2, 3]),
+            # Row 1 has no non-zero elements.
+            ("sample_sparse_csr_h5ad", [1], [0, 1, 2]),
+        ],
+        ids=["csr_both_axes", "csr_obs_only", "csc_both_axes", "empty_result"],
+    )
+    def test_subset_sparse_matrix(self, request, temp_dir, fixture, obs, var):
+        """Test subsetting a CSR or CSC matrix group, read back by anndata
+        and compared with scipy's slicing of the source."""
+        source = request.getfixturevalue(fixture)
         output = temp_dir / "subset.h5ad"
+        obs_idx = np.array(obs, dtype=np.int64)
+        var_idx = None if var is None else np.array(var, dtype=np.int64)
 
-        with (
-            h5py.File(sample_sparse_csr_h5ad, "r") as src,
-            h5py.File(output, "w") as dst,
-        ):
-            obs_idx = np.array([0, 2, 3], dtype=np.int64)  # rows 0, 2, 3
-            var_idx = np.array([0, 2], dtype=np.int64)  # cols 0, 2
-
+        with h5py.File(source, "r") as src, h5py.File(output, "w") as dst:
             subset_sparse_matrix_group(src["X"], dst, "X", obs_idx, var_idx)
 
-            assert dst["X"].attrs["shape"][0] == 3
-            assert dst["X"].attrs["shape"][1] == 2
-            # h5py stores encoding-type as string
-            encoding = dst["X"].attrs["encoding-type"]
-            if isinstance(encoding, bytes):
-                encoding = encoding.decode("utf-8")
-            assert encoding == "csr_matrix"
-
-            # Check data structure
-            assert "data" in dst["X"]
-            assert "indices" in dst["X"]
-            assert "indptr" in dst["X"]
-
-            # indptr should have length = n_rows + 1
-            assert dst["X"]["indptr"].shape[0] == 4
-
-    def test_subset_sparse_csr_obs_only(self, sample_sparse_csr_h5ad, temp_dir):
-        """Test subsetting CSR sparse matrix on obs axis only."""
-        output = temp_dir / "subset.h5ad"
-
-        with (
-            h5py.File(sample_sparse_csr_h5ad, "r") as src,
-            h5py.File(output, "w") as dst,
-        ):
-            obs_idx = np.array([0, 3], dtype=np.int64)
-
-            subset_sparse_matrix_group(src["X"], dst, "X", obs_idx, None)
-
-            assert dst["X"].attrs["shape"][0] == 2
-            assert dst["X"].attrs["shape"][1] == 3
-
-    def test_subset_sparse_csc_both_axes(self, sample_sparse_csc_h5ad, temp_dir):
-        """Test subsetting CSC sparse matrix on both axes."""
-        output = temp_dir / "subset.h5ad"
-
-        with (
-            h5py.File(sample_sparse_csc_h5ad, "r") as src,
-            h5py.File(output, "w") as dst,
-        ):
-            obs_idx = np.array([0, 2], dtype=np.int64)
-            var_idx = np.array([0, 2, 3], dtype=np.int64)
-
-            subset_sparse_matrix_group(src["X"], dst, "X", obs_idx, var_idx)
-
-            assert dst["X"].attrs["shape"][0] == 2
-            assert dst["X"].attrs["shape"][1] == 3
-            # h5py stores encoding-type as string
-            encoding = dst["X"].attrs["encoding-type"]
-            if isinstance(encoding, bytes):
-                encoding = encoding.decode("utf-8")
-            assert encoding == "csc_matrix"
-
-    def test_subset_sparse_empty_result(self, sample_sparse_csr_h5ad, temp_dir):
-        """Test subsetting sparse matrix resulting in empty matrix."""
-        output = temp_dir / "subset.h5ad"
-
-        with (
-            h5py.File(sample_sparse_csr_h5ad, "r") as src,
-            h5py.File(output, "w") as dst,
-        ):
-            # Row 1 has no non-zero elements
-            obs_idx = np.array([1], dtype=np.int64)
-            var_idx = np.array([0, 1, 2], dtype=np.int64)
-
-            subset_sparse_matrix_group(src["X"], dst, "X", obs_idx, var_idx)
-
-            assert dst["X"]["data"].shape[0] == 0
-            assert dst["X"]["indices"].shape[0] == 0
+        want = _sliced(_matrix(source), obs, var)
+        got = _element(output, "X")
+        _same(got, want, "X")
+        assert got.nnz == want.nnz
 
 
 class TestSubsetH5ad:
     """Integration tests for subset_h5ad function."""
 
+    def _subset(self, file, temp_dir, obs=None, var=None, **kwargs):
+        def names(stem, values):
+            if values is None:
+                return None
+            path = temp_dir / f"{stem}.txt"
+            path.write_text("".join(f"{v}\n" for v in values))
+            return path
+
+        output = None if kwargs.get("inplace") else temp_dir / "subset.h5ad"
+        subset_h5ad(
+            file=file,
+            output=output,
+            obs_file=names("obs_names", obs),
+            var_file=names("var_names", var),
+            chunk_rows=1024,
+            console=Console(stderr=True),
+            **kwargs,
+        )
+        return output
+
     def test_subset_h5ad_creates_optional_empty_groups(
         self, sample_h5ad_file, temp_dir
     ):
         """Subset output should include optional AnnData groups even if absent in source."""
-        obs_file = temp_dir / "obs_names.txt"
-        obs_file.write_text("cell_1\ncell_3\n")
-
-        output = temp_dir / "subset.h5ad"
-        console = Console(stderr=True)
-
-        subset_h5ad(
-            file=sample_h5ad_file,
-            output=output,
-            obs_file=obs_file,
-            var_file=None,
-            chunk_rows=1024,
-            console=console,
-        )
+        output = self._subset(sample_h5ad_file, temp_dir, obs=["cell_1", "cell_3"])
 
         with h5py.File(output, "r") as f:
             for key in ("layers", "obsm", "obsp", "varm", "varp"):
                 assert key in f
                 assert isinstance(f[key], h5py.Group)
+        got = ad.read_h5ad(output)
+        for key in ("layers", "obsm", "obsp", "varm", "varp"):
+            assert [k for k in getattr(got, key).keys() if k is not None] == [], key
 
-    def test_subset_h5ad_obs_only(self, sample_h5ad_file, temp_dir):
-        """Test subsetting h5ad file by obs only."""
-        obs_file = temp_dir / "obs_names.txt"
-        obs_file.write_text("cell_1\ncell_3\ncell_5\n")
+    @pytest.mark.parametrize(
+        "obs, var",
+        [
+            (["cell_1", "cell_3", "cell_5"], None),
+            (None, ["gene_1", "gene_3"]),
+            (["cell_2", "cell_4"], ["gene_2", "gene_4"]),
+        ],
+        ids=["obs_only", "var_only", "both"],
+    )
+    def test_subset_h5ad_matches_anndatas_slicing(self, sample_h5ad_file, temp_dir, obs, var):
+        """Test subsetting h5ad file by obs, var or both, uns copied whole."""
+        source = ad.read_h5ad(sample_h5ad_file)
+        output = self._subset(sample_h5ad_file, temp_dir, obs=obs, var=var)
+        _assert_store_matches_anndata(output, source, obs, var)
 
-        output = temp_dir / "subset.h5ad"
-        console = Console(stderr=True)
+    @pytest.mark.parametrize(
+        "fixture, obs, var",
+        [
+            ("sample_sparse_csr_h5ad", ["cell_1", "cell_3"], None),
+            ("sample_sparse_csc_h5ad", None, ["gene_1", "gene_3"]),
+            ("sample_sparse_csc_h5ad", ["cell_1", "cell_3"], ["gene_2", "gene_3", "gene_4"]),
+        ],
+        ids=["csr", "csc", "csc_both"],
+    )
+    def test_subset_h5ad_sparse(self, request, temp_dir, fixture, obs, var):
+        """Test subsetting h5ad files with a CSR or CSC matrix: anndata reads
+        the output (not the hand-written source, which has no
+        encoding-version), and scipy slices the source."""
+        source = request.getfixturevalue(fixture)
+        output = self._subset(source, temp_dir, obs=obs, var=var)
 
-        subset_h5ad(
-            file=sample_h5ad_file,
-            output=output,
-            obs_file=obs_file,
-            var_file=None,
-            chunk_rows=1024,
-            console=console,
-        )
-
-        assert output.exists()
-
-        with h5py.File(output, "r") as f:
-            assert f["obs"]["obs_names"].shape[0] == 3
-            assert f["var"]["var_names"].shape[0] == 4  # All vars kept
-            assert f["X"].shape == (3, 4)
-
-    def test_subset_h5ad_var_only(self, sample_h5ad_file, temp_dir):
-        """Test subsetting h5ad file by var only."""
-        var_file = temp_dir / "var_names.txt"
-        var_file.write_text("gene_1\ngene_3\n")
-
-        output = temp_dir / "subset.h5ad"
-        console = Console(stderr=True)
-
-        subset_h5ad(
-            file=sample_h5ad_file,
-            output=output,
-            obs_file=None,
-            var_file=var_file,
-            chunk_rows=1024,
-            console=console,
-        )
-
-        assert output.exists()
-
-        with h5py.File(output, "r") as f:
-            assert f["obs"]["obs_names"].shape[0] == 5  # All obs kept
-            assert f["var"]["var_names"].shape[0] == 2
-            assert f["X"].shape == (5, 2)
-
-    def test_subset_h5ad_both(self, sample_h5ad_file, temp_dir):
-        """Test subsetting h5ad file by both obs and var."""
-        obs_file = temp_dir / "obs_names.txt"
-        obs_file.write_text("cell_2\ncell_4\n")
-
-        var_file = temp_dir / "var_names.txt"
-        var_file.write_text("gene_2\ngene_4\n")
-
-        output = temp_dir / "subset.h5ad"
-        console = Console(stderr=True)
-
-        subset_h5ad(
-            file=sample_h5ad_file,
-            output=output,
-            obs_file=obs_file,
-            var_file=var_file,
-            chunk_rows=1024,
-            console=console,
-        )
-
-        assert output.exists()
-
-        with h5py.File(output, "r") as f:
-            assert f["obs"]["obs_names"].shape[0] == 2
-            assert f["var"]["var_names"].shape[0] == 2
-            assert f["X"].shape == (2, 2)
-            # Check uns was copied
-            assert "uns" in f
-
-    def test_subset_h5ad_sparse_csr(self, sample_sparse_csr_h5ad, temp_dir):
-        """Test subsetting h5ad file with CSR sparse matrix."""
-        obs_file = temp_dir / "obs_names.txt"
-        obs_file.write_text("cell_1\ncell_3\n")
-
-        output = temp_dir / "subset.h5ad"
-        console = Console(stderr=True)
-
-        subset_h5ad(
-            file=sample_sparse_csr_h5ad,
-            output=output,
-            obs_file=obs_file,
-            var_file=None,
-            chunk_rows=1024,
-            console=console,
-        )
-
-        assert output.exists()
-
-        with h5py.File(output, "r") as f:
-            assert f["obs"]["obs_names"].shape[0] == 2
-            # h5py stores encoding-type as string
-            encoding = f["X"].attrs["encoding-type"]
-            if isinstance(encoding, bytes):
-                encoding = encoding.decode("utf-8")
-            assert encoding == "csr_matrix"
-
-    def test_subset_h5ad_sparse_csc(self, sample_sparse_csc_h5ad, temp_dir):
-        """Test subsetting h5ad file with CSC sparse matrix."""
-        var_file = temp_dir / "var_names.txt"
-        var_file.write_text("gene_1\ngene_3\n")
-
-        output = temp_dir / "subset.h5ad"
-        console = Console(stderr=True)
-
-        subset_h5ad(
-            file=sample_sparse_csc_h5ad,
-            output=output,
-            obs_file=None,
-            var_file=var_file,
-            chunk_rows=1024,
-            console=console,
-        )
-
-        assert output.exists()
-
-        with h5py.File(output, "r") as f:
-            assert f["var"]["var_names"].shape[0] == 2
-            # h5py stores encoding-type as string
-            encoding = f["X"].attrs["encoding-type"]
-            if isinstance(encoding, bytes):
-                encoding = encoding.decode("utf-8")
-            assert encoding == "csc_matrix"
+        with h5py.File(source, "r") as f:
+            obs_names = [n.decode() for n in f["obs/obs_names"][...]]
+            var_names = [n.decode() for n in f["var/var_names"][...]]
+        rows = None if obs is None else [obs_names.index(n) for n in obs]
+        cols = None if var is None else [var_names.index(n) for n in var]
+        got = ad.read_h5ad(output)
+        assert list(got.obs_names) == (obs or obs_names)
+        assert list(got.var_names) == (var or var_names)
+        _same(got.X, _sliced(_matrix(source), rows, cols), "X")
 
     def test_subset_h5ad_obsp_sparse_group(self, temp_dir):
         """Test subsetting obsp sparse matrix groups."""
@@ -488,29 +416,12 @@ class TestSubsetH5ad:
                 "indptr", data=np.array([0, 1, 2, 3, 4], dtype=np.int64)
             )
 
-        obs_file = temp_dir / "obs_names.txt"
-        obs_file.write_text("cell_1\ncell_3\n")
+        source = ad.read_h5ad(file_path)
+        output = self._subset(file_path, temp_dir, obs=["cell_1", "cell_3"])
 
-        output = temp_dir / "subset.h5ad"
-        console = Console(stderr=True)
-
-        subset_h5ad(
-            file=file_path,
-            output=output,
-            obs_file=obs_file,
-            var_file=None,
-            chunk_rows=1024,
-            console=console,
-        )
-
-        with h5py.File(output, "r") as f:
-            conn = f["obsp"]["connectivities"]
-            encoding = conn.attrs["encoding-type"]
-            if isinstance(encoding, bytes):
-                encoding = encoding.decode("utf-8")
-            assert encoding == "csr_matrix"
-            assert tuple(conn.attrs["shape"]) == (2, 2)
-            assert conn["indptr"].shape[0] == 3
+        _assert_store_matches_anndata(output, source, obs=["cell_1", "cell_3"])
+        got = ad.read_h5ad(output).obsp["connectivities"]
+        _same(got, source[["cell_1", "cell_3"]].obsp["connectivities"], "obsp")
 
     def test_subset_h5ad_uns_vlen_strings(self, temp_dir):
         """Test copying uns datasets with variable-length strings."""
@@ -536,52 +447,18 @@ class TestSubsetH5ad:
             meta = uns.create_group("meta")
             meta.create_dataset("method", data="test", dtype=vlen)
 
-        obs_file = temp_dir / "obs_names.txt"
-        obs_file.write_text("cell_1\n")
+        source = ad.read_h5ad(file_path)
+        output = self._subset(file_path, temp_dir, obs=["cell_1"])
 
-        output = temp_dir / "subset.h5ad"
-        console = Console(stderr=True)
-
-        subset_h5ad(
-            file=file_path,
-            output=output,
-            obs_file=obs_file,
-            var_file=None,
-            chunk_rows=1024,
-            console=console,
-        )
-
-        with h5py.File(output, "r") as f:
-            labels = [
-                v.decode("utf-8") if isinstance(v, bytes) else v
-                for v in f["uns"]["labels"][...]
-            ]
-            assert labels == ["a", "b", "c"]
-            method = f["uns"]["meta"]["method"][()]
-            if isinstance(method, bytes):
-                method = method.decode("utf-8")
-            assert method == "test"
+        got = ad.read_h5ad(output).uns
+        assert list(got["labels"]) == list(source.uns["labels"]) == ["a", "b", "c"]
+        assert got["meta"]["method"] == source.uns["meta"]["method"] == "test"
 
     def test_subset_h5ad_inplace(self, sample_h5ad_file, temp_dir):
         """Test subsetting with --inplace behavior."""
-        obs_file = temp_dir / "obs_names.txt"
-        obs_file.write_text("cell_1\ncell_3\n")
-
-        console = Console(stderr=True)
-
-        subset_h5ad(
-            file=sample_h5ad_file,
-            output=None,
-            obs_file=obs_file,
-            var_file=None,
-            chunk_rows=1024,
-            console=console,
-            inplace=True,
-        )
-
-        with h5py.File(sample_h5ad_file, "r") as f:
-            assert f["obs"]["obs_names"].shape[0] == 2
-            assert f["X"].shape[0] == 2
+        source = ad.read_h5ad(sample_h5ad_file)
+        self._subset(sample_h5ad_file, temp_dir, obs=["cell_1", "cell_3"], inplace=True)
+        _assert_store_matches_anndata(sample_h5ad_file, source, obs=["cell_1", "cell_3"])
 
     def test_subset_h5ad_sparse_entries(self, temp_dir):
         """Test sparse matrices in layers, obsm, varm, obsp, and varp."""
@@ -637,27 +514,14 @@ class TestSubsetH5ad:
             varp = f.create_group("varp")
             _csr_group(varp, "correlations", (3, 3))
 
-        obs_file = temp_dir / "obs_names.txt"
-        obs_file.write_text("cell_1\ncell_3\n")
+        source = ad.read_h5ad(file_path)
+        obs, var = ["cell_1", "cell_3"], ["gene_1", "gene_3"]
+        output = self._subset(file_path, temp_dir, obs=obs, var=var)
 
-        var_file = temp_dir / "var_names.txt"
-        var_file.write_text("gene_1\ngene_3\n")
-
-        output = temp_dir / "subset.h5ad"
-        console = Console(stderr=True)
-
-        subset_h5ad(
-            file=file_path,
-            output=output,
-            obs_file=obs_file,
-            var_file=var_file,
-            chunk_rows=1024,
-            console=console,
-        )
-
-        with h5py.File(output, "r") as f:
-            assert tuple(f["layers"]["counts"].attrs["shape"]) == (2, 2)
-            assert tuple(f["obsm"]["pca"].attrs["shape"]) == (2, 2)
-            assert tuple(f["varm"]["pca"].attrs["shape"]) == (2, 2)
-            assert tuple(f["obsp"]["connectivities"].attrs["shape"]) == (2, 2)
-            assert tuple(f["varp"]["correlations"].attrs["shape"]) == (2, 2)
+        _assert_store_matches_anndata(output, source, obs, var)
+        got, want = ad.read_h5ad(output), source[obs, var]
+        for mapping, key in (("layers", "counts"), ("obsm", "pca"), ("varm", "pca"),
+                             ("obsp", "connectivities"), ("varp", "correlations")):
+            element = getattr(got, mapping)[key]
+            assert element.shape == (2, 2), mapping
+            _same(element, getattr(want, mapping)[key], f"{mapping}/{key}")

@@ -1,12 +1,29 @@
-"""Tests for the export command."""
+"""Tests for the export command.
 
+F235: up to 0.17.13 these compared each export with h5py's reads of the
+source, or a parser of their own, or only looked for a word in it, so an
+export that wrote the wrong text passed. Each is now read by the tool
+people read it with and compared with what anndata, pandas or scipy make of
+the source: `.npy` by numpy, Matrix Market by scipy, CSV against pandas'
+`to_csv`, JSON against anndata's `uns`.
+"""
+
+import csv
+import io
 import json
 from pathlib import Path
 
 import h5py
 import numpy as np
 import pytest
+import scipy.io
 from typer.testing import CliRunner
+
+# Not importorskip: a missing oracle must fail these, not skip them.
+import anndata as ad
+import pandas as pd
+import scipy.sparse as sp
+from anndata.io import read_elem
 
 from adata.cli import app
 
@@ -14,69 +31,62 @@ from adata.cli import app
 runner = CliRunner()
 
 
-def _read_mtx(path: Path) -> np.ndarray:
-    with open(path, "r", encoding="utf-8") as fh:
-        header = fh.readline()
-        assert header.startswith("%%MatrixMarket")
-        line = fh.readline()
-        while line.startswith("%"):
-            line = fh.readline()
-        n_rows, n_cols, nnz = map(int, line.split())
-        mat = np.zeros((n_rows, n_cols), dtype=np.float32)
-        for _ in range(nnz):
-            r, c, v = fh.readline().split()
-            mat[int(r) - 1, int(c) - 1] = float(v)
-        return mat
+def _element(path: Path, key: str):
+    """An element of a store, as anndata reads it."""
+    with h5py.File(path, "r") as f:
+        return read_elem(f[key])
 
 
-def _read_mtx_header_and_data(path: Path) -> tuple[int, int, int, list[str]]:
-    with open(path, "r", encoding="utf-8") as fh:
-        header = fh.readline()
-        assert header.startswith("%%MatrixMarket")
-        line = fh.readline()
-        while line.startswith("%"):
-            line = fh.readline()
-        n_rows, n_cols, nnz = map(int, line.split())
-        data_lines = [line.strip() for line in fh if line.strip()]
-        return n_rows, n_cols, nnz, data_lines
+def _mtx(path: Path) -> np.ndarray:
+    """A Matrix Market file as scipy reads it, made dense."""
+    matrix = scipy.io.mmread(path)
+    return matrix.toarray() if sp.issparse(matrix) else np.asarray(matrix)
+
+
+def _as_pandas_writes_it(frame: "pd.DataFrame", index_label: str) -> str:
+    """`frame` as pandas' `to_csv` writes it, but for the one difference
+    `export dataframe` documents: a float NaN is written `nan`, where pandas
+    writes an empty field. Quoting is csv's, which pandas also uses."""
+    rows = list(csv.reader(io.StringIO(
+        frame.to_csv(lineterminator="\n", index_label=index_label)
+    )))
+    for j, column in enumerate(frame.columns, start=1):
+        values = frame[column]
+        if values.dtype.kind == "f":
+            for i in np.flatnonzero(np.isnan(values.to_numpy())):
+                assert rows[i + 1][j] == ""
+                rows[i + 1][j] = "nan"
+    text = io.StringIO()
+    csv.writer(text, lineterminator="\n").writerows(rows)
+    return text.getvalue()
 
 
 class TestExportArray:
-    def test_export_array_dense_X(self, sample_h5ad_file, temp_dir):
+    @pytest.mark.parametrize("chunk", [None, "3"], ids=["default", "chunk"])
+    def test_export_array_dense_X(self, sample_h5ad_file, temp_dir, chunk):
         out = temp_dir / "X.npy"
         result = runner.invoke(
-            app, ["export", "array", str(sample_h5ad_file), "X", "--output", str(out)]
-        )
-        assert result.exit_code == 0
-        assert out.exists()
-
-        got = np.load(out)
-        with h5py.File(sample_h5ad_file, "r") as f:
-            expected = np.asarray(f["X"][...])
-        np.testing.assert_allclose(got, expected)
-
-    def test_export_array_chunk(self, sample_h5ad_file, temp_dir):
-        out = temp_dir / "X_chunk.npy"
-        result = runner.invoke(
             app,
-            [
-                "export",
-                "array",
-                str(sample_h5ad_file),
-                "X",
-                "--output",
-                str(out),
-                "--chunk",
-                "3",
-            ],
+            ["export", "array", str(sample_h5ad_file), "X", "--output", str(out)]
+            + (["--chunk", chunk] if chunk else []),
         )
-        assert result.exit_code == 0
-        assert out.exists()
+        assert result.exit_code == 0, result.output
 
         got = np.load(out)
-        with h5py.File(sample_h5ad_file, "r") as f:
-            expected = np.asarray(f["X"][...])
-        np.testing.assert_allclose(got, expected)
+        expected = _element(sample_h5ad_file, "X")
+        assert got.dtype == expected.dtype
+        np.testing.assert_array_equal(got, expected)
+
+
+#: The CSR fixture's matrix, and the CSC one's, as their comments draw them.
+CSR = np.array(
+    [[1.0, 0.0, 2.0], [0.0, 0.0, 0.0], [3.0, 4.0, 0.0], [0.0, 5.0, 6.0]],
+    dtype=np.float32,
+)
+CSC = np.array(
+    [[1.0, 0.0, 3.0, 0.0], [0.0, 0.0, 4.0, 5.0], [2.0, 0.0, 0.0, 6.0]],
+    dtype=np.float32,
+)
 
 
 class TestExportSparse:
@@ -93,22 +103,12 @@ class TestExportSparse:
                 str(out),
             ],
         )
-        assert result.exit_code == 0
-        assert out.exists()
-
-        got = _read_mtx(out)
-        expected = np.array(
-            [
-                [1.0, 0.0, 2.0],
-                [0.0, 0.0, 0.0],
-                [3.0, 4.0, 0.0],
-                [0.0, 5.0, 6.0],
-            ],
-            dtype=np.float32,
-        )
-        np.testing.assert_allclose(got, expected)
+        assert result.exit_code == 0, result.output
+        np.testing.assert_array_equal(_mtx(out), CSR)
 
     def test_export_sparse_head_limits_entries(self, sample_sparse_csr_h5ad, temp_dir):
+        """`--head 2` keeps the first two entries in row order, and the
+        header counts them, or scipy would not read the file."""
         out = temp_dir / "X_csr_head.mtx"
         result = runner.invoke(
             app,
@@ -123,47 +123,40 @@ class TestExportSparse:
                 "2",
             ],
         )
-        assert result.exit_code == 0
-        assert out.exists()
+        assert result.exit_code == 0, result.output
 
-        n_rows, n_cols, nnz, data_lines = _read_mtx_header_and_data(out)
-        assert (n_rows, n_cols) == (4, 3)
-        assert nnz == 2
-        assert len(data_lines) == 2
-        assert data_lines[0].startswith("1 1 ")
-        assert data_lines[1].startswith("1 3 ")
+        got = scipy.io.mmread(out).tocoo()
+        assert got.shape == (4, 3)
+        assert got.nnz == 2
+        rows, cols = np.nonzero(CSR)
+        expected = sp.coo_matrix(
+            (CSR[rows[:2], cols[:2]], (rows[:2], cols[:2])), shape=CSR.shape
+        )
+        np.testing.assert_array_equal(got.toarray(), expected.toarray())
 
-    def test_export_sparse_csc(self, temp_dir):
-        # Build a small, consistent CSC matrix group
-        file_path = temp_dir / "test_csc.h5ad"
-        with h5py.File(file_path, "w") as f:
-            X = f.create_group("X")
-            X.attrs["encoding-type"] = "csc_matrix"
-            X.attrs["shape"] = (3, 4)
-            data = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
-            indices = np.array([0, 2, 0, 1, 1, 2], dtype=np.int32)
-            indptr = np.array([0, 2, 2, 4, 6], dtype=np.int32)
-            X.create_dataset("data", data=data)
-            X.create_dataset("indices", data=indices)
-            X.create_dataset("indptr", data=indptr)
-
+    def test_export_sparse_csc(self, sample_sparse_csc_h5ad, temp_dir):
         out = temp_dir / "X_csc.mtx"
         result = runner.invoke(
-            app, ["export", "sparse", str(file_path), "X", "--output", str(out)]
+            app, ["export", "sparse", str(sample_sparse_csc_h5ad), "X", "--output", str(out)]
         )
-        assert result.exit_code == 0
-        assert out.exists()
+        assert result.exit_code == 0, result.output
+        np.testing.assert_array_equal(_mtx(out), CSC)
 
-        got = _read_mtx(out)
-        expected = np.array(
-            [
-                [1.0, 0.0, 3.0, 0.0],
-                [0.0, 0.0, 4.0, 5.0],
-                [2.0, 0.0, 0.0, 6.0],
-            ],
-            dtype=np.float32,
-        )
-        np.testing.assert_allclose(got, expected)
+    @pytest.mark.parametrize("layout", ["csr", "csc"])
+    def test_an_anndata_matrix_exports_as_scipy_reads_it(self, temp_dir, layout):
+        """F235: a matrix anndata wrote, with a row and a column empty, read
+        back by scipy as anndata reads it from the store."""
+        rng = np.random.default_rng(0)
+        dense = rng.poisson(0.7, (7, 5)).astype(np.float64)
+        dense[3] = 0
+        dense[:, 2] = 0
+        path = temp_dir / "src.h5ad"
+        ad.AnnData(X=sp.csr_matrix(dense).asformat(layout)).write_h5ad(path)
+        out = temp_dir / "X.mtx"
+
+        result = runner.invoke(app, ["export", "sparse", str(path), "X", "-o", str(out)])
+        assert result.exit_code == 0, result.output
+        np.testing.assert_array_equal(_mtx(out), _element(path, "X").toarray())
 
 
 class TestExportDict:
@@ -172,11 +165,40 @@ class TestExportDict:
         result = runner.invoke(
             app, ["export", "dict", str(sample_h5ad_file), "uns", str(out)]
         )
-        assert result.exit_code == 0
-        assert out.exists()
+        assert result.exit_code == 0, result.output
         payload = json.loads(out.read_text(encoding="utf-8"))
-        assert "description" in payload
-        assert payload["description"] == ["Test dataset"]
+        # The fixture's `description` is a bare array of one byte string,
+        # which anndata takes for a scalar; its values are what it holds.
+        with h5py.File(sample_h5ad_file, "r") as f:
+            stored = f["uns/description"][...].astype(str).tolist()
+        assert payload == {"description": stored} == {"description": ["Test dataset"]}
+
+    def test_an_anndata_uns_exports_as_anndata_reads_it(self, temp_dir):
+        """F235: nested mappings, numbers, text and arrays of each, as
+        anndata reads them back from the store."""
+        path = temp_dir / "src.h5ad"
+        ad.AnnData(
+            X=np.zeros((2, 2), dtype=np.float32),
+            uns={
+                "method": "leiden",
+                "params": {"resolution": 0.5, "n_iterations": -1, "use_weights": True},
+                "colors": np.array(["#1f77b4", "#ff7f0e"]),
+                "counts": np.array([3, 1, 4], dtype=np.int64),
+            },
+        ).write_h5ad(path)
+        out = temp_dir / "uns.json"
+
+        result = runner.invoke(app, ["export", "dict", str(path), "uns", str(out)])
+        assert result.exit_code == 0, result.output
+
+        def plain(value):
+            if isinstance(value, dict):
+                return {k: plain(v) for k, v in value.items()}
+            if isinstance(value, np.ndarray):
+                return value.tolist()
+            return value.item() if isinstance(value, np.generic) else value
+
+        assert json.loads(out.read_text(encoding="utf-8")) == plain(ad.read_h5ad(path).uns)
 
 
 class TestExportDataframe:
@@ -186,13 +208,16 @@ class TestExportDataframe:
             app,
             ["export", "dataframe", str(sample_h5ad_file), "obs", "--output", str(out)],
         )
-        assert result.exit_code == 0
-        assert out.exists()
-        text = out.read_text(encoding="utf-8")
-        assert "obs_names" in text
+        assert result.exit_code == 0, result.output
+        # The index column is named as the store names it: anndata reads
+        # this fixture's `_index` attribute but leaves the index unnamed.
+        obs = ad.read_h5ad(sample_h5ad_file).obs
+        assert out.read_text(encoding="utf-8") == _as_pandas_writes_it(obs, "obs_names")
 
     def test_export_legacy_v010_dataframe(self, sample_legacy_v010_h5ad, temp_dir):
-        """Test exporting a legacy v0.1.0 dataframe with categorical columns."""
+        """Test exporting a legacy v0.1.0 dataframe with categorical columns:
+        what pandas writes for the frame the fixture holds (anndata no
+        longer reads it), the categorical as its labels."""
         out = temp_dir / "obs_legacy.csv"
         result = runner.invoke(
             app,
@@ -205,17 +230,60 @@ class TestExportDataframe:
                 str(out),
             ],
         )
-        assert result.exit_code == 0
-        assert out.exists()
-        text = out.read_text(encoding="utf-8")
-        # Should contain index and columns
-        assert "obs_names" in text
-        assert "cell_type" in text
-        # Should NOT contain __categories (reserved subgroup)
-        assert "__categories" not in text
-        # Should contain decoded categorical values, not codes
-        assert "TypeA" in text
-        assert "TypeB" in text
+        assert result.exit_code == 0, result.output
+        expected = pd.DataFrame(
+            {
+                "cell_type": pd.Categorical.from_codes(
+                    [0, 1, 0, 2], ["TypeA", "TypeB", "TypeC"]
+                ),
+                "n_counts": np.array([100, 200, 150, 300], dtype=np.int32),
+            },
+            index=pd.Index(["cell_1", "cell_2", "cell_3", "cell_4"], name="obs_names"),
+        )
+        assert out.read_text(encoding="utf-8") == expected.to_csv(lineterminator="\n")
+
+    @pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
+    @pytest.mark.parametrize("chunk", ["1", "1000"])
+    def test_every_kind_of_column_exports_as_pandas_writes_it(self, temp_dir, fmt, chunk):
+        """F235: a frame of every column kind anndata writes, with missing
+        values in each that can hold one, text that needs quoting and text
+        beyond ASCII. The CSV is what pandas' `to_csv` writes for the frame
+        anndata reads back, but for the documented differences: the index
+        column is named as the store names it (`_index`, where anndata wrote
+        no name), and a float NaN is written `nan`. pandas reads it as it
+        reads its own."""
+        n = 6
+        obs = pd.DataFrame(
+            {
+                "cat": pd.Categorical(["a", "b", None, "a", "c", "b"]),
+                "f32": np.array([0.1, np.nan, 2.5, 1e-8, 3.0, -0.0], dtype=np.float32),
+                "f64": np.array([0.1, np.nan, 1e20, 1 / 3, 100.0, np.inf]),
+                "i64": np.arange(n, dtype=np.int64) * 7,
+                "flag": np.array([True, False, True, True, False, False]),
+                "nint": pd.array([1, None, 3, 4, None, 6], dtype="Int64"),
+                "nbool": pd.array([True, None, False, True, None, False], dtype="boolean"),
+                "text": np.array(["x", "y,z", 'q"t', "", "two\nlines", "é"], dtype=object),
+                "ntext": pd.array(["x", None, "z", "w", None, "v"], dtype="string"),
+            },
+            index=[f"cell_{i}" for i in range(n)],
+        )
+        source = ad.AnnData(X=np.zeros((n, 2), dtype=np.float32), obs=obs)
+        path = temp_dir / f"src.{fmt}"
+        source.write_h5ad(path) if fmt == "h5ad" else source.write_zarr(path)
+        out = temp_dir / "obs.csv"
+
+        result = runner.invoke(
+            app, ["export", "dataframe", str(path), "obs", "-o", str(out), "--chunk", chunk]
+        )
+        assert result.exit_code == 0, result.output
+
+        back = (ad.read_h5ad if fmt == "h5ad" else ad.read_zarr)(path).obs
+        got = out.read_text(encoding="utf-8")
+        assert got == _as_pandas_writes_it(back, index_label="_index")
+        pd.testing.assert_frame_equal(
+            pd.read_csv(io.StringIO(got), index_col=0),
+            pd.read_csv(io.StringIO(back.to_csv(index_label="_index")), index_col=0),
+        )
 
 
 class TestExportValidation:

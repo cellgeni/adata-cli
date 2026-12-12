@@ -47,23 +47,35 @@ Test markers:
 - `integration` tests build uv environments with real anndata releases (0.7.8
   to 0.13) and the oracles (scanpy, PyTables and others), all pinned exactly
   in `tests/reference_stores.py`, so they need the network on the first run.
+  Every file that has them is run by one of CI's integration jobs, and a
+  new one must be added to one (`test_release_pipeline.py` checks).
 - `perf` marks the cost guards (all of `tests/test_performance.py`, and a
   few beside the code they guard). CI runs them as a job of their own,
   beside the unit suite's coverage job, and a release needs both.
 
 CI (`.github/workflows/tests.yml`) runs on every pull request:
-- the unit suite on Python 3.12 and 3.13, with the coverage floor;
-- the cost guards (`-m perf`) on both interpreters, at the same time;
+- the unit suite on Python 3.12, 3.13 and 3.14, with the coverage floor,
+  and `coverage upload`, which sends the coverage to Codecov with the run's
+  OIDC token (no secret) and fails if the upload does;
+- the cost guards (`-m perf`) on the same interpreters, at the same time;
+- `write safety on macOS`: the tests that depend on the filesystem
+  (`test_write_safety.py`, `test_staging.py`, `test_zarr_safety.py`,
+  `test_split_names.py`) where it folds case, failing if any case skips;
 - a fresh install: the package from a fresh resolution, without the lock,
   every module imported on the base dependencies alone, `convert` run with
   and without click beside typer, and the docs-accuracy suite run with no
   click. That catches a module-level import of something undeclared; one
   inside a function is caught only on the paths it runs;
-- the unit suite at each direct dependency's floor;
-- the `integration` tests of `test_anndata_versions.py` and
-  `test_external_readers.py`, each its own job;
-- `workflow lint` (actionlint and zizmor) and `container image`, which
-  builds the Docker image and smoke-tests it.
+- the unit suite at each direct dependency's floor, on 3.12 and 3.13, with
+  every other package held at the version `uv.lock` pins;
+- the `integration` tests, in two jobs: `anndata 0.7.8-0.13 compatibility`
+  (`test_anndata_versions.py`, `test_concat_versions.py`) and `converters
+  against external readers` (`test_external_readers.py`, `test_loom.py`).
+  `.github/scripts/check_ran.py` fails each if a case skips that it does
+  not allow by name;
+- `workflow lint` (actionlint and zizmor, and a check of the Node.js each
+  pinned action runs on) and `container image`, which builds the Docker
+  image and smoke-tests it.
 
 Don't import click: typer 0.26 and later no longer install it. Compare the
 enums typer hands back (such as `ParameterSource`) by `.name`.
