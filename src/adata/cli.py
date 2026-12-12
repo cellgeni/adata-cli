@@ -1751,7 +1751,7 @@ def import_dataframe(
     ),
     merge: bool = typer.Option(False, "--merge", help="Attach columns by key, preserving source row order"),
     on: Optional[str] = typer.Option(None, "--on", help="Source key columns, comma separated unless the text names one column whole; defaults to the frame index"),
-    how: Optional[str] = typer.Option(None, "--how", help="Merge join type (currently left, the default)"),
+    how: Optional[str] = typer.Option(None, "--how", help="Merge join type: left (default) or inner (root AnnData obs/var)"),
     suffix: Optional[str] = typer.Option(None, "--suffix", help="Suffix only clashing incoming column names"),
     replace: bool = typer.Option(False, "--replace", help="Replace clashing data columns; unmatched rows become missing"),
     chunk: int = _chunk_option(4096, "Rows per key/output block; --merge only"),

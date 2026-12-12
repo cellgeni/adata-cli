@@ -6,7 +6,7 @@ import heapq
 import os
 from collections import Counter
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional, Set, Tuple, List, Dict, Any, Iterator, Sequence
 
@@ -291,7 +291,8 @@ def prune_colors(uns: Any, pruned: Pruned) -> None:
         if key not in uns or not is_dataset(uns[key]):
             continue
         current = uns[key]
-        if current.ndim == 0:
+        scalar = current.ndim == 0
+        if scalar:
             values = np.asarray(current[()])[None]
         elif current.shape[0] != n:
             del uns[key]
@@ -306,6 +307,10 @@ def prune_colors(uns: Any, pruned: Pruned) -> None:
         del uns[key]
         ds = create_dataset(uns, key, data=values, **fit_chunks(kw, values.shape, backend=backend))
         copy_attrs(attrs, ds.attrs, target_backend=backend)
+        if scalar:
+            # A scalar's encoding (`string`) does not fit the one-element
+            # array: anndata read it back from Zarr as the text "['red']".
+            spec.set_encoding(ds, spec.STRING_ARRAY if is_string_dtype(values.dtype) else spec.ARRAY)
 
 
 def subset_axis_group(
@@ -427,8 +432,13 @@ def _check_sorted(indices: Optional[np.ndarray], what: str) -> None:
     h5py's fancy indexing has the same requirement, so every selection the
     commands produce already meets it.
     """
-    if indices is not None and indices.size > 1 and np.any(np.diff(indices) <= 0):
-        raise ValueError(f"{what} indices must be sorted and unique.")
+    if indices is not None:
+        # Inner-join selections may be mapped from disk. Checking them must
+        # not allocate another whole-axis difference array.
+        for start in range(0, len(indices), 65536):
+            block = indices[max(0, start - 1):start + 65536]
+            if np.any(np.diff(block) <= 0):
+                raise ValueError(f"{what} indices must be sorted and unique.")
 
 
 def _selected(selection: Optional[np.ndarray], lo: int, hi: int) -> Tuple[int, np.ndarray]:
@@ -1101,6 +1111,42 @@ class Target:
     obs_idx: Optional[np.ndarray]
     var_idx: Optional[np.ndarray]
     var_keep: Optional[Set[str]] = None
+    raw_var_idx: Optional[np.ndarray] = None
+
+
+@dataclass(frozen=True)
+class SubsetPlan:
+    """Validated selections for one already-open source and destination."""
+
+    obs_idx: Optional[np.ndarray]
+    var_idx: Optional[np.ndarray]
+    var_keep: Optional[Set[str]] = None
+    raw_var_idx: Optional[np.ndarray] = None
+
+
+def plan_subset(src: Any, obs_idx=None, var_idx=None, *, var_keep=None, raw_var_idx=None) -> SubsetPlan:
+    check_subsettable(src)
+    for axis, selected in (("obs", obs_idx), ("var", var_idx), ("raw/var", raw_var_idx)):
+        if selected is None:
+            continue
+        _check_sorted(selected, axis)
+        if len(selected) == 0 and axis != "raw/var":
+            raise ValueError(f"No {axis} selected. Nothing was written.")
+        index, _ = resolve_index(src[axis])
+        if len(selected) and (selected[0] < 0 or selected[-1] >= element_len(index)):
+            raise ValueError(f"{axis} selection is outside its axis.")
+    return SubsetPlan(obs_idx, var_idx, var_keep, raw_var_idx)
+
+
+def write_subset(src: Any, dst: Any, plan: SubsetPlan, *, chunk_rows: int, console: Console,
+                 frame_writer=None, color_writer=None) -> None:
+    """Write a validated subset within the caller's single staged transaction.
+
+    The store's own attributes are the caller's: `subset` writes none of
+    the source's, as `split` does not, and a merge keeps them all.
+    """
+    _write_targets(src, [Target(dst, plan.obs_idx, plan.var_idx, plan.var_keep, plan.raw_var_idx)],
+                   chunk_rows=chunk_rows, console=console, frame_writer=frame_writer, color_writer=color_writer)
 
 
 def subset_raw_group(
@@ -1127,6 +1173,7 @@ def _fan_out_raw(
     chunk_rows: int,
     console: Console,
     share: Optional[int] = None,
+    frame_writer=None,
 ) -> None:
     """Subset a `raw/` group into every target, reading its matrices once.
 
@@ -1144,7 +1191,7 @@ def _fan_out_raw(
         spec.set_encoding(raw_dst, spec.RAW)
         raw_dsts.append(raw_dst)
 
-        raw_var_idx: Optional[np.ndarray] = None
+        raw_var_idx: Optional[np.ndarray] = target.raw_var_idx
         if target.var_keep is not None and "var" in src_raw:
             raw_var_names, _ = resolve_index(src_raw["var"], "var")
             raw_var_idx, missing, _ = indices_from_name_set(
@@ -1162,7 +1209,7 @@ def _fan_out_raw(
 
     if "var" in src_raw:
         for raw_dst, raw_var_idx in zip(raw_dsts, raw_var_idxs):
-            subset_axis_group(src_raw["var"], raw_dst.create_group("var"), raw_var_idx)
+            (frame_writer or subset_axis_group)(src_raw["var"], raw_dst.create_group("var"), raw_var_idx)
 
     if "X" in src_raw:
         fan_out_matrix_entry(
@@ -1180,8 +1227,13 @@ def _fan_out_raw(
     if "varm" in src_raw:
         varm_dsts = [_ensure_group(raw_dst, "varm") for raw_dst in raw_dsts]
         for key in src_raw["varm"].keys():
+            entry = src_raw["varm"][key]
+            if frame_writer is not None and is_group(entry) and spec.encoding_type(entry) == spec.DATAFRAME:
+                for parent, selected in zip(varm_dsts, raw_var_idxs):
+                    frame_writer(entry, parent.create_group(key), selected)
+                continue
             fan_out_matrix_entry(
-                src_raw["varm"][key],
+                entry,
                 key,
                 [
                     (varm_dst, raw_var_idx, None)
@@ -1226,6 +1278,8 @@ def _write_targets(
     skip: Set[str] = frozenset(),
     verb: str = "Subsetting",
     prune_whole_axes: bool = True,
+    frame_writer=None,
+    color_writer=None,
 ) -> None:
     """Write every element of `src`, narrowed, into each target's store.
 
@@ -1288,7 +1342,7 @@ def _write_targets(
             if task in ("obs", "var"):
                 for target, narrowed in zip(targets, pruned):
                     indices = _axis_idx(target, task)
-                    narrowed[task] = subset_axis_group(
+                    narrowed[task] = (frame_writer or subset_axis_group)(
                         src[task],
                         target.root.create_group(task),
                         indices,
@@ -1308,11 +1362,11 @@ def _write_targets(
                 for target, narrowed in zip(targets, pruned):
                     copy_tree(src["uns"], target.root, "uns")
                     for axis in ("obs", "var"):  # in anndata's order
-                        prune_colors(target.root["uns"], narrowed.get(axis, {}))
+                        (color_writer or prune_colors)(target.root["uns"], narrowed.get(axis, {}))
             elif task == "raw":
                 _fan_out_raw(
                     src["raw"], targets, chunk_rows=chunk_rows, console=console,
-                    share=share,
+                    share=share, frame_writer=frame_writer,
                 )
             elif task.startswith("copy:"):
                 key = task.split(":", 1)[1]
@@ -1329,7 +1383,7 @@ def _write_targets(
                     # categories as it drops theirs (`as_view` of a frame).
                     for target in targets:
                         indices = _axis_idx(target, rows)
-                        subset_axis_group(
+                        (frame_writer or subset_axis_group)(
                             entry,
                             _ensure_group(target.root, mapping).create_group(key),
                             indices,
@@ -1537,7 +1591,9 @@ def subset_h5ad(
                         f"store's {axis} index. Nothing was written."
                     )
 
-            check_subsettable(src)
+            # A store subset cannot narrow is refused before the space check,
+            # as it was before planning moved here.
+            plan = plan_subset(src, obs_idx, var_idx)
             check_free_space(
                 dst_path,
                 lambda: estimated_size(file, src, [(obs_idx, var_idx)]),
@@ -1546,19 +1602,13 @@ def subset_h5ad(
 
             # raw/ has its own var axis, so it is matched by name rather than
             # by reusing these indices.
-            var_keep: Optional[Set[str]] = None
             if var_idx is not None and "var" in src:
-                var_keep = set(read_names(src, "var", var_idx))
+                plan = replace(plan, var_keep=set(read_names(src, "var", var_idx)))
 
             status.stop()
 
             with open_store(temp, "w", zarr_format=zarr_format) as dst_store:
-                _write_targets(
-                    src,
-                    [Target(dst_store.root, obs_idx, var_idx, var_keep)],
-                    chunk_rows=chunk_rows,
-                    console=console,
-                )
+                write_subset(src, dst_store.root, plan, chunk_rows=chunk_rows, console=console)
     finally:
         status.stop()
 

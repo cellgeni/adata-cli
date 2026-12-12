@@ -35,6 +35,31 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 
 
+### 0.18 dataframe inner merge (#169)
+
+Work is isolated on `codex/0.18-inner`, above the B11-integrated left merge
+(`82975f9`). `--how inner` supports root AnnData obs/var and subsets aligned
+matrices, frames, pairwise axes and raw inside the merge's staged write.
+Var selections match raw's independent names. Empty matches, nested frames
+and MuData inner axes are refused before opening the destination.
+
+- [x] Extract a validated subset plan/open-root writer and stream existing
+  frame values, categorical narrowing and colors. Selections and category
+  positions use named scratch; sort runs and mappings close between columns.
+  Sparse matrix writers retain their existing axis-pointer/remap metadata.
+- [x] 795 inner/subset/docs checks and 12 pinned AnnData reader checks passed
+  (two read-only-version skips); all 309 cost guards passed (one skipped).
+- [x] Final 859 merge/docs checks, including bounded categorical mappings
+  and oversized-chunk preflight, passed. The final cost run passed 311
+  guards and skipped one; an existing
+  split RSS guard exceeded its 32 MB allowance once (135 versus 93 MB),
+  then passed unchanged in isolation and on the B11 base. Its threshold
+  is unchanged; current-head CI remains required.
+- [x] Combined unit run: 5,713 passed, 9 skipped; the 90% coverage gate
+  passed before the final resource/preflight refinements, which the 859
+  checks above verify. CI will repeat the full gates on the final commit.
+- [ ] Review and CI on the complete draft; no release action.
+
 ### 0.18 dataframe left merge (#169)
 
 Work is isolated on `codex/0.18-merge`, combining set-index's frame helpers
@@ -42,7 +67,7 @@ and the column writer. `import dataframe --merge` attaches CSV columns by
 one or more lexical keys, retaining source rows, order and indexes. Table
 keys must be unique, including unused rows; repeated source keys are valid.
 Name clashes require `--suffix` or `--replace`. The ordinary whole-frame
-replacement mode is unchanged. Inner joins wait for B11.
+replacement mode is unchanged. The B11-based inner extension is above.
 
 - [x] Integrate B9's bounded CSV scanner with key spooling in its first
   pass and typed column spools in its second, under one staging transaction.

@@ -746,7 +746,7 @@ adata import image     data.h5ad uns/spatial/hires tissue.png --inplace
 | `--auto-categorical / --no-auto-categorical` | `dataframe` | Make text columns that repeat a value categoricals (default on) |
 | `--merge` | `dataframe` | Attach columns to an existing frame by key, preserving its rows and index |
 | `--on` | `dataframe --merge` | Source key columns, comma separated unless the text names one column whole; defaults to the frame's index |
-| `--how` | `dataframe --merge` | Join type: currently `left` (default); inner joins follow separately |
+| `--how` | `dataframe --merge` | `left` (default), or `inner` for root AnnData `obs`/`var` |
 | `--suffix` | `dataframe --merge` | Suffix only clashing incoming column names |
 | `--replace` | `dataframe --merge` | Replace clashing data columns, including missing values for unmatched rows; exclusive with `--suffix` |
 | `--chunk` | `dataframe --merge` | Rows per key/output block (default 4096), also capped by byte allowances; refused without `--merge` |
@@ -860,13 +860,26 @@ column's reorder and a copy of the source. `--chunk` caps key/output row
 blocks; byte limits also apply, and a block of long source keys holds fewer
 rows. Oversized key records or individual text values are refused with
 their byte allowance.
-The initial merge implementation supports `--how left`; inner joins follow
-separately.
+`--how inner` keeps only matched rows of root AnnData `obs` or `var`, in
+source order. It subsets X, layers, aligned arrays/dataframes and pairwise
+matrices in the same transaction as the incoming columns. An obs join also
+subsets raw rows; a var join matches the retained var names against raw's
+independent var axis, as `subset` does. Existing categoricals are narrowed
+using subset's rules, including their colors in `uns`. No matches is an
+empty-selection refusal. Nested dataframes and MuData axes support left
+merges only.
+
+Inner selections and categorical positions use disk scratch; dataframe
+values are copied in bounded blocks, text in blocks cut to its widest value.
+A text value too large to read within the allowance is refused before
+anything is written. Matrix subsetting retains the existing
+axis-pointer and index-remapping arrays described under `subset`.
 
 ```bash
 adata import dataframe data.h5ad obs metadata.csv -o joined.h5ad --merge -i barcode
 adata import dataframe data.h5ad obs metadata.csv --inplace --merge --on sample,barcode -i sample_id,cell_id --suffix _meta
 adata import dataframe data.h5ad var genes.csv -o joined.h5ad --merge --replace
+adata import dataframe data.h5ad obs cells.csv -o matched.h5ad --merge --how inner -i barcode
 ```
 
 For `dict`: an object becomes a mapping, and an array a typed array where its

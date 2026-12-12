@@ -303,6 +303,13 @@ These are easy to break without any test noticing straight away:
   A converter creates an array it fills a block at a time with
   `formats/table.create_rows` (zarr's own chunks, cut to what `RowWriter`
   holds), and gives it text in the array's own dtype (`as_stored`).
+- **Keep an inner merge inside one staged transaction.** `core/subset`
+  exposes `plan_subset` and `write_subset` for already-open roots. Inner
+  joins supply `core/inner.FrameSubset` to stream frame values and keep
+  selected positions in named scratch; never call the staged subset command
+  inside another writer or gather a selected dataframe column whole.
+  `check_frames` measures every frame's widest text value before the output
+  exists, refusing one over `TEXT_BYTES`; text blocks are cut to that width.
 
 - **CPU work goes through `util/workers`.** Configure one run per command
   (`@_with_workers` with `_threads_option()`, never in an option callback);

@@ -111,6 +111,12 @@ def test_colours_follow_anndatas_rule(tmp_path):
     assert np.array_equal(got.uns["cell_type_colors"], ref.uns["cell_type_colors"])
     assert "stage_colors" not in ref.uns and "stage_colors" not in got.uns
     assert list(got.uns["one_colors"]) == list(ref.uns["one_colors"]) == ["#m"]
+    # The one-element array is encoded as one: it kept the scalar's
+    # `string`, which anndata read back from Zarr as the text "['#m']".
+    import h5py
+
+    with h5py.File(tmp_path / "sub.h5ad", "r") as f:
+        assert f["uns/one_colors"].attrs["encoding-type"] == "string-array"
 
 
 def test_a_column_name_in_obs_and_var_has_its_colours_narrowed_obs_then_var(tmp_path):

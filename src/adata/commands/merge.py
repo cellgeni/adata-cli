@@ -1,4 +1,4 @@
-"""Attach CSV metadata in a single staged left-join transaction."""
+"""Attach CSV metadata in a single staged join/subset transaction."""
 
 from __future__ import annotations
 
@@ -14,13 +14,15 @@ from adata.core.join import plan_join, source_keys
 from adata.core.keys import SORT_BYTES, DuplicateKey, MatchCounts, left_mapping, record_spool, sorted_records
 from adata.core.merge import COLUMN_BYTES, column_spool, join_order
 from adata.core.set_index import copy_for_index
+from adata.core.inner import FrameSubset, check_frames, disk_rows, inner_mapping, matched_rows, raw_selection
+from adata.core.subset import check_subsettable, plan_subset, write_subset
 from adata.elements import spec
 from adata.elements.strings import string_dtype_for
 from adata.elements.write import _codes_dtype, set_column_order
 from adata.formats.merge import MergeTable, feed_columns, scan_merge
 from adata.formats.table import TABLE_BLOCK_BYTES, create_columns, create_rows, drop_unused
-from adata.formats.validate import check_layout, check_target
-from adata.storage import create_dataset, detect_backend, open_store
+from adata.formats.validate import _is_mudata, check_layout, check_target
+from adata.storage import copy_attrs, create_dataset, detect_backend, is_group, is_zarr_group, open_store
 from adata.util.markup import literal
 from adata.util.path import output_target
 from adata.util.staging import check_free_space, disk_size, scratch_file, staged_outputs
@@ -103,8 +105,10 @@ def merge_dataframe(file: Path, frame: str, input_file: Path, output: Optional[P
     frame and the header (`resolve_columns`), or sequences of exact names."""
     target = output_target(file, output, inplace, others=[input_file])
     frame = check_target(frame, "dataframe")
-    if how != "left":
-        raise ValueError("Only --how left is available in this merge implementation.")
+    if how not in ("left", "inner"):
+        raise ValueError("--how must be left or inner.")
+    if how == "inner" and frame not in ("obs", "var"):
+        raise ValueError("--how inner supports only root AnnData obs or var.")
     if chunk < 1:
         raise ValueError("--chunk must be at least 1.")
     if suffix is not None and replace:
@@ -115,6 +119,14 @@ def merge_dataframe(file: Path, frame: str, input_file: Path, output: Optional[P
         with open_store(file, "r") as source, ExitStack() as scratch:
             check_layout(source.root, frame)
             zarr_format = None if backend != "zarr" else (source.zarr_format or _ZARR_FORMAT)
+            widths = None
+            if how == "inner":
+                if _is_mudata(source.root) or str(spec.encoding_type(source.root)).lower() == "mudata":
+                    raise ValueError("--how inner does not support MuData axes.")
+                # Every refusal the store alone decides comes before the
+                # table is scanned, sorted and joined.
+                check_subsettable(source.root)
+                widths = check_frames(source.root, frame, portable=backend == "zarr", chunk=chunk)
             plan = None
 
             def validate(incoming, table_keys):
@@ -140,13 +152,27 @@ def merge_dataframe(file: Path, frame: str, input_file: Path, output: Optional[P
                 except DuplicateKey as error:
                     raise ValueError(_duplicate(error, input_file)) from error
             counts = mapping.counts
+            subset = None
+            values_mapping = mapping
+            if how == "inner":
+                if counts.matched == 0:
+                    raise ValueError("No source rows matched; --how inner would produce an empty selection. Nothing was written.")
+                selection = scratch.enter_context(disk_rows(matched_rows(mapping), target))
+                raw_var = None
+                if frame == "var" and "raw" in source.root and is_group(source.root["raw"]) and "var" in source.root["raw"]:
+                    raw_var = scratch.enter_context(raw_selection(source.root, selection, target, chunk=chunk,
+                                                                  console=console))
+                subset = plan_subset(source.root, selection if frame == "obs" else None,
+                                     selection if frame == "var" else None, raw_var_idx=raw_var)
+                values_mapping = scratch.enter_context(inner_mapping(mapping, target))
+            written = values_mapping.counts
             scan = table.table.scan
             nullable = ({column.name for column in scan.columns if scan.dtype_of(column) == "str"}
-                        if counts.unmatched and not auto_categorical else set())
-            check_free_space(target, lambda: disk_size(file) + _scratch_needed(table, counts, nullable),
+                        if written.unmatched and not auto_categorical else set())
+            check_free_space(target, lambda: disk_size(file) + _scratch_needed(table, written, nullable),
                              check=space_check)
             # One validated mapping, sorted by table row, serves every column.
-            order = scratch.enter_context(join_order(mapping, target, budget=COLUMN_BYTES))
+            order = scratch.enter_context(join_order(values_mapping, target, budget=COLUMN_BYTES))
             template_path = scratch_file(target)
             scratch.callback(_remove, template_path)
             templates = scratch.enter_context(open_store(template_path, "w"))
@@ -158,9 +184,17 @@ def merge_dataframe(file: Path, frame: str, input_file: Path, output: Optional[P
             used = feed_columns(table, spools, lookups, chunk=chunk, order=order)
             # Everything the plan can refuse is refused before the output exists.
             for name, output_name in plan.incoming:
-                spools[name].check(output_name, counts, backend=backend, zarr_format=zarr_format)
+                spools[name].check(output_name, written, backend=backend, zarr_format=zarr_format)
             with open_store(temp, "w", zarr_format=zarr_format) as destination:
-                copy_for_index(source.root, destination.root, (frame,))
+                if subset is None:
+                    copy_for_index(source.root, destination.root, (frame,))
+                else:
+                    # Keep the store's own attributes, as a left merge does.
+                    copy_attrs(source.root.attrs, destination.root.attrs,
+                               target_backend="zarr" if is_zarr_group(destination.root) else "hdf5")
+                    writer = FrameSubset(scratch, target, chunk, widths)
+                    write_subset(source.root, destination.root, subset, chunk_rows=chunk, console=console,
+                                 frame_writer=writer.frame, color_writer=writer.colors)
                 result = destination.root[frame]
                 for name, output_name in plan.incoming:
                     if output_name in result:
@@ -169,7 +203,7 @@ def merge_dataframe(file: Path, frame: str, input_file: Path, output: Optional[P
                     if name in used and not used[name].all():
                         # Categories only unused table rows have, which a
                         # pandas merge written by anndata would not keep.
-                        drop_unused(result, output_name, used[name], counts.source_rows,
+                        drop_unused(result, output_name, used[name], written.source_rows,
                                     block_rows=max(1, TABLE_BLOCK_BYTES // 8))
                 set_column_order(result, plan.columns)
     if counts.matched == 0:
