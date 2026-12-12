@@ -74,6 +74,15 @@ replacement mode is unchanged. Inner joins wait for B11.
   check, which prevents an invalid code wrapping to a missing key.
 - [x] Full combined cost suite: 299 passed, 1 skipped, after the final
   categorical-code check. CI on the complete draft remains the next gate.
+- [x] Review fixes on the merged writer (7019a88) and keys (a7a6c8e): one
+  `join_order` for every column; each column's `check` before the output
+  is opened, with the output's own Zarr format; a free-space estimate of
+  the spools, the largest column's reorder and one source copy (1.5-1.7x a
+  measured merge, from about 13x); categories only unused table rows have
+  are dropped; text gaps are categoricals (`--no-auto-categorical` keeps a
+  nullable-string-array); long source keys narrow the key block; duplicate
+  keys are named; whole-name key columns (`cell,id`, `id `); `--chunk`
+  refused without `--merge`.
 
 ### 0.18 set-index
 
@@ -200,6 +209,12 @@ below are October's.
 
 ## Follow-ups noticed
 
+- From the #180 review: `import dataframe` reads every table as
+  comma-separated, so a TSV is one column. Without `--merge` its whole
+  header becomes the index's name and the frame gets no columns; with
+  `--merge` it is refused as having no value columns. This predates the
+  merge; a delimiter from the extension (`.tsv`, `.tab`) or a `--delimiter`
+  option would fix both modes.
 - From wave 2 of the December audit fixes (0.17.12):
   - `concat --join outer` leaves out a layer, or an obsm entry, that only
     some inputs have; `anndata.concat` keeps it, padded as it pads X. This

@@ -124,11 +124,16 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     another, through the same kind of scratch buckets;
   - `keys.py` sorts keys and row mappings on disk; `merge.py` spools typed
     column blocks and writes them in source row order with typed join gaps.
-    Idle column spools hold no files or buffers. `join.py` plans dataframe
-    left merges and reads lexical source keys; `formats/merge.py` spools
-    table keys during the common CSV scanner's first pass, then feeds typed
-    column spools in its second. `commands/merge.py` owns the staging lock,
-    scratch space checks and copy. Inner joins wait for B11's subset writer;
+    Idle column spools keep their scratch files but hold no open files or
+    buffers. A merge sorts its mapping once for every column
+    (`join_order`) and runs each column's `check` before it opens the
+    output. `join.py` plans dataframe left merges and reads lexical source
+    keys; `formats/merge.py` spools table keys during the common CSV
+    scanner's first pass, then feeds typed column spools in its second.
+    `commands/merge.py` owns the staging lock, scratch space checks and
+    copy. Text gaps make a categorical with code -1 (anndata 0.8 on reads
+    it), and a merged categorical drops categories only unused table rows
+    have. Inner joins wait for B11's subset writer;
   - `query.py` and `select.py` hold the expression language behind
     `--obs-query`.
 - **`elements/`**: the AnnData on-disk spec.
@@ -156,7 +161,14 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     every 10x-style format shares (var names, feature-type splits, var to
     id/name/type on export) is in `features.py`; reuse it;
   - add Cell Ranger-style h5py fixtures in `tests/conftest.py`;
-  - add a scanpy comparison in `tests/test_external_readers.py`.
+  - add a scanpy comparison in `tests/test_external_readers.py`;
+  - declare `obs_schemas(plan)` on an importer writing AnnData: one schema
+    per output, the obs columns it will write. `--key`, `--index-unique`,
+    `--label` and `--keep-obs-names` (`conversion/sample.py`) check their
+    columns against it before any output exists, then `core/frame.py`
+    changes obs, and the indexes of obsm's dataframes, inside the staged
+    write, never visiting a matrix. An index keeps its encoding, chunks and
+    codecs (`--compression` applies), and is written a unit at a time.
 
   Content sniffing runs before extensions, because extensions lie (`.h5`).
   A format with no extension, such as an MTX folder (`10x-mtx`), is chosen as
@@ -292,7 +304,8 @@ These are easy to break without any test noticing straight away:
   `formats/table.create_rows` (zarr's own chunks, cut to what `RowWriter`
   holds), and gives it text in the array's own dtype (`as_stored`).
 
-- **CPU work goes through `util/workers`.** Configure one run per command;
+- **CPU work goes through `util/workers`.** Configure one run per command
+  (`@_with_workers` with `_threads_option()`, never in an option callback);
   workers never read or write HDF5. `ordered_map` requires a conservative
   `task_bytes` bound for input, workspace and result. Reservations share one
   command budget and remain held while results wait or are being consumed.
@@ -408,8 +421,3 @@ an item to Released when its tag is out.
   privately (`SECURITY.md`).
 - `docs/reference/benchmarks.md` is generated. To change its wording, edit
   `benchmarks/page_template.md`.
-
-A converter writing AnnData declares one `obs_schemas(plan)` entry per
-output. Sample identity validates the complete output namespace before any
-store is created, then updates obs and its aligned dataframe indexes inside
-the existing staged transaction. It never makes a second matrix copy.

@@ -1,8 +1,12 @@
 """External key order, joins and uniqueness against pandas/anndata."""
 
+import io
 import itertools
+import math
 import tracemalloc
+from collections import Counter
 from contextlib import ExitStack
+from pathlib import Path
 
 import anndata as ad
 import numpy as np
@@ -67,6 +71,48 @@ def test_composite_keys_cannot_confuse_field_boundaries_or_missing_values():
     assert keys.composite_key(["a"]) != keys.composite_key(["a", ""])
     with pytest.raises(ValueError, match="at least one"):
         keys.composite_key([])
+
+
+def test_composite_keys_take_utf8_bytes_as_the_same_text_and_refuse_other_types():
+    """h5py returns text as bytes where Zarr returns str. composite_key took
+    only str: bytes raised AttributeError, and a caller's str(b'x') made a
+    key that silently matched nothing."""
+    assert keys.composite_key([b"AAAC-1", "s1"]) == keys.composite_key(["AAAC-1", np.str_("s1")])
+    assert keys.composite_key([np.bytes_("é".encode())]) == keys.composite_key(["é"])
+    with pytest.raises(ValueError, match="not valid UTF-8"):
+        keys.composite_key([b"\xff"])
+    with pytest.raises(ValueError, match="UTF-8"):
+        keys.composite_key(["\ud800"])
+    for field in (7, 7.0, np.int64(7), bytearray(b"x")):
+        with pytest.raises(TypeError, match="must be text"):
+            keys.composite_key([field])
+
+
+@pytest.mark.parametrize("fields", [("",), ("a|b", "c"), ("a", "b|c"), ("\x00", "é", "细胞", "")])
+def test_decoded_keys_give_back_their_fields(fields):
+    assert keys.decode_key(keys.composite_key(fields)) == fields
+
+
+@pytest.mark.parametrize("key", [b"", b"raw name", keys.composite_key(["a"]) + b"x",
+                                 keys.composite_key(["a"])[:-1], keys.row_key(0)])
+def test_keys_that_are_not_composite_are_not_decoded(key):
+    with pytest.raises(ValueError, match="Not a composite key"):
+        keys.decode_key(key)
+
+
+def test_duplicate_table_keys_name_their_fields_and_data_rows(tmp_path):
+    """The message showed the encoded key, length prefixes and all:
+    b'\\x00\\x00...\\x06AAAC-1...'."""
+    table = [["AAAC-1", "s1"], ["B", "x"], ["AAAC-1", "s1"]]
+    with ExitStack() as stack:
+        left = stack.enter_context(keys.sorted_records([], tmp_path / "out.h5ad"))
+        right = stack.enter_context(keys.sorted_records(
+            ((keys.composite_key(k), keys.row_key(i)) for i, k in enumerate(table)), tmp_path / "out.h5ad"))
+        with pytest.raises(keys.DuplicateKey) as caught:
+            with keys.left_mapping(left, right, tmp_path / "out.h5ad", source_rows=0):
+                pass
+    assert caught.value.fields == ("AAAC-1", "s1")
+    assert str(caught.value) == "Duplicate table key ('AAAC-1', 's1') at data rows 1 and 3."
 
 
 def test_duplicate_diagnostics_choose_the_first_repeated_source_row(tmp_path):
@@ -146,6 +192,32 @@ def test_duplicate_table_keys_refuse_before_yielding_even_when_unused(tmp_path, 
     assert not list(tmp_path.iterdir())
 
 
+def test_a_name_with_no_room_for_a_suffix_is_refused_before_renaming(tmp_path, monkeypatch):
+    """A name near the record allowance used to fail part way through the
+    renaming sort, once '-1' had pushed its record over the allowance."""
+    budget, fan_in = 4096, 2
+    longest = keys.record_limit(budget, fan_in) - 8
+    names = [b"x" * longest, b"x" * longest]
+    with keys.sorted_records(((v, keys.row_key(i)) for i, v in enumerate(names)), tmp_path / "out.h5ad",
+                             budget=budget, fan_in=fan_in) as records:
+        monkeypatch.setattr(keys, "sorted_records", lambda *a, **k: pytest.fail("renaming started"))
+        with pytest.raises(ValueError, match="no room for a '-N' suffix"):
+            with keys.unique_names(records, tmp_path / "out.h5ad", budget=budget, fan_in=fan_in):
+                pass
+    assert not list(tmp_path.iterdir())
+
+
+def test_the_longest_name_with_room_for_a_suffix_is_renamed(tmp_path):
+    budget, fan_in = 4096, 2
+    longest = keys.record_limit(budget, fan_in) - 8 - keys._SUFFIX_BYTES
+    names = [b"x" * longest] * 3
+    with keys.sorted_records(((v, keys.row_key(i)) for i, v in enumerate(names)), tmp_path / "out.h5ad",
+                             budget=budget, fan_in=fan_in) as records:
+        assert records.largest_key == longest
+        with keys.unique_names(records, tmp_path / "out.h5ad", budget=budget, fan_in=fan_in) as renamed:
+            assert [v for _, v in _read(renamed)] == [names[0], names[0] + b"-1", names[0] + b"-2"]
+
+
 @pytest.mark.parametrize("error", [ValueError, KeyboardInterrupt, SystemExit])
 def test_producer_failure_removes_every_sort_pass(tmp_path, error):
     def broken():
@@ -223,3 +295,47 @@ def test_more_rows_and_runs_do_not_grow_sort_memory_or_scratch_file_count(tmp_pa
     assert max(peaks) < 1 << 20
     assert peaks[1] - peaks[0] < 256 << 10
     assert peak_files <= 4
+
+
+@pytest.mark.perf
+def test_name_lookups_read_only_the_bytes_they_compare(tmp_path, monkeypatch):
+    """Lookups seeked through buffered handles, and Python's default buffer
+    is the file system's block size (1-16 MiB on Lustre and GPFS): each
+    step of each binary search read a whole buffer again. 2M names took 15
+    minutes with 4 MiB buffers, 86 s with 4 KiB ones."""
+    block = 1 << 20  # st_blksize on a Lustre file with 1 MiB stripes
+    real = Path.open
+    read = Counter()
+
+    class Counted(io.FileIO):
+        def readinto(self, buffer):
+            n = super().readinto(buffer)
+            read[self.name] += n or 0
+            return n
+
+        def read(self, size=-1):
+            data = super().read(size)
+            read[self.name] += len(data)
+            return data
+
+    def opened(path, mode="r", buffering=-1, *args, **kwargs):
+        if ".adata-scratch-" not in path.name or mode != "rb":
+            return real(path, mode, buffering, *args, **kwargs)
+        raw = Counted(str(path), "rb")
+        return raw if buffering == 0 else io.BufferedReader(raw, buffering if buffering > 0 else block)
+
+    n = 40000
+    names = [f"gene{i % (n // 2):08d}".encode() for i in range(n)]  # every name twice
+    monkeypatch.setattr(Path, "open", opened)
+    with keys.sorted_records(((v, keys.row_key(i)) for i, v in enumerate(names)), tmp_path / "out.h5ad") as records:
+        with keys.unique_names(records, tmp_path / "out.h5ad") as renamed:
+            assert renamed.count == n
+            looked_up = read[str(records.path)] + read[str(records._offsets)]
+        offsets = records._offsets.stat().st_size
+        # Two sequential passes over the names (renaming and the offsets
+        # index), one over the index, and per renamed row one binary search
+        # of a probe each: an offset, a record header and its key.
+        probes = (n // 2) * (math.ceil(math.log2(n)) + 1)
+        bound = 2 * records.size + offsets + probes * (8 + 16 + len(names[0]) + 8) + 4 * keys.FILE_BUFFER
+        assert offsets > block // 4  # the index is larger than a handful of buffers
+        assert looked_up <= bound

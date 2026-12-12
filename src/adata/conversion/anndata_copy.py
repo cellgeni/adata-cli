@@ -74,8 +74,10 @@ class AnnDataCopy(Converter):
         )
 
     def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        from adata.conversion.sample import require_obs
+
         with open_store(plan.source, "r", require_anndata=False) as source:
-            return [FrameSchema.read(source.root["obs"])]
+            return [FrameSchema.read(require_obs(source.root, f"'{plan.source.name}'"))]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console
