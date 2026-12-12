@@ -108,6 +108,10 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
   - choosing the output Zarr version;
   - staging outputs.
 - **`core/`**: the streaming algorithms:
+  - `frame.py` and `set_index.py` change dataframe indexes within a staged
+    store. An axis rename also updates its aligned dataframe indexes;
+    `keys.py` checks duplicates and makes names unique through bounded disk
+    sorting, never a set of the whole index;
   - `subset.py` holds a fan-out writer shared by `subset` and `split`, which
     reads each matrix once for every output;
   - `concat.py` concatenates on disk;

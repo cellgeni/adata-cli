@@ -50,6 +50,7 @@ Run `adata <command> --help` for the authoritative flag list. Each format
 - [concat](#concat)
 - [convert](#convert)
 - [recast](#recast)
+- [set-index](#set-index)
 - [create](#create)
 - [export](#export)
 - [import](#import)
@@ -161,6 +162,193 @@ successor is finished. The output path may not name the input; use
 A selection that keeps no rows is refused, whether a query or a name list
 that matches nothing (barcodes without the `-1` the index carries, say).
 Nothing is written, and `--inplace` leaves the source as it was.
+
+## `split`
+
+`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
+See [Worker threads](#worker-threads) for CPU and memory limits.
+
+One store per distinct value of a column.
+
+```bash
+adata split data.h5ad --by sample -o per_sample/
+adata split data.h5ad --by cell_type -o clusters/ --dry-run
+adata split data.h5ad --by cluster -o out/ --min-size 50
+```
+
+| Flag | Meaning |
+|---|---|
+| `--by`, `-b` | Column to split on |
+| `--output-dir`, `-o` | Where to write the stores |
+| `--axis` | `obs` (default) or `var` |
+| `--min-size` | Skip groups smaller than this; one that skips every group is refused, before anything is written |
+| `--suffix` | Output extension, which picks the backend (`.zarr` for Zarr); defaults to the source's, `.h5ad` or `.zarr` |
+| `--dry-run` | Print the plan without writing |
+| `--manifest / --no-manifest` | Write a CSV listing the outputs (default on) |
+| `--chunk`, `-C` | Rows per block, of a dense or a sparse matrix (at least 1) |
+| `--zarr-format` | Zarr version to write; defaults to the source's |
+| `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
+
+Labels are sanitised for use as filenames, and a label that is a safe
+filename already keeps it. Letters and digits of every script are kept, as
+written in NFC (`Zürich`, `日本語`), with `_`, `.` and `-`; whitespace and
+slashes become `_`, the rest of the punctuation is dropped, and a label
+left with nothing becomes `NA`. A label is cut to 200 bytes (of UTF-8),
+between characters, so that a file name made from it fits the 255 bytes
+most filesystems allow, with room for the extension and the files written
+beside an output while it is staged. Collisions get a numeric suffix: labels
+that sanitise alike, labels the cut makes alike, and labels that differ only
+in case (`B`, `b_1`) or in how a letter is composed (`ü` as one character
+or as `u` and a combining mark), which would be one file on macOS and
+Windows: `CD4`, `CD4_1` and `CD4+` give `CD4`, `CD4_1` and `CD4_2`.
+`convert --split-feature-types` and `--all-samples` make their stems the
+same way, and put the output's own name before them (`out.Gene_Expression.h5ad`),
+which the 200 bytes do not allow for: a long output name and a label near
+200 bytes can still make a name too long.
+Rows whose value is missing (NaN too) go to a store of their own, `NA`, apart
+from rows labelled `NA` or with an empty string (`NA_1`, ...). The manifest
+lists a missing value as empty, as it lists an empty label; their stores
+tell them apart.
+Every store is written beside its destination and moved into place only once
+all of them are complete, and the manifest is written last, so a split that
+fails leaves no partial stores. An output that would land on the input is
+refused, on a case-insensitive filesystem too (a label `A` beside `a.h5ad`).
+
+Each matrix is read once for up to 128 outputs: an open HDF5 file costs
+about 0.6 MB however little it holds, and each output holds rows to write
+its shards and chunks whole. With more groups than that, the matrices are
+read once per 128.
+
+## `concat`
+
+`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
+See [Worker threads](#worker-threads) for CPU and memory limits.
+
+Concatenate along the obs axis, streaming each input in turn.
+
+```bash
+adata concat a.h5ad b.h5ad -o merged.h5ad
+adata concat *.h5ad -o merged.h5ad --join outer --label sample
+adata concat a.h5ad b.h5ad -o m.h5ad --keys a,b --index-unique - --uns-merge same
+```
+
+| Flag | Meaning |
+|---|---|
+| `--output`, `-o` | Output path (required) |
+| `--join`, `-j` | `inner` (shared vars only) or `outer` (their union) |
+| `--label` | Add an obs column recording each cell's source; a name no column can have is refused: empty, `.`, `..`, holding `/`, `_index`, `__categories`, one of Zarr's metadata files in any case, or longer than 255 bytes. So is an existing obs column's name, and, for a Zarr output, one that differs from it only in case |
+| `--keys` | Names for the inputs; defaults to their filenames |
+| `--index-unique` | Delimiter for suffixing obs names with their key |
+| `--merge` / `--uns-merge` | `drop` (default), `same`, `unique`, `first`, `only` |
+| `--fill-value` | Value for the cells of a dense matrix that an input lacks under an outer join: NaN by default, as anndata pads them; `0` gives the old fill. An integer matrix that cannot hold it becomes float64 |
+| `--chunk`, `-C` | Row chunk size while streaming (at least 1) |
+| `--zarr-format` | Zarr version to write; defaults to the inputs' when they agree, otherwise v3 |
+| `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
+
+Inputs are matched by var name, so each input's var names must be unique.
+Repeated names are refused before anything is written, and the error names
+them; make them unique first (anndata's `var_names_make_unique()`).
+`anndata.concat` refuses them too. Inputs that have variables but share none
+are refused under `--join inner`; inputs with no variables at all
+concatenate to n_obs × 0.
+
+var is in the order `anndata.concat` gives it. Under `--join inner` that is
+the first input's order. Under `--join outer` it is the inputs' own order
+when every input has the same variables in the same order, and the union
+sorted otherwise; an input with no variables has no say.
+
+obs columns keep their dtypes: categoricals union their category sets
+(numeric categories stay numeric, and anndata 0.7's categoricals are read by
+label), and nullable columns keep their masks. Under `--join outer` a column
+missing from one input is padded rather than dropped. Merged categories are
+ordered as anndata orders them: the first input's order, if its categories
+already include every input's; otherwise the union in natural order (`t2`
+before `t10`, numbers by value). An ordered categorical stays ordered only
+if every input has the same categories in the same order; otherwise it is
+written unordered, with a warning, as anndata keeps no order either.
+Missing values stay missing:
+
+- Text with missing values (from a categorical, a nullable column, or an
+  input without the column) is written as a categorical whose missing rows
+  have code -1, as anndata writes it, which every anndata release reads. If
+  an input already used a `nullable-string-array`, the output does too, with
+  the inputs' `na-value`: pandas' `str` (NaN for a missing value) stays
+  `str`, and `str` meeting `string` (pd.NA) gives `string`, as pandas
+  gives it.
+- Integers padded for an input without the column become float with NaN, as
+  pandas pads them; booleans become `nullable-boolean`.
+- A column plain in one input and nullable in another is nullable in the
+  output (int64 with Int64 is Int64, bool with boolean is boolean), and a
+  nullable integer with a nullable boolean promotes to a nullable integer.
+  A float column stays float, with NaN where a value is missing, since
+  there is no nullable float.
+- A column that is text in one input and numbers in another is written as
+  text if the numbers are nullable, and dropped with a warning if they are
+  plain.
+
+obsm entries present in every input are stacked: arrays as they are, sparse
+matrices as X is, and dataframes (a SCope import's `RegulonsAUC`) as obs is,
+their columns following `--join`. Like X, an entry must be stored the same
+way in every input (CSR, CSC or dense); concat refuses a mix before writing,
+and `adata recast` can convert one to match. var's columns, varm (a SCope
+import's `Regulons`, pycisTopic's `topic_region`) and varp follow `--merge`,
+compared on the output's genes. `same` and `unique` compare var's columns
+as anndata does, by dtype as well as values: float32 never equals float64,
+nor a categorical plain text. Plain text counts as text whatever the
+backend, where anndata reads it from Zarr as `object`, which equals no other
+kind of text column there. Under an outer join, an input lacking some
+of those genes still has its var columns, missing for the genes it lacks,
+as anndata reindexes them, so `first` keeps the first input's column: a
+categorical's code is -1 there, a nullable column's mask is set, and a float
+column holds NaN; an integer column becomes float64 with NaN, a boolean one
+`nullable-boolean` and plain text a categorical, as pandas pads them and
+anndata writes them. varm and varp entries are not padded yet: an input
+lacking some of the genes counts as not having the entry. Sparse varp entries are compared
+by value, whatever their format (CSR or CSC) and dtype, and stored zeros
+count as absent, as in anndata; a sparse entry never equals a dense one,
+where anndata's answer depends on which input comes first. Without
+`--merge`, varm and varp are dropped with a note.
+
+`obsp` and `raw` are **not** carried over — a value between two cells has no
+meaning when they come from different inputs. anndata's own
+`concat_on_disk` refuses these too.
+
+Dense matrices and obsm arrays keep the first input's chunking and
+compression, as sparse ones do.
+
+Under `--join outer`, the cells of a dense X or layer that an input has no
+value for, the genes it lacks, are NaN, as `anndata.concat` pads them: a
+gene an input never measured is missing, not measured at zero. Before
+0.17.12 they were 0; `--fill-value 0` gives that fill again. Sparse matrices
+leave those cells out, so they read as zeros, as in anndata. A dense integer
+matrix stays integer when no cell is filled, as under `--join inner`; when
+cells are filled with a value it cannot hold, NaN by default or 0.5, it
+becomes float64, as anndata's does. A float matrix keeps its dtype when
+cells are filled (float32 stays float32), where anndata's becomes float64,
+and so does an integer matrix that holds the fill, as int32 holds
+`--fill-value 0`, where anndata's becomes int64.
+
+concat opens its inputs as it needs them, at most 64 at once (or a quarter
+of the process's file descriptor limit, `ulimit -n`, if that is fewer), so
+it takes any number of inputs. CSC matrices are read once each, a block of entries at a
+time, and their columns put together through a scratch file beside the
+output, of about 16 bytes plus the value per stored entry of the largest
+one. The free-space check counts it, for a Zarr output too.
+
+### Merge strategies
+
+| Strategy | Keeps a value when |
+|---|---|
+| *(unset)* | never — the element is dropped |
+| `same` | every input has it and they all agree |
+| `unique` | exactly one distinct value among the inputs that have it |
+| `first` | always; takes the earliest input that has it |
+| `only` | exactly one input has it at all |
+
+As in anndata, `--uns-merge` merges nested mappings key by key under every
+strategy, and drops a mapping that ends up with nothing in it. Text is
+compared by value, so the same string matches across an h5ad and a Zarr
+input.
 
 ## `convert`
 
@@ -373,192 +561,44 @@ Until 0.7.0 this command was called `convert`. Until 1.0.0, `convert` given
 any of `--dtype`, `--indices-dtype`, `--layout`, `--all` or `--inplace` still
 runs `recast`, with a warning.
 
-## `split`
+## `set-index`
 
-`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
-See [Worker threads](#worker-threads) for CPU and memory limits.
-
-One store per distinct value of a column.
-
-```bash
-adata split data.h5ad --by sample -o per_sample/
-adata split data.h5ad --by cell_type -o clusters/ --dry-run
-adata split data.h5ad --by cluster -o out/ --min-size 50
-```
-
-| Flag | Meaning |
-|---|---|
-| `--by`, `-b` | Column to split on |
-| `--output-dir`, `-o` | Where to write the stores |
-| `--axis` | `obs` (default) or `var` |
-| `--min-size` | Skip groups smaller than this; one that skips every group is refused, before anything is written |
-| `--suffix` | Output extension, which picks the backend (`.zarr` for Zarr); defaults to the source's, `.h5ad` or `.zarr` |
-| `--dry-run` | Print the plan without writing |
-| `--manifest / --no-manifest` | Write a CSV listing the outputs (default on) |
-| `--chunk`, `-C` | Rows per block, of a dense or a sparse matrix (at least 1) |
-| `--zarr-format` | Zarr version to write; defaults to the source's |
-| `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
-
-Labels are sanitised for use as filenames, and a label that is a safe
-filename already keeps it. Letters and digits of every script are kept, as
-written in NFC (`Zürich`, `日本語`), with `_`, `.` and `-`; whitespace and
-slashes become `_`, the rest of the punctuation is dropped, and a label
-left with nothing becomes `NA`. A label is cut to 200 bytes (of UTF-8),
-between characters, so that a file name made from it fits the 255 bytes
-most filesystems allow, with room for the extension and the files written
-beside an output while it is staged. Collisions get a numeric suffix: labels
-that sanitise alike, labels the cut makes alike, and labels that differ only
-in case (`B`, `b_1`) or in how a letter is composed (`ü` as one character
-or as `u` and a combining mark), which would be one file on macOS and
-Windows: `CD4`, `CD4_1` and `CD4+` give `CD4`, `CD4_1` and `CD4_2`.
-`convert --split-feature-types` and `--all-samples` make their stems the
-same way, and put the output's own name before them (`out.Gene_Expression.h5ad`),
-which the 200 bytes do not allow for: a long output name and a label near
-200 bytes can still make a name too long.
-Rows whose value is missing (NaN too) go to a store of their own, `NA`, apart
-from rows labelled `NA` or with an empty string (`NA_1`, ...). The manifest
-lists a missing value as empty, as it lists an empty label; their stores
-tell them apart.
-Every store is written beside its destination and moved into place only once
-all of them are complete, and the manifest is written last, so a split that
-fails leaves no partial stores. An output that would land on the input is
-refused, on a case-insensitive filesystem too (a label `A` beside `a.h5ad`).
-
-Each matrix is read once for up to 128 outputs: an open HDF5 file costs
-about 0.6 MB however little it holds, and each output holds rows to write
-its shards and chunks whole. With more groups than that, the matrices are
-read once per 128.
-
-## `concat`
-
-`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
-See [Worker threads](#worker-threads) for CPU and memory limits.
-
-Concatenate along the obs axis, streaming each input in turn.
+Promote an existing column to a dataframe's index. Supply an output with
+`--output` / `-o`, or use `--inplace` to replace the source after writing a
+complete staged copy.
 
 ```bash
-adata concat a.h5ad b.h5ad -o merged.h5ad
-adata concat *.h5ad -o merged.h5ad --join outer --label sample
-adata concat a.h5ad b.h5ad -o m.h5ad --keys a,b --index-unique - --uns-merge same
+adata set-index data.h5ad var gene_symbols -o named.h5ad
+adata set-index data.h5ad obs barcode --inplace --keep-old original
+adata set-index data.h5ad var gene_symbols -o named.h5ad --make-unique --drop-old
 ```
 
-| Flag | Meaning |
+| Option | Meaning |
 |---|---|
-| `--output`, `-o` | Output path (required) |
-| `--join`, `-j` | `inner` (shared vars only) or `outer` (their union) |
-| `--label` | Add an obs column recording each cell's source; a name no column can have is refused: empty, `.`, `..`, holding `/`, `_index`, `__categories`, one of Zarr's metadata files in any case, or longer than 255 bytes. So is an existing obs column's name, and, for a Zarr output, one that differs from it only in case |
-| `--keys` | Names for the inputs; defaults to their filenames |
-| `--index-unique` | Delimiter for suffixing obs names with their key |
-| `--merge` / `--uns-merge` | `drop` (default), `same`, `unique`, `first`, `only` |
-| `--fill-value` | Value for the cells of a dense matrix that an input lacks under an outer join: NaN by default, as anndata pads them; `0` gives the old fill. An integer matrix that cannot hold it becomes float64 |
-| `--chunk`, `-C` | Row chunk size while streaming (at least 1) |
-| `--zarr-format` | Zarr version to write; defaults to the inputs' when they agree, otherwise v3 |
-| `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
+| `--keep-old NAME` | Retain old names as this column; by default use the old index name, or `index` for an unnamed index |
+| `--drop-old` | Discard old names; conflicts with `--keep-old` |
+| `--make-unique` | Suffix duplicate new names with `-1`, `-2`, … as anndata does, skipping names already present |
+| `--chunk`, `-C` | Labels read per block (default 4,096, at least 1), raised to whole chunks of the column where those fit the text budget |
+| `--no-space-check` | Skip the free-space estimate: the output's copy and the new names |
 
-Inputs are matched by var name, so each input's var names must be unique.
-Repeated names are refused before anything is written, and the error names
-them; make them unique first (anndata's `var_names_make_unique()`).
-`anndata.concat` refuses them too. Inputs that have variables but share none
-are refused under `--join inner`; inputs with no variables at all
-concatenate to n_obs × 0.
+The promoted column disappears from the data columns, and retained old names
+are the first column. Missing new labels are refused. Duplicate labels require
+`--make-unique`; an empty string is a valid label. Name clashes and a column
+that is already the index are refused before copying. On a Zarr output that
+includes names alike to one another, or to `_index`, in another case or
+Unicode composition, which macOS and Windows store as one file: the old
+index of the frame or of an aligned frame among them. Numbers become the
+names anndata gives them (`Index.astype(str)`): a float32 or float16 is
+widened to a float first, so a float32 0.1 is named `0.10000000149011612`.
+Duplicate checks and name suffixes use bounded scratch on disk.
 
-var is in the order `anndata.concat` gives it. Under `--join inner` that is
-the first input's order. Under `--join outer` it is the inputs' own order
-when every input has the same variables in the same order, and the union
-sorted otherwise; an input with no variables has no say.
-
-obs columns keep their dtypes: categoricals union their category sets
-(numeric categories stay numeric, and anndata 0.7's categoricals are read by
-label), and nullable columns keep their masks. Under `--join outer` a column
-missing from one input is padded rather than dropped. Merged categories are
-ordered as anndata orders them: the first input's order, if its categories
-already include every input's; otherwise the union in natural order (`t2`
-before `t10`, numbers by value). An ordered categorical stays ordered only
-if every input has the same categories in the same order; otherwise it is
-written unordered, with a warning, as anndata keeps no order either.
-Missing values stay missing:
-
-- Text with missing values (from a categorical, a nullable column, or an
-  input without the column) is written as a categorical whose missing rows
-  have code -1, as anndata writes it, which every anndata release reads. If
-  an input already used a `nullable-string-array`, the output does too, with
-  the inputs' `na-value`: pandas' `str` (NaN for a missing value) stays
-  `str`, and `str` meeting `string` (pd.NA) gives `string`, as pandas
-  gives it.
-- Integers padded for an input without the column become float with NaN, as
-  pandas pads them; booleans become `nullable-boolean`.
-- A column plain in one input and nullable in another is nullable in the
-  output (int64 with Int64 is Int64, bool with boolean is boolean), and a
-  nullable integer with a nullable boolean promotes to a nullable integer.
-  A float column stays float, with NaN where a value is missing, since
-  there is no nullable float.
-- A column that is text in one input and numbers in another is written as
-  text if the numbers are nullable, and dropped with a warning if they are
-  plain.
-
-obsm entries present in every input are stacked: arrays as they are, sparse
-matrices as X is, and dataframes (a SCope import's `RegulonsAUC`) as obs is,
-their columns following `--join`. Like X, an entry must be stored the same
-way in every input (CSR, CSC or dense); concat refuses a mix before writing,
-and `adata recast` can convert one to match. var's columns, varm (a SCope
-import's `Regulons`, pycisTopic's `topic_region`) and varp follow `--merge`,
-compared on the output's genes. `same` and `unique` compare var's columns
-as anndata does, by dtype as well as values: float32 never equals float64,
-nor a categorical plain text. Plain text counts as text whatever the
-backend, where anndata reads it from Zarr as `object`, which equals no other
-kind of text column there. Under an outer join, an input lacking some
-of those genes still has its var columns, missing for the genes it lacks,
-as anndata reindexes them, so `first` keeps the first input's column: a
-categorical's code is -1 there, a nullable column's mask is set, and a float
-column holds NaN; an integer column becomes float64 with NaN, a boolean one
-`nullable-boolean` and plain text a categorical, as pandas pads them and
-anndata writes them. varm and varp entries are not padded yet: an input
-lacking some of the genes counts as not having the entry. Sparse varp entries are compared
-by value, whatever their format (CSR or CSC) and dtype, and stored zeros
-count as absent, as in anndata; a sparse entry never equals a dense one,
-where anndata's answer depends on which input comes first. Without
-`--merge`, varm and varp are dropped with a note.
-
-`obsp` and `raw` are **not** carried over — a value between two cells has no
-meaning when they come from different inputs. anndata's own
-`concat_on_disk` refuses these too.
-
-Dense matrices and obsm arrays keep the first input's chunking and
-compression, as sparse ones do.
-
-Under `--join outer`, the cells of a dense X or layer that an input has no
-value for, the genes it lacks, are NaN, as `anndata.concat` pads them: a
-gene an input never measured is missing, not measured at zero. Before
-0.17.12 they were 0; `--fill-value 0` gives that fill again. Sparse matrices
-leave those cells out, so they read as zeros, as in anndata. A dense integer
-matrix stays integer when no cell is filled, as under `--join inner`; when
-cells are filled with a value it cannot hold, NaN by default or 0.5, it
-becomes float64, as anndata's does. A float matrix keeps its dtype when
-cells are filled (float32 stays float32), where anndata's becomes float64,
-and so does an integer matrix that holds the fill, as int32 holds
-`--fill-value 0`, where anndata's becomes int64.
-
-concat opens its inputs as it needs them, at most 64 at once (or a quarter
-of the process's file descriptor limit, `ulimit -n`, if that is fewer), so
-it takes any number of inputs. CSC matrices are read once each, a block of entries at a
-time, and their columns put together through a scratch file beside the
-output, of about 16 bytes plus the value per stored entry of the largest
-one. The free-space check counts it, for a Zarr output too.
-
-### Merge strategies
-
-| Strategy | Keeps a value when |
-|---|---|
-| *(unset)* | never — the element is dropped |
-| `same` | every input has it and they all agree |
-| `unique` | exactly one distinct value among the inputs that have it |
-| `first` | always; takes the earliest input that has it |
-| `only` | exactly one input has it at all |
-
-As in anndata, `--uns-merge` merges nested mappings key by key under every
-strategy, and drops a mapping that ends up with nothing in it. Text is
-compared by value, so the same string matches across an h5ad and a Zarr
-input.
+Changing `obs`, `var` or `raw/var` also changes the indexes of dataframe
+entries in `obsm`, `varm` or `raw/varm`. Independent dataframes under `uns`
+can be edited too. An aligned dataframe can be edited directly only when
+its new names still equal its owning axis. MuData stores are not yet supported.
+Matrices keep their positional order; names embedded elsewhere in `uns`
+are not rewritten. A suitable string column needs only a metadata change
+after the staged copy; other column encodings are converted to UTF-8.
 
 ## `create`
 

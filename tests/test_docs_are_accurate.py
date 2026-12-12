@@ -140,7 +140,7 @@ def _command_path(tokens: List[str]) -> List[str]:
 _GROUPS = {"export", "import"}
 _TOP_LEVEL = {
     "view", "info", "ls", "subset", "split", "concat", "convert", "recast",
-    "create", "export", "import",
+    "create", "export", "import", "set-index",
 }
 _SUBCOMMANDS = {
     "export": {"dataframe", "array", "sparse", "dict", "image"},

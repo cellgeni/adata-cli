@@ -33,19 +33,20 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
-### 0.18 bounded keys (#169 and set-index)
+### 0.18 set-index
 
-Work is isolated on `codex/0.18-keys`. Keys are sorted in byte-bounded runs,
-with their boundaries on disk and fixed fan-in merges. Source/table row
-mappings and name uniqueness remain on disk too. Composite identifiers use
-length-prefixed UTF-8 fields; missing source keys remain distinct from empty
-strings. Repeated source keys support many-to-one matching, while duplicate
-table keys are refused even if unused.
+Work is isolated on `codex/0.18-set-index`, combining the sample frame
+transforms and bounded keys. The command retains original names by default,
+refuses missing/duplicate labels before copying, and updates aligned
+dataframe indexes with their axis. A plain string column is promoted by
+metadata alone after the staged copy. MuData waits for explicit map support.
 
-- [x] Implement sorting, membership, uniqueness and source-ordered mappings.
-- [x] 34 key tests passed, including pandas/anndata oracles, failure
-  cleanup and memory/file-count guards; 576 docs checks passed.
-- [ ] Integrate audited CSV readers after B9; inner joins follow B11.
+- [x] Implement staged planning, name promotion and aligned index updates.
+- [x] Full unit run: 5,138 passed, 9 skipped, 96.45% coverage on Python
+  3.12.13; all 261 combined cost guards passed. After the final Zarr-copy
+  alias preflight, all 166 set-index feature checks passed.
+- [x] Integrate B9 and the common frame reader's row/chunk preflight,
+  preserving set-index's explicit row limit and missing-label validation.
 
 ### 0.18 sample identity (#168)
 
@@ -66,6 +67,20 @@ without another matrix copy.
 - [x] Integrate merged B9 readers. Name blocks check the underlying values
   or categorical labels before reading, including physical chunk limits and
   fixed-width nullable values; the output allowance includes decoded text.
+
+### 0.18 bounded keys (#169 and set-index)
+
+Work is isolated on `codex/0.18-keys`. Keys are sorted in byte-bounded runs,
+with their boundaries on disk and fixed fan-in merges. Source/table row
+mappings and name uniqueness remain on disk too. Composite identifiers use
+length-prefixed UTF-8 fields; missing source keys remain distinct from empty
+strings. Repeated source keys support many-to-one matching, while duplicate
+table keys are refused even if unused.
+
+- [x] Implement sorting, membership, uniqueness and source-ordered mappings.
+- [x] 34 key tests passed, including pandas/anndata oracles, failure
+  cleanup and memory/file-count guards; 576 docs checks passed.
+- [ ] Integrate audited CSV readers after B9; inner joins follow B11.
 
 ### 0.18 worker foundation
 

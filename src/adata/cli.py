@@ -25,6 +25,7 @@ from adata.commands import (
     list_store,
     show_info,
     subset_h5ad,
+    set_frame_index,
     export_mtx,
     export_npy,
     export_json,
@@ -40,7 +41,7 @@ from adata.util import workers
 # `pyadata-cli\[spatial]` showed their backslash there.
 app = typer.Typer(
     help="Streaming CLI for huge AnnData .h5ad and .zarr stores "
-    "(view, ls, create, subset, split, concat, convert, recast, export, import).",
+    "(view, ls, create, subset, split, concat, convert, recast, set-index, export, import).",
     rich_markup_mode="rich",
 )
 
@@ -1309,6 +1310,42 @@ def recast(
             zarr_format=zarr_format,
             space_check=not no_space_check,
         )
+    except Exception as e:
+        raise _fail(e)
+
+
+# ============================================================================
+# SET-INDEX command
+# ============================================================================
+@app.command("set-index")
+def set_index(
+    file: Path = typer.Argument(..., exists=True, readable=True, help="Path to the .h5ad/.zarr store"),
+    frame: str = typer.Argument(..., help="Dataframe path, such as obs, var or uns/table"),
+    column: str = typer.Argument(..., help="Existing column to use as the new index"),
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Output store path"),
+    inplace: bool = typer.Option(False, "--inplace", help="Replace the source after a successful staged write"),
+    keep_old: Optional[str] = typer.Option(None, "--keep-old", help="Column for old names (default: old index name, or index)"),
+    drop_old: bool = typer.Option(False, "--drop-old", help="Discard the old index instead of retaining it"),
+    make_unique: bool = typer.Option(False, "--make-unique", help="Add -1, -2, … to duplicate new names, as anndata does"),
+    chunk: int = _chunk_option(4096, "Labels read per block, raised to whole chunks where they fit the text budget"),
+    no_space_check: bool = _space_check_option(),
+) -> None:
+    """Promote a column to the dataframe index, retaining the original names.
+
+    Missing names are refused; duplicate names require --make-unique.
+    Axis changes also update dataframe indexes in obsm, varm or raw/varm.
+    Matrices remain in their original row and column order. MuData stores
+    are not yet supported. Even --inplace writes a complete staged copy.
+
+    Examples:
+        adata set-index data.h5ad var gene_symbols -o named.h5ad
+        adata set-index data.h5ad obs barcode --inplace --keep-old original
+        adata set-index data.h5ad var gene_symbols -o named.h5ad --make-unique --drop-old
+    """
+    try:
+        set_frame_index(file, frame, column, output, console, inplace=inplace,
+                        keep_old=keep_old, drop_old=drop_old, make_unique=make_unique,
+                        chunk=chunk, space_check=not no_space_check)
     except Exception as e:
         raise _fail(e)
 
