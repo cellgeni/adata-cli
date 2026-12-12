@@ -60,11 +60,23 @@ def _missing(values: np.ndarray) -> np.ndarray:
     return np.zeros(values.shape, dtype=bool)
 
 
-def _strings(obj: Any, frame: Any, lo: int, hi: int, *, present: bool = False) -> List[str]:
+def _index_labels(values: np.ndarray) -> List[str]:
+    """Labels as text the way a pandas index makes them (`Index.astype(str)`),
+    which is what anndata's names hold once a column becomes them: a number
+    as the Python value it reads as. A float32 or float16 is widened to a
+    float first, as an index holds it: 0.1 becomes 0.10000000149011612,
+    where `_format_values` writes a column's 0.1 at its own precision."""
+    arr = np.asarray(values)
+    if arr.dtype.kind in ("O", "S", "U", "T"):
+        return _format_values(arr)
+    return [str(v) for v in arr.reshape(-1).tolist()]
+
+
+def _strings(obj: Any, frame: Any, lo: int, hi: int, *, as_index: bool = False) -> List[str]:
     categorical = (
         is_group(obj) and (spec.encoding_type(obj) == spec.CATEGORICAL or "codes" in obj)
     ) or (is_dataset(obj) and "categories" in obj.attrs)
-    if not categorical and not present:
+    if not categorical and not as_index:
         return read_str_chunk(obj, lo, hi, parent_group=frame)
     if not categorical:
         values = np.asarray((obj["values"] if is_group(obj) else obj)[lo:hi])
@@ -74,21 +86,21 @@ def _strings(obj: Any, frame: Any, lo: int, hi: int, *, present: bool = False) -
         if np.any(missing):
             row = lo + int(np.flatnonzero(missing)[0])
             raise ValueError(f"New index has a missing label at row {row + 1:,}.")
-        return _format_values(values)
+        return _index_labels(values)
     # An index can have as many categories as rows. Gather only the labels
     # this block uses instead of caching the entire dictionary.
     codes = np.asarray((obj["codes"] if is_group(obj) else obj)[lo:hi], dtype=np.int64)
     labels = categories_dataset(obj, frame)
-    if present and np.any((codes < 0) | (codes >= labels.shape[0])):
+    if as_index and np.any((codes < 0) | (codes >= labels.shape[0])):
         row = lo + int(np.flatnonzero((codes < 0) | (codes >= labels.shape[0]))[0])
         raise ValueError(f"New index has a missing or invalid categorical label at row {row + 1:,}.")
     valid = np.unique(codes[(codes >= 0) & (codes < labels.shape[0])])
     values = np.asarray(labels[valid]) if valid.size else np.asarray([], dtype=str)
-    if present and np.any(_missing(values)):
+    if as_index and np.any(_missing(values)):
         missing = np.isin(codes, valid[_missing(values)])
         row = lo + int(np.flatnonzero(missing)[0])
         raise ValueError(f"New index has a missing label at row {row + 1:,}.")
-    found = dict(zip(valid.tolist(), _format_values(values)))
+    found = dict(zip(valid.tolist(), (_index_labels if as_index else _format_values)(values)))
     return [found.get(int(code), "") for code in codes]
 
 
@@ -126,7 +138,7 @@ def _name_rows(obj: Any, frame: Any, suffix: str, rows: int) -> int:
 
 def name_blocks(
     obj: Any, frame: Any, *, suffix: str = "", rows: Optional[int] = None,
-    present: bool = False,
+    as_index: bool = False,
 ) -> Iterator[np.ndarray]:
     """Names in bounded row blocks, with fixed-width and output byte caps.
 
@@ -135,11 +147,15 @@ def name_blocks(
     block. A variable-length value has no readable length until decoded.
     An oversized returned block is refused rather than buffered by
     RowWriter.
+
+    `as_index` reads a column that is to become an index: a missing label
+    is refused, and labels are made text as a pandas index makes them
+    (`_index_labels`).
     """
     step = _name_rows(obj, frame, suffix, TEXT_ROWS if rows is None else rows)
     step = _aligned(step, int((getattr(_rows_array(obj), "chunks", None) or (1,))[0]))
     for lo in range(0, element_len(obj), step):
-        values = _strings(obj, frame, lo, lo + step, present=present)
+        values = _strings(obj, frame, lo, lo + step, as_index=as_index)
         if sum(64 + 4 * (len(value) + len(suffix)) for value in values) > TEXT_BYTES:
             raise ValueError(f"Index {getattr(obj, 'name', '?')} has a text block exceeding {TEXT_BYTES:,} bytes.")
         yield np.asarray([value + suffix for value in values], dtype=object)
@@ -194,6 +210,52 @@ def _widest(ds: Any, frame: Any, suffix: str) -> int:
         else:
             longest = max(longest, max((len(v) for v in raw if v is not None), default=0))
     return 64 + 4 * (longest + extra)
+
+
+#: The most characters a number's label holds, by dtype kind: a bool's
+#: "False", a 64-bit integer's 20 digits with its sign, a float's repr
+#: ("-1.7976931348623157e+308"), and a complex's two of those.
+NUMBER_CHARS = {"b": 5, "i": 20, "u": 20, "f": 24, "c": 52}
+
+
+def label_cost(obj: Any, frame: Any, rows: int = TEXT_ROWS) -> int:
+    """What the widest label of `obj`, a column, costs held as text, in
+    `name_blocks`' terms (64 bytes and 4 a character). Fixed-width text is reckoned by its width and a number's
+    text is no longer than `NUMBER_CHARS`, unread. Variable-length text, a
+    categorical's by its labels, is measured without making a str of each
+    value, in blocks of `rows` raised to whole chunks as `name_blocks`
+    reads them."""
+    data = _rows_array(obj)
+    if (is_group(obj) and "codes" in obj) or (is_dataset(obj) and "categories" in obj.attrs):
+        data = categories_dataset(obj, frame)
+    kind = np.dtype(data.dtype).kind
+    if kind in "SU":
+        return _widest(data, frame, "")
+    if kind not in "OT":
+        return 64 + 4 * NUMBER_CHARS.get(kind, 64)
+    unit = int((getattr(data, "chunks", None) or (1,))[0])
+    step = _aligned(_name_rows(data, frame, "", max(rows, unit)), unit)
+    longest = 0
+    for lo in range(0, element_len(data), step):
+        raw = np.asarray(data[lo : lo + step]).reshape(-1)
+        if raw.size == 0:
+            continue
+        if raw.dtype.kind == "T":
+            longest = max(longest, int(np.strings.str_len(raw).max()))
+        else:
+            longest = max(longest, max((len(v) for v in raw if v is not None), default=0))
+    return 64 + 4 * longest
+
+
+def label_rows(obj: Any, rows: int, cost: int) -> int:
+    """Rows of `obj` to read a block at a time: `rows`, raised to one whole
+    chunk of the array read where that chunk's labels fit `TEXT_BYTES` at
+    `cost` each, and never more than fit. Blocks of whole chunks decode
+    each chunk once: anndata's Zarr text comes in chunks of 62,500 rows,
+    which blocks of 4,096 decoded 15 times over."""
+    most = max(1, TEXT_BYTES // max(1, cost))
+    unit = int((getattr(_rows_array(obj), "chunks", None) or (1,))[0])
+    return _aligned(max(1, min(max(rows, unit), most)), unit)
 
 
 def _set_aside(parent: Any, name: str) -> str:

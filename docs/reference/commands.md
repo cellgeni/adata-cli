@@ -163,252 +163,6 @@ A selection that keeps no rows is refused, whether a query or a name list
 that matches nothing (barcodes without the `-1` the index carries, say).
 Nothing is written, and `--inplace` leaves the source as it was.
 
-## `convert`
-
-`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
-See [Worker threads](#worker-threads) for CPU and memory limits.
-
-Change a store's format. The output's extension picks the format; `--to`
-names it when the extension does not say, and `--from` names the input's
-when it cannot be detected from its content.
-
-```bash
-adata convert data.h5ad -o data.zarr
-adata convert data.zarr -o data.h5ad --compression gzip
-adata convert old.zarr -o new.zarr --zarr-format 3
-adata convert data.h5ad -o data.zarr --overwrite
-adata convert filtered_feature_bc_matrix.h5 -o counts.h5ad
-adata convert counts.h5ad -o for_cellbender.h5 --layer counts
-adata convert Solo.out/Gene/filtered -o counts.h5ad
-adata convert counts.h5ad -o counts_mtx --to 10x-mtx
-adata convert spaceranger_run/outs -o section.h5ad
-adata convert visium_hd_run/outs -o bins.h5ad --bin-size 8
-adata convert visium_hd_run/outs -o cells.h5ad --cells
-adata convert xenium_bundle -o cells.h5ad
-adata convert splitpipe_out -o parse.h5ad
-adata convert velocyto.loom -o velocyto.h5ad
-adata convert counts.h5ad -o counts.loom
-adata convert GSE123_counts.txt.gz -o counts.h5ad --transpose
-adata convert matrix.hdf5 -o matrix.h5ad --dataset-key data/counts
-adata convert cistopic_obj.pkl -o atac.h5ad
-adata convert multiome.h5mu -o multiome.h5ad
-adata convert multiome.h5ad -o multiome.h5mu
-```
-
-| Flag | Meaning |
-|---|---|
-| `--output`, `-o` | Output path (required) |
-| `--from` | Input format, if it cannot be detected |
-| `--to` | Output format, if the extension does not say: one the Write column below allows |
-| `--zarr-format` | Zarr version to write; defaults to the source's, else 3 |
-| `--compression` | `none`, `gzip` or `lzf` for h5ad; `none`, `gzip`, `zstd` or `blosc` for Zarr; `gzip` (default) or `none` for an MTX folder |
-| `--key` | Sample name for `--index-unique` and `--label` |
-| `--dataset-key` | Plain HDF5 input: the 2-D dataset that becomes X |
-| `--index-unique` | Append this delimiter and `--key` to obs names; an empty delimiter is allowed |
-| `--label` | Add an unordered categorical obs column holding `--key` |
-| `--keep-obs-names` | Preserve the original index as this obs column; may be used alone |
-| `--overwrite` | Replace an existing output |
-| `--force` | Convert despite a lossy, inflating or placeholder result |
-| `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
-
-| Format | Extension | Read | Write |
-|---|---|---|---|
-| `h5ad` | `.h5ad` | yes | yes |
-| `zarr` | `.zarr` (v2 or v3) | yes | yes |
-| [`10x-h5`](formats/10x-h5.md) | `.h5` | Cell Ranger 2 and 3+; the matrix alone of Space Ranger and Xenium | Cell Ranger 3+ layout |
-| [`visium`](formats/visium.md) | a folder | Space Ranger `outs/`: counts, spot or bin positions or segmented cells, images, Space Ranger's clusters, UMAP and PCA (standard Visium; Visium HD bins with `pyadata-cli[spatial]`; Space Ranger 4's cells with `--cells`) | no |
-| [`xenium`](formats/xenium.md) | a folder | a Xenium bundle: counts, cells and centroids, Xenium's analysis | no |
-| [`cellbender`](formats/cellbender.md) | `.h5` | CellBender `remove-background` 0.2 and later | no |
-| [`10x-mtx`](formats/10x-mtx.md) | a folder (`--to 10x-mtx`) | Cell Ranger 2 and 3+, STARsolo (velocyto too) | Cell Ranger 3+ layout, gzipped |
-| [`parse`](formats/parse.md) | a folder | Parse Biosciences split-pipe: a run, a sample or a `DGE_*` folder | no |
-| [`loom`](formats/loom.md) | `.loom` | loompy, velocyto, kallisto\|bustools, SCope (pySCENIC, SCENIC+, pycistopic); spec 2 and 3 | spec 3.0.0, as loompy 3 writes it; a SCope loom with `--scope` |
-| [`text`](formats/text.md) | `.csv`, `.tsv`, `.tab`, `.txt`, `.data`, each also `.gz` | a dense matrix, as anndata's `read_csv` and `read_text` read it | no |
-| [`hdf5`](formats/hdf5.md) | `.hdf5`, `.he5`, `.hdf`; a plain `.h5` with `--from hdf5` | one 2-D dataset, as anndata's `read_hdf` reads it | no |
-| [`cistopic`](formats/cistopic.md) | `.pkl`, `.pickle`, gzipped too | a pycisTopic `CistopicObject` or `CistopicImputedFeatures`, without pycisTopic (needs `pyadata-cli[pickle]`) | no |
-| [`mudata`](formats/mudata.md) | `.h5mu`; a MuData Zarr store is read by its content | each modality (or the one `--mod` names), with the global parts on its cells | `.h5mu`, var split by feature type |
-
-Formats other than h5ad and Zarr convert to and from AnnData only: to turn a
-10x file into another format, convert it to `.h5ad` first. Each format's
-page gives what maps to what, its own flags, and how it streams.
-
-Between h5ad and Zarr every element is copied as it is, streamed, so the
-store's size is not a limit. Chunking carries over, and so does compression
-where the target can express it: Zarr codecs travel between stores of the same
-Zarr version, a compressed Zarr array becomes gzip in an h5ad, and an h5ad
-written to Zarr gets zarr-python's default codec. `--compression` replaces all
-of that with one choice. Elements are not re-encoded, so a store written by
-anndata 0.7 keeps its legacy layout.
-
-Give every sample its final cell names before analysis or pooling:
-
-```bash
-adata convert filtered_feature_bc_matrix.h5 -o s1.h5ad --key s1 --index-unique _ --label sample --keep-obs-names barcode
-adata convert received.h5ad -o named.h5ad --key s1 --index-unique _ --label sample
-```
-
-These options apply to every AnnData output, including same-format copies
-and conversions producing several outputs. `--index-unique` and `--label`
-require `--key`; a sample key without either operation is refused. Plain
-HDF5 inputs use `--dataset-key` to select the matrix. For compatibility until
-1.0.0, a plain HDF5 conversion with `--key` but no `--dataset-key`,
-`--index-unique` or `--label` treats that key as the dataset, with a warning.
-To name a sample from HDF5, pass both `--dataset-key counts` and `--key s1`.
-Parse's `--sample` continues to select a sample folder. No sample name is
-inferred from a path.
-
-The resulting names are the original name, delimiter and sample key joined
-in that order. Distinct sample keys separate samples; repeated barcodes
-within one sample remain repeated. Existing columns and clashes between the
-new columns are refused before conversion, including names that would
-share a Zarr folder on a filesystem ignoring case. Original names are saved
-before renaming. Dataframe indexes in `obsm` change with obs; matrices and
-names embedded in arbitrary `uns` payloads are unchanged. The transform runs
-inside the conversion's staged transaction without another matrix copy.
-The index keeps its chunks and compression, and its encoding: a
-categorical's labels are suffixed and its codes kept, a nullable array keeps
-its mask, and only numbers or fixed-width text become variable-length text.
-`--compression` applies to the new names and the label's codes as to the
-rest of the output.
-
-Concatenating samples labelled this way gives the cells, names and values
-that `concat --keys ... --index-unique ... --label ...` gives the raw
-samples, with one difference: the label's categories come out in natural
-order (`s1`, `s2`, `s10`), as anndata unifies categoricals, where
-`concat --keys` keeps the order the keys were given in.
-
-The input and the options are checked before anything is written; what only
-the data can show, such as an index out of range, stops the copy. Every
-input, CellBender's `--raw` as much as the source, is checked for data held
-in another file (see [Data held outside the
-file](spec-h5ad.md#data-held-outside-the-file)) before anything opens it to
-tell its format, and none may be the output. A pycisTopic pickle is refused
-if it holds anything a pycisTopic object's pickle never does, or names a
-length its bytes do not hold (see
-[pycisTopic pickles](formats/cistopic.md#pickles-are-trusted-input)), or if
-a sample in its `path_to_fragments` holds `/` or is empty, which a store
-cannot hold as a key. A loom graph whose `a`, `b` and `w` are not 1-D
-arrays of numbers of one length is refused while the conversion is
-planned (see [loom](formats/loom.md)), and so is an MTX folder whose
-`barcodes.tsv` or `features.tsv` holds a quoted field that does not close
-on its line (see [MTX folders](formats/10x-mtx.md)). Either way
-the output is written beside its destination (`out.adata-tmp.zarr`) and
-moved into place only once complete, so a failed conversion leaves nothing
-behind. An existing output is
-refused unless `--overwrite` is given, and is replaced only once its
-successor is finished. `--overwrite` replaces a store, or a Matrix Market
-folder holding only its own files, never a folder holding anything else.
-
-To change a matrix's dtype, layout or density instead, use
-[`recast`](#recast).
-
-## `set-index`
-
-Promote an existing column to a dataframe's index. Supply an output with
-`--output` / `-o`, or use `--inplace` to replace the source after writing a
-complete staged copy.
-
-```bash
-adata set-index data.h5ad var gene_symbols -o named.h5ad
-adata set-index data.h5ad obs barcode --inplace --keep-old original
-adata set-index data.h5ad var gene_symbols -o named.h5ad --make-unique --drop-old
-```
-
-| Option | Meaning |
-|---|---|
-| `--keep-old NAME` | Retain old names as this column; by default use the old index name, or `index` for an unnamed index |
-| `--drop-old` | Discard old names; conflicts with `--keep-old` |
-| `--make-unique` | Suffix duplicate new names with `-1`, `-2`, … as anndata does, skipping names already present |
-| `--chunk`, `-C` | Maximum labels read per block (default 4,096, at least 1), also capped by text bytes |
-| `--no-space-check` | Skip the output and scratch free-space estimate |
-
-The promoted column disappears from the data columns, and retained old names
-are the first column. Missing new labels are refused. Duplicate labels require
-`--make-unique`; an empty string is a valid label. Name clashes and a column
-that is already the index are refused before copying. Numeric labels keep
-their stored precision when converted to text. Duplicate checks and name
-suffixes use bounded scratch on disk.
-
-Changing `obs`, `var` or `raw/var` also changes the indexes of dataframe
-entries in `obsm`, `varm` or `raw/varm`. Independent dataframes under `uns`
-can be edited too. An aligned dataframe can be edited directly only when
-its new names still equal its owning axis. MuData stores are not yet supported.
-Matrices keep their positional order; names embedded elsewhere in `uns`
-are not rewritten. A suitable string column needs only a metadata change
-after the staged copy; other column encodings are converted to UTF-8.
-
-## `recast`
-
-`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
-See [Worker threads](#worker-threads) for CPU and memory limits.
-
-Change a matrix's dtype, layout or density. Counts held as float64 cost twice
-the disk and twice the read for no information; a tool that wants CSC cannot
-use a CSR store; and `concat` refuses inputs whose encodings disagree.
-
-```bash
-adata recast data.h5ad X -o out.h5ad --dtype float32
-adata recast data.h5ad X -o out.h5ad --layout csc
-adata recast data.h5ad X --inplace --dtype float32 --indices-dtype int32
-adata recast data.h5ad --all -o out.h5ad --dtype float32
-adata recast data.h5ad layers/counts -o out.h5ad --layout dense --force
-```
-
-| Flag | Meaning |
-|---|---|
-| `--output`, `-o` | Output path. Required unless `--inplace` |
-| `--inplace` | Replace the source; the new store is written beside it first |
-| `--all` | Recast `X`, every layer and `raw/X` |
-| `--dtype` | New dtype for the values, e.g. `float32` |
-| `--indices-dtype` | New dtype for sparse indices: `int32` or `int64` |
-| `--layout` | `csr`, `csc`, `dense` or `sparse` |
-| `--force` | Recast despite a lossy cast or a large size increase |
-| `--in-memory` | Transpose in memory rather than streaming |
-| `--chunk`, `-C` | Row chunk size for dense matrices (at least 1) |
-| `--zarr-format` | Zarr version to write; defaults to the source's |
-| `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
-
-Two things are refused before anything is written. A cast that would not
-round-trip -- checked by casting every value and casting it back, not by
-comparing dtypes -- and a densification that would inflate the store beyond
-four times its size. `--force` overrides either, and the message says how
-many values would change or how large the result would be. A dense matrix made
-sparse by a cast that loses values drops the entries the cast turns to zero,
-as scipy would, rather than storing them as explicit zeros; a sparse matrix
-keeps the entries it has, as scipy's `astype` does.
-
-A sparse matrix of **float16 is refused**, whatever `--force` says: scipy has
-no float16 sparse matrix, so neither anndata nor scanpy could read the result.
-Use `--dtype float32`, or `--layout dense`.
-
-The index dtype is **preserved** unless `--indices-dtype` asks otherwise, so
-narrowing the values does not silently widen the indices and leave the file
-bigger than it started. `indices` and `indptr` keep their own widths, which
-can differ: a narrow matrix with more than 2^31 nonzeros needs int64 offsets
-over int32 coordinates, and both are range-checked before writing. The check
-always runs: `--force` does not waive it, since an offset that overflows is a
-corrupt matrix, not a lossy value. A dense matrix made sparse has its
-coordinates checked before writing and its nonzero count as it is counted.
-
-`--chunk` counts rows of a dense matrix, in every layout: densifying a CSC
-matrix or writing a dense one as CSC goes through a CSR in scratch, so no block
-spans every row. Sparse matrices are read about a million entries at a time.
-The free-space check counts that scratch. A dense matrix written as CSC does
-not store its nonzero count, so before writing any scratch it counts them, in
-a read of the matrix that only the check pays for (`--no-space-check` skips
-both), and checks again before its transpose.
-
-The output path may not name the input; use `--inplace`. Either way the new
-store is written beside its destination and moved into place only once the
-conversion has finished, so a failure leaves the original untouched.
-
-Transposing streams by default and works on matrices too large to load, at
-the cost of two extra passes over the nonzeros. `--in-memory` is faster when
-the matrix fits.
-
-Until 0.7.0 this command was called `convert`. Until 1.0.0, `convert` given
-any of `--dtype`, `--indices-dtype`, `--layout`, `--all` or `--inplace` still
-runs `recast`, with a warning.
-
 ## `split`
 
 `--threads N` selects compute workers; `ADATA_THREADS` sets the default.
@@ -595,6 +349,256 @@ As in anndata, `--uns-merge` merges nested mappings key by key under every
 strategy, and drops a mapping that ends up with nothing in it. Text is
 compared by value, so the same string matches across an h5ad and a Zarr
 input.
+
+## `convert`
+
+`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
+See [Worker threads](#worker-threads) for CPU and memory limits.
+
+Change a store's format. The output's extension picks the format; `--to`
+names it when the extension does not say, and `--from` names the input's
+when it cannot be detected from its content.
+
+```bash
+adata convert data.h5ad -o data.zarr
+adata convert data.zarr -o data.h5ad --compression gzip
+adata convert old.zarr -o new.zarr --zarr-format 3
+adata convert data.h5ad -o data.zarr --overwrite
+adata convert filtered_feature_bc_matrix.h5 -o counts.h5ad
+adata convert counts.h5ad -o for_cellbender.h5 --layer counts
+adata convert Solo.out/Gene/filtered -o counts.h5ad
+adata convert counts.h5ad -o counts_mtx --to 10x-mtx
+adata convert spaceranger_run/outs -o section.h5ad
+adata convert visium_hd_run/outs -o bins.h5ad --bin-size 8
+adata convert visium_hd_run/outs -o cells.h5ad --cells
+adata convert xenium_bundle -o cells.h5ad
+adata convert splitpipe_out -o parse.h5ad
+adata convert velocyto.loom -o velocyto.h5ad
+adata convert counts.h5ad -o counts.loom
+adata convert GSE123_counts.txt.gz -o counts.h5ad --transpose
+adata convert matrix.hdf5 -o matrix.h5ad --dataset-key data/counts
+adata convert cistopic_obj.pkl -o atac.h5ad
+adata convert multiome.h5mu -o multiome.h5ad
+adata convert multiome.h5ad -o multiome.h5mu
+```
+
+| Flag | Meaning |
+|---|---|
+| `--output`, `-o` | Output path (required) |
+| `--from` | Input format, if it cannot be detected |
+| `--to` | Output format, if the extension does not say: one the Write column below allows |
+| `--zarr-format` | Zarr version to write; defaults to the source's, else 3 |
+| `--compression` | `none`, `gzip` or `lzf` for h5ad; `none`, `gzip`, `zstd` or `blosc` for Zarr; `gzip` (default) or `none` for an MTX folder |
+| `--key` | Sample name for `--index-unique` and `--label` |
+| `--dataset-key` | Plain HDF5 input: the 2-D dataset that becomes X |
+| `--index-unique` | Append this delimiter and `--key` to obs names; an empty delimiter is allowed |
+| `--label` | Add an unordered categorical obs column holding `--key` |
+| `--keep-obs-names` | Preserve the original index as this obs column; may be used alone |
+| `--overwrite` | Replace an existing output |
+| `--force` | Convert despite a lossy, inflating or placeholder result |
+| `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
+
+| Format | Extension | Read | Write |
+|---|---|---|---|
+| `h5ad` | `.h5ad` | yes | yes |
+| `zarr` | `.zarr` (v2 or v3) | yes | yes |
+| [`10x-h5`](formats/10x-h5.md) | `.h5` | Cell Ranger 2 and 3+; the matrix alone of Space Ranger and Xenium | Cell Ranger 3+ layout |
+| [`visium`](formats/visium.md) | a folder | Space Ranger `outs/`: counts, spot or bin positions or segmented cells, images, Space Ranger's clusters, UMAP and PCA (standard Visium; Visium HD bins with `pyadata-cli[spatial]`; Space Ranger 4's cells with `--cells`) | no |
+| [`xenium`](formats/xenium.md) | a folder | a Xenium bundle: counts, cells and centroids, Xenium's analysis | no |
+| [`cellbender`](formats/cellbender.md) | `.h5` | CellBender `remove-background` 0.2 and later | no |
+| [`10x-mtx`](formats/10x-mtx.md) | a folder (`--to 10x-mtx`) | Cell Ranger 2 and 3+, STARsolo (velocyto too) | Cell Ranger 3+ layout, gzipped |
+| [`parse`](formats/parse.md) | a folder | Parse Biosciences split-pipe: a run, a sample or a `DGE_*` folder | no |
+| [`loom`](formats/loom.md) | `.loom` | loompy, velocyto, kallisto\|bustools, SCope (pySCENIC, SCENIC+, pycistopic); spec 2 and 3 | spec 3.0.0, as loompy 3 writes it; a SCope loom with `--scope` |
+| [`text`](formats/text.md) | `.csv`, `.tsv`, `.tab`, `.txt`, `.data`, each also `.gz` | a dense matrix, as anndata's `read_csv` and `read_text` read it | no |
+| [`hdf5`](formats/hdf5.md) | `.hdf5`, `.he5`, `.hdf`; a plain `.h5` with `--from hdf5` | one 2-D dataset, as anndata's `read_hdf` reads it | no |
+| [`cistopic`](formats/cistopic.md) | `.pkl`, `.pickle`, gzipped too | a pycisTopic `CistopicObject` or `CistopicImputedFeatures`, without pycisTopic (needs `pyadata-cli[pickle]`) | no |
+| [`mudata`](formats/mudata.md) | `.h5mu`; a MuData Zarr store is read by its content | each modality (or the one `--mod` names), with the global parts on its cells | `.h5mu`, var split by feature type |
+
+Formats other than h5ad and Zarr convert to and from AnnData only: to turn a
+10x file into another format, convert it to `.h5ad` first. Each format's
+page gives what maps to what, its own flags, and how it streams.
+
+Between h5ad and Zarr every element is copied as it is, streamed, so the
+store's size is not a limit. Chunking carries over, and so does compression
+where the target can express it: Zarr codecs travel between stores of the same
+Zarr version, a compressed Zarr array becomes gzip in an h5ad, and an h5ad
+written to Zarr gets zarr-python's default codec. `--compression` replaces all
+of that with one choice. Elements are not re-encoded, so a store written by
+anndata 0.7 keeps its legacy layout.
+
+Give every sample its final cell names before analysis or pooling:
+
+```bash
+adata convert filtered_feature_bc_matrix.h5 -o s1.h5ad --key s1 --index-unique _ --label sample --keep-obs-names barcode
+adata convert received.h5ad -o named.h5ad --key s1 --index-unique _ --label sample
+```
+
+These options apply to every AnnData output, including same-format copies
+and conversions producing several outputs. `--index-unique` and `--label`
+require `--key`; a sample key without either operation is refused. Plain
+HDF5 inputs use `--dataset-key` to select the matrix. For compatibility until
+1.0.0, a plain HDF5 conversion with `--key` but no `--dataset-key`,
+`--index-unique` or `--label` treats that key as the dataset, with a warning.
+To name a sample from HDF5, pass both `--dataset-key counts` and `--key s1`.
+Parse's `--sample` continues to select a sample folder. No sample name is
+inferred from a path.
+
+The resulting names are the original name, delimiter and sample key joined
+in that order. Distinct sample keys separate samples; repeated barcodes
+within one sample remain repeated. Existing columns and clashes between the
+new columns are refused before conversion, including names that would
+share a Zarr folder on a filesystem ignoring case. Original names are saved
+before renaming. Dataframe indexes in `obsm` change with obs; matrices and
+names embedded in arbitrary `uns` payloads are unchanged. The transform runs
+inside the conversion's staged transaction without another matrix copy.
+The index keeps its chunks and compression, and its encoding: a
+categorical's labels are suffixed and its codes kept, a nullable array keeps
+its mask, and only numbers or fixed-width text become variable-length text.
+`--compression` applies to the new names and the label's codes as to the
+rest of the output.
+
+Concatenating samples labelled this way gives the cells, names and values
+that `concat --keys ... --index-unique ... --label ...` gives the raw
+samples, with one difference: the label's categories come out in natural
+order (`s1`, `s2`, `s10`), as anndata unifies categoricals, where
+`concat --keys` keeps the order the keys were given in.
+
+The input and the options are checked before anything is written; what only
+the data can show, such as an index out of range, stops the copy. Every
+input, CellBender's `--raw` as much as the source, is checked for data held
+in another file (see [Data held outside the
+file](spec-h5ad.md#data-held-outside-the-file)) before anything opens it to
+tell its format, and none may be the output. A pycisTopic pickle is refused
+if it holds anything a pycisTopic object's pickle never does, or names a
+length its bytes do not hold (see
+[pycisTopic pickles](formats/cistopic.md#pickles-are-trusted-input)), or if
+a sample in its `path_to_fragments` holds `/` or is empty, which a store
+cannot hold as a key. A loom graph whose `a`, `b` and `w` are not 1-D
+arrays of numbers of one length is refused while the conversion is
+planned (see [loom](formats/loom.md)), and so is an MTX folder whose
+`barcodes.tsv` or `features.tsv` holds a quoted field that does not close
+on its line (see [MTX folders](formats/10x-mtx.md)). Either way
+the output is written beside its destination (`out.adata-tmp.zarr`) and
+moved into place only once complete, so a failed conversion leaves nothing
+behind. An existing output is
+refused unless `--overwrite` is given, and is replaced only once its
+successor is finished. `--overwrite` replaces a store, or a Matrix Market
+folder holding only its own files, never a folder holding anything else.
+
+To change a matrix's dtype, layout or density instead, use
+[`recast`](#recast).
+
+## `recast`
+
+`--threads N` selects compute workers; `ADATA_THREADS` sets the default.
+See [Worker threads](#worker-threads) for CPU and memory limits.
+
+Change a matrix's dtype, layout or density. Counts held as float64 cost twice
+the disk and twice the read for no information; a tool that wants CSC cannot
+use a CSR store; and `concat` refuses inputs whose encodings disagree.
+
+```bash
+adata recast data.h5ad X -o out.h5ad --dtype float32
+adata recast data.h5ad X -o out.h5ad --layout csc
+adata recast data.h5ad X --inplace --dtype float32 --indices-dtype int32
+adata recast data.h5ad --all -o out.h5ad --dtype float32
+adata recast data.h5ad layers/counts -o out.h5ad --layout dense --force
+```
+
+| Flag | Meaning |
+|---|---|
+| `--output`, `-o` | Output path. Required unless `--inplace` |
+| `--inplace` | Replace the source; the new store is written beside it first |
+| `--all` | Recast `X`, every layer and `raw/X` |
+| `--dtype` | New dtype for the values, e.g. `float32` |
+| `--indices-dtype` | New dtype for sparse indices: `int32` or `int64` |
+| `--layout` | `csr`, `csc`, `dense` or `sparse` |
+| `--force` | Recast despite a lossy cast or a large size increase |
+| `--in-memory` | Transpose in memory rather than streaming |
+| `--chunk`, `-C` | Row chunk size for dense matrices (at least 1) |
+| `--zarr-format` | Zarr version to write; defaults to the source's |
+| `--no-space-check` | Write even if the disk looks too small; see [Writing outputs](#writing-outputs) |
+
+Two things are refused before anything is written. A cast that would not
+round-trip -- checked by casting every value and casting it back, not by
+comparing dtypes -- and a densification that would inflate the store beyond
+four times its size. `--force` overrides either, and the message says how
+many values would change or how large the result would be. A dense matrix made
+sparse by a cast that loses values drops the entries the cast turns to zero,
+as scipy would, rather than storing them as explicit zeros; a sparse matrix
+keeps the entries it has, as scipy's `astype` does.
+
+A sparse matrix of **float16 is refused**, whatever `--force` says: scipy has
+no float16 sparse matrix, so neither anndata nor scanpy could read the result.
+Use `--dtype float32`, or `--layout dense`.
+
+The index dtype is **preserved** unless `--indices-dtype` asks otherwise, so
+narrowing the values does not silently widen the indices and leave the file
+bigger than it started. `indices` and `indptr` keep their own widths, which
+can differ: a narrow matrix with more than 2^31 nonzeros needs int64 offsets
+over int32 coordinates, and both are range-checked before writing. The check
+always runs: `--force` does not waive it, since an offset that overflows is a
+corrupt matrix, not a lossy value. A dense matrix made sparse has its
+coordinates checked before writing and its nonzero count as it is counted.
+
+`--chunk` counts rows of a dense matrix, in every layout: densifying a CSC
+matrix or writing a dense one as CSC goes through a CSR in scratch, so no block
+spans every row. Sparse matrices are read about a million entries at a time.
+The free-space check counts that scratch. A dense matrix written as CSC does
+not store its nonzero count, so before writing any scratch it counts them, in
+a read of the matrix that only the check pays for (`--no-space-check` skips
+both), and checks again before its transpose.
+
+The output path may not name the input; use `--inplace`. Either way the new
+store is written beside its destination and moved into place only once the
+conversion has finished, so a failure leaves the original untouched.
+
+Transposing streams by default and works on matrices too large to load, at
+the cost of two extra passes over the nonzeros. `--in-memory` is faster when
+the matrix fits.
+
+Until 0.7.0 this command was called `convert`. Until 1.0.0, `convert` given
+any of `--dtype`, `--indices-dtype`, `--layout`, `--all` or `--inplace` still
+runs `recast`, with a warning.
+
+## `set-index`
+
+Promote an existing column to a dataframe's index. Supply an output with
+`--output` / `-o`, or use `--inplace` to replace the source after writing a
+complete staged copy.
+
+```bash
+adata set-index data.h5ad var gene_symbols -o named.h5ad
+adata set-index data.h5ad obs barcode --inplace --keep-old original
+adata set-index data.h5ad var gene_symbols -o named.h5ad --make-unique --drop-old
+```
+
+| Option | Meaning |
+|---|---|
+| `--keep-old NAME` | Retain old names as this column; by default use the old index name, or `index` for an unnamed index |
+| `--drop-old` | Discard old names; conflicts with `--keep-old` |
+| `--make-unique` | Suffix duplicate new names with `-1`, `-2`, … as anndata does, skipping names already present |
+| `--chunk`, `-C` | Labels read per block (default 4,096, at least 1), raised to whole chunks of the column where those fit the text budget |
+| `--no-space-check` | Skip the free-space estimate: the output's copy and the new names |
+
+The promoted column disappears from the data columns, and retained old names
+are the first column. Missing new labels are refused. Duplicate labels require
+`--make-unique`; an empty string is a valid label. Name clashes and a column
+that is already the index are refused before copying. On a Zarr output that
+includes names alike to one another, or to `_index`, in another case or
+Unicode composition, which macOS and Windows store as one file: the old
+index of the frame or of an aligned frame among them. Numbers become the
+names anndata gives them (`Index.astype(str)`): a float32 or float16 is
+widened to a float first, so a float32 0.1 is named `0.10000000149011612`.
+Duplicate checks and name suffixes use bounded scratch on disk.
+
+Changing `obs`, `var` or `raw/var` also changes the indexes of dataframe
+entries in `obsm`, `varm` or `raw/varm`. Independent dataframes under `uns`
+can be edited too. An aligned dataframe can be edited directly only when
+its new names still equal its owning axis. MuData stores are not yet supported.
+Matrices keep their positional order; names embedded elsewhere in `uns`
+are not rewritten. A suitable string column needs only a metadata change
+after the staged copy; other column encodings are converted to UTF-8.
 
 ## `create`
 

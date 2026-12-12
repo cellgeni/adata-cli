@@ -122,35 +122,52 @@ def test_other_axes_and_independent_frames_keep_their_positional_data(new_store,
     pd.testing.assert_frame_equal(got.obs, before.obs)
 
 
-@pytest.mark.parametrize("kind", ["category", "integer", "float32", "nullable-int", "nullable-string", "boolean", "fixed"])
-def test_non_plain_labels_are_converted_at_their_stored_precision(new_store, kind):
+@pytest.mark.parametrize("kind", [
+    "category", "float-category", "integer", "float16", "float32", "float64",
+    "nullable-int", "nullable-string", "boolean", "fixed",
+])
+def test_labels_become_the_names_anndata_gives_them(new_store, kind):
+    """A float32 label used to be written at its stored precision ('0.1'),
+    where anndata's own setter widens it first ('0.10000000149011612'), so
+    names made here never matched names made by anndata."""
     source, reopen = _source(new_store)
     with reopen() as root:
         obs = root["obs"]
         del obs["barcode"]
         if kind == "category":
             write_categorical(obs, "barcode", [2, 0, 1], ["a", "b", "c"], ordered=True)
-            expected = ["c", "a", "b"]
+        elif kind == "float-category":
+            write_categorical(obs, "barcode", [1, 0, 1], np.asarray([.1, .2], dtype="f4"))
         elif kind == "nullable-string":
-            expected = ["", "007", "NA"]
-            write_masked(obs, "barcode", expected, [False] * 3, spec.NULLABLE_STRING_ARRAY, na_value="NA")
+            write_masked(obs, "barcode", ["", "007", "NA"], [False] * 3, spec.NULLABLE_STRING_ARRAY, na_value="NA")
         elif kind == "nullable-int":
-            expected = ["1", "2", "3"]
             write_masked(obs, "barcode", np.arange(1, 4), [False] * 3, spec.NULLABLE_INTEGER)
         elif kind == "fixed":
-            expected = ["aa", "b", "cc"]
             if is_zarr_group(obs):
-                write_string_array(obs, "barcode", expected)
+                write_string_array(obs, "barcode", ["aa", "b", "cc"])
             else:
-                ds = obs.create_dataset("barcode", data=np.asarray(expected, dtype="S2"))
+                ds = obs.create_dataset("barcode", data=np.asarray(["aa", "b", "cc"], dtype="S2"))
                 spec.set_encoding(ds, spec.STRING_ARRAY)
         else:
-            values = np.asarray([.1, .2, .3], dtype="f4") if kind == "float32" else np.asarray([2**63, 2**63+1, 2**63+2], dtype="u8") if kind == "integer" else np.asarray([True, False, True])
+            values = {
+                "float16": np.asarray([.1, 65504, -0.0], dtype="f2"),
+                "float32": np.asarray([.1, 1e20, .1], dtype="f4"),
+                "float64": np.asarray([.1, 1e20, 1 / 3]),
+                "integer": np.asarray([2**63, 2**63 + 1, 2**63 + 2], dtype="u8"),
+                "boolean": np.asarray([True, False, True]),
+            }[kind]
             write_dense(obs, "barcode", values)
-            expected = [str(v) for v in values]
+    oracle = _read(source)
+    labels = oracle.obs["barcode"]
+    if kind == "float16":
+        # pandas holds no float16 index; widened to float32, which is exact,
+        # it is what anndata's setter would give the names.
+        labels = labels.astype(np.float32)
+    oracle.obs_names = labels
+    oracle.obs_names_make_unique()
     output = source.with_name("out" + source.suffix)
     set_index(source, "obs", "barcode", output, QUIET, make_unique=True, chunk=2)
-    assert _read(output).obs_names.tolist() == ad.utils.make_index_unique(pd.Index(expected)).tolist()
+    assert _read(output).obs_names.tolist() == oracle.obs_names.tolist()
 
 
 @pytest.mark.parametrize("kind", ["float", "category", "bad-category", "nullable-int", "nullable-string"])
@@ -333,7 +350,9 @@ def test_categorical_uniqueness_reads_only_a_block_of_labels(new_store, monkeypa
         with count_io() as reads:
             assert len(list(index_io.index_records(store.root, plan, 2))) == 3
     label_reads = {key: value for key, value in reads.largest_elements_by_name.items() if key.endswith("barcode/categories")}
-    assert label_reads and max(label_reads.values()) <= 2
+    # A block is a whole chunk of codes (three, on Zarr) or --chunk rows,
+    # never the thousand labels.
+    assert label_reads and max(label_reads.values()) <= 3
 
 
 @pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
@@ -454,5 +473,178 @@ def test_set_index_key_memory_does_not_grow_with_the_column(tmp_path, monkeypatc
         with count_allocations() as peak:
             set_index(source, "obs", "id", tmp_path / f"out{n}.h5ad", QUIET, chunk=64)
         peaks.append(peak[0])
+    assert max(peaks) < 2 << 20, peaks
+    assert peaks[1] < peaks[0] + (512 << 10), peaks
+
+
+def _anndata_store(path, n, fmt="zarr3"):
+    """A store as anndata 0.13 writes it: text as nullable string arrays,
+    and on Zarr v3, shards of a whole column."""
+    import scipy.sparse as sp
+    from tests.perf_fixtures import write_anndata
+
+    obs = pd.DataFrame({"num": np.arange(n, dtype=np.int64), "bc": [f"BC{i:08d}" for i in range(n)]},
+                       index=[f"c{i}" for i in range(n)])
+    obj = ad.AnnData(sp.csr_matrix((n, 1), dtype=np.float32), obs=obs)
+    obj.obsm["df"] = pd.DataFrame({"v": np.zeros(n, dtype=np.int8)}, index=obj.obs_names)
+    return write_anndata(obj, path, fmt)
+
+
+def test_an_aligned_index_that_differs_only_in_case_is_refused_before_copying(tmp_path, monkeypatch):
+    """An obsm frame whose index was stored as BARCODE lost its index when
+    obs's became barcode on a Zarr output: one directory on a file system
+    that ignores case, so deleting the old index deleted the new one. The
+    run reported success, and --inplace replaced the source with a store
+    anndata could not read."""
+    h5ad = tmp_path / "alias.h5ad"
+    obj = ad.AnnData(np.zeros((3, 1), dtype=np.float32), obs=pd.DataFrame({"barcode": list("xyz")}, index=["c0", "c1", "c2"]))
+    obj.obsm["df"] = pd.DataFrame({"v": [1, 2, 3]}, index=obj.obs_names)
+    obj.write_h5ad(h5ad)
+    with h5py.File(h5ad, "r+") as handle:
+        handle["obsm/df"].move("_index", "BARCODE")
+        handle["obsm/df"].attrs["_index"] = "BARCODE"
+    source = tmp_path / "alias.zarr"
+    assert runner.invoke(app, ["convert", str(h5ad), "-o", str(source)]).exit_code == 0
+    monkeypatch.setattr(command, "copy_for_index", lambda *args: pytest.fail("copied before refusing an alias"))
+    with pytest.raises(ValueError, match="collides with 'BARCODE'"):
+        set_index(source, "obs", "barcode", None, QUIET, inplace=True)
+    got = ad.read_zarr(source)
+    assert got.obs_names.tolist() == ["c0", "c1", "c2"]
+    assert got.obsm["df"]["v"].tolist() == [1, 2, 3]
+    assert not list(tmp_path.glob("*.adata-*"))
+
+
+@pytest.mark.parametrize("keep,named,message", [
+    ("_INDEX", False, "invalid"),
+    ("__Categories", False, "invalid"),
+    ("OLD_ID", True, "collides with 'old_id'"),
+])
+def test_a_kept_name_alike_to_a_reserved_or_old_index_is_refused_before_a_zarr_copy(new_store, monkeypatch, keep, named, message):
+    """--keep-old _INDEX passed every check: on a Zarr output it names the
+    old _index itself, and the run failed only after copying the whole
+    store, with zarr's own message."""
+    source, _ = _source(new_store, named=named)
+    monkeypatch.setattr(command, "copy_for_index", lambda *args: pytest.fail("copied before namespace validation"))
+    output = source.with_name("out.zarr")
+    with pytest.raises(ValueError, match=message):
+        set_index(source, "obs", "barcode", output, QUIET, keep_old=keep)
+    assert not output.exists()
+
+
+def test_a_rewritten_index_takes_no_masked_attributes(tmp_path):
+    """A new index written where anndata 0.13 kept a nullable string array
+    (the column, or an aligned frame's old index) kept its na-value."""
+    for fmt in ("h5ad", "zarr3"):
+        source = _anndata_store(tmp_path / f"in.{'h5ad' if fmt == 'h5ad' else 'zarr'}", 4, fmt)
+        output = source.with_name("out" + source.suffix)
+        set_index(source, "obs", "bc", output, QUIET)
+        with open_store(output, "r") as store:
+            for path in ("obs/bc", "obsm/df/bc"):
+                attrs = dict(store.root[path].attrs)
+                assert "na-value" not in attrs and spec.encoding_type(store.root[path]) == spec.STRING_ARRAY, (path, attrs)
+            assert spec.decode_attr(store.root["obs/index"].attrs["na-value"]) == "NaN"
+        assert _read(output).obs_names.tolist() == [f"BC{i:08d}" for i in range(4)]
+
+
+def test_a_missing_column_is_reported_whatever_the_disk_holds(tmp_path, monkeypatch):
+    """The space check came before the plan, so a misspelt column on a
+    full disk was reported as a lack of space."""
+    import collections
+    from adata.util import staging
+
+    source = _anndata_store(tmp_path / "in.h5ad", 3, "h5ad")
+    usage = collections.namedtuple("usage", "total used free")
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda path: usage(1, 1, 0))
+    with pytest.raises(ValueError, match="No data column 'missing'"):
+        set_index(source, "obs", "missing", tmp_path / "out.h5ad", QUIET)
+    with pytest.raises(OSError, match="Not enough free space"):
+        set_index(source, "obs", "bc", tmp_path / "out.h5ad", QUIET)
+
+
+def test_the_space_estimate_is_the_copy_and_the_names(tmp_path, monkeypatch):
+    """The estimate was three times the source, which refused a store on a
+    disk with room for its copy and the few bytes of names it adds."""
+    import collections
+    from contextlib import contextmanager
+    from adata.util import staging
+    from adata.util.staging import disk_size
+
+    source = _anndata_store(tmp_path / "in.h5ad", 50, "h5ad")
+    asked, sizes = [], []
+    check = command.check_free_space
+    monkeypatch.setattr(command, "check_free_space", lambda target, needed, **kw: (asked.append(needed()), check(target, needed, **kw)))
+    sort = command.sorted_records
+
+    @contextmanager
+    def measured(records, beside):
+        with sort(records, beside) as keys:
+            sizes.append(keys.size)
+            yield keys
+
+    monkeypatch.setattr(command, "sorted_records", measured)
+    usage = collections.namedtuple("usage", "total used free")
+    room = int(1.5 * disk_size(source))
+    monkeypatch.setattr(staging.shutil, "disk_usage", lambda path: usage(room, 0, room))
+    set_index(source, "obs", "bc", tmp_path / "out.h5ad", QUIET)
+    size = disk_size(source)
+    assert asked == [size + command.key_scratch_floor(50), size + sizes[0] * 2]
+
+
+@pytest.mark.perf
+def test_a_new_index_encodes_each_shard_once(tmp_path):
+    """anndata 0.13 shards a whole column. The new index kept that shard,
+    too large for RowWriter to hold, so every block written into it encoded
+    the whole shard again: 3.9 GB encoded for a 1M-row column."""
+    n = 150_000
+    source = _anndata_store(tmp_path / "in.zarr", n)
+    with count_io() as counts:
+        set_index(source, "obs", "num", tmp_path / "out.zarr", QUIET)
+    for name in ("/obs/num", "/obsm/df/num"):
+        # One encode of the copied column and one of the names, each at
+        # most 16 bytes a row; blocks of 4,096 encoded 37 shards' worth.
+        assert counts.encoded_by_name[name] <= 3 * 16 * n, (name, counts.encoded_by_name[name])
+    assert _read(tmp_path / "out.zarr").obs_names[-1] == str(n - 1)
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("column", ["num", "bc"])
+def test_labels_are_read_in_whole_chunks(tmp_path, column):
+    """Blocks of 4,096 labels decoded each of anndata's 37,500-row chunks
+    nine times over, and a whole-column chunk of text 37 times."""
+    source = _anndata_store(tmp_path / "in.zarr", 150_000)
+    with open_store(source, "r") as store:
+        plan = index_io.plan_index(store.root, "obs", column, keep_old=None, drop_old=False, portable=True)
+        data = store.root[f"obs/{column}"]
+        arrays = [data["values"], data["mask"]] if hasattr(data, "keys") else [data]
+        with count_io() as whole:
+            for array in arrays:
+                array[:]
+        with count_io() as reads:
+            assert sum(1 for _ in index_io.index_records(store.root, plan, 4096)) == 150_000
+    # Text chunks wider than the label budget are read in two parts.
+    assert reads.decoded_bytes <= 2 * whole.decoded_bytes, (reads.decoded_bytes, whole.decoded_bytes)
+
+
+@pytest.mark.perf
+def test_making_names_unique_keeps_memory_bounded(tmp_path, monkeypatch):
+    from adata.core import keys
+    from tests.perf_counters import count_allocations
+
+    sort, rename = keys.sorted_records, keys.unique_names
+    monkeypatch.setattr(command, "sorted_records", lambda records, beside: sort(records, beside, budget=32 << 10, fan_in=4))
+    monkeypatch.setattr(command, "unique_names", lambda records, beside: rename(records, beside, budget=32 << 10, fan_in=4))
+    peaks = []
+    for n in (2000, 32000):
+        source = tmp_path / f"in{n}.h5ad"
+        with open_store(source, "w") as store:
+            obs = write_dataframe_header(store.root, "obs", [str(i) for i in range(n)], ["id"])
+            write_string_array(obs, "id", [f"cell{i % 100}" for i in range(n)])
+            write_dataframe_header(store.root, "var", ["g"], [])
+            write_dense(store.root, "X", np.zeros((n, 1), dtype=np.float32))
+        with count_allocations() as peak:
+            set_index(source, "obs", "id", tmp_path / f"out{n}.h5ad", QUIET, chunk=64, make_unique=True)
+        peaks.append(peak[0])
+    names = ad.read_h5ad(tmp_path / "out32000.h5ad").obs_names
+    assert names.tolist() == ad.utils.make_index_unique(pd.Index([f"cell{i % 100}" for i in range(32000)])).tolist()
     assert max(peaks) < 2 << 20, peaks
     assert peaks[1] < peaks[0] + (512 << 10), peaks
