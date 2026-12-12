@@ -1,5 +1,7 @@
 """Preflight sample identity against each converter's output schema."""
 
+from typing import Any
+
 from adata.conversion.base import ConversionPlan, Converter, Options
 
 
@@ -24,9 +26,24 @@ def check_options(options: Options, dst_format: str) -> None:
     for option, value in (("--key", options.key), ("--index-unique", options.index_unique),
                           ("--label", options.label), ("--keep-obs-names", options.keep_obs_names)):
         if value is not None:
-            value.encode("utf-8")
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                # The shell handed over bytes that are not UTF-8, which
+                # Python keeps as surrogates no store can hold.
+                raise ValueError(f"{option} is not valid UTF-8 text.") from None
             if "\x00" in value:
                 raise ValueError(f"{option} cannot contain a NUL character.")
+
+
+def require_obs(group: Any, where: str) -> Any:
+    """`group["obs"]`, or a refusal naming the source that has none."""
+    if "obs" not in group:
+        raise ValueError(
+            f"{where} has no obs, which --keep-obs-names, --index-unique and "
+            "--label change."
+        )
+    return group["obs"]
 
 
 def check_schema(converter: Converter, plan: ConversionPlan, options: Options) -> None:

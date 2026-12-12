@@ -264,6 +264,17 @@ share a Zarr folder on a filesystem ignoring case. Original names are saved
 before renaming. Dataframe indexes in `obsm` change with obs; matrices and
 names embedded in arbitrary `uns` payloads are unchanged. The transform runs
 inside the conversion's staged transaction without another matrix copy.
+The index keeps its chunks and compression, and its encoding: a
+categorical's labels are suffixed and its codes kept, a nullable array keeps
+its mask, and only numbers or fixed-width text become variable-length text.
+`--compression` applies to the new names and the label's codes as to the
+rest of the output.
+
+Concatenating samples labelled this way gives the cells, names and values
+that `concat --keys ... --index-unique ... --label ...` gives the raw
+samples, with one difference: the label's categories come out in natural
+order (`s1`, `s2`, `s10`), as anndata unifies categoricals, where
+`concat --keys` keeps the order the keys were given in.
 
 The input and the options are checked before anything is written; what only
 the data can show, such as an index out of range, stops the copy. Every
@@ -828,7 +839,9 @@ as it writes.
 
 ## Worker threads
 
-`--threads N` takes precedence over `ADATA_THREADS`. Without either, the
+`--threads N` takes precedence over `ADATA_THREADS`. Either takes a whole
+number of at least 1 (`4`, `+4` and `04` are all four); an empty value is
+the same as none. Without either, the
 compute worker limit is the smaller of eight and the CPUs available to the
 process. CPU affinity and valid `LSB_DJOB_NUMPROC`/`SLURM_CPUS_PER_TASK`
 allocations cap explicit requests too; a capped request is reported on
