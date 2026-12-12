@@ -75,7 +75,7 @@ before PyPI has it.
 | `test_anndata_versions.py` | Compatibility with seven real anndata releases (see below) |
 | `test_element_fidelity.py` | Elements anndata and scanpy write through every copy path (HDF5 to HDF5, HDF5 to Zarr, Zarr to HDF5, Zarr v2 and v3): scanpy's `rank_genes_groups` record arrays, the stores anndata 0.7.8 wrote (nested 0.1.0 frames, `ordered` on the labels), variable-length numbers and references, unusual attributes, Zarr v2 codecs, empty dataspaces and fill values; read back by anndata |
 | `test_commands_phase2.py`, `test_commands_coverage.py`, `test_cli.py` | Command surfaces and error paths |
-| `test_convert_sample.py` | Sample labels and names against anndata concat; every importer, all backends, aligned frames, preflight refusals, staged failures and read bounds |
+| `test_convert_sample.py` | Sample labels and names against anndata concat; every importer, all backends, aligned frames, preflight refusals, staged failures and read bounds; per-sample naming then `concat` against `concat --keys` (category order included); the index's encoding, chunks and codecs, ASCII and categorical indexes, legacy `--key`, and cost guards on encoded and decoded bytes |
 | `test_convert.py` | `convert` between every backend pair, read back by anndata; its refusals, staging, and the forwarding of recast's old flags |
 | `test_recast.py` | `recast` against scipy: casts, transposes, density changes and every refusal |
 | `test_recast_streaming.py` | `recast` on HDF5, Zarr v2 and Zarr v3 in blocks of a few rows and entries: every layout to every other, every dtype in every layout, matrices at any depth, index ranges with and without `--force`; against scipy and read back by anndata |

@@ -168,9 +168,24 @@ def test_legacy_and_explicit_hdf5_dataset_keys_keep_the_same_matrix(tmp_path, fl
     with h5py.File(source.path) as handle:
         np.testing.assert_array_equal(_dense(got.X), handle[source.key][...])
     assert got.obs["barcode"].tolist() == got.obs_names.tolist()
-    assert ("deprecated until 1.0.0" in _out(result)) == (flag == "--key")
+    assert ("deprecated and will be removed in 1.0.0" in _out(result)) == (flag == "--key")
     if flag == "--key":
         assert "use --dataset-key instead" in _out(result)
+
+
+def test_a_legacy_dataset_key_that_names_nothing_is_refused_by_the_flag_typed(tmp_path):
+    """The refusal named --dataset-key, a flag the command never had, and the
+    deprecation warning was lost because it was added only once planning
+    succeeded."""
+    source = write_hdf5_matrix(tmp_path / "plain.hdf5")
+    output = tmp_path / "out.h5ad"
+    result = runner.invoke(app, ["convert", str(source.path), "-o", str(output), "--key", "nope"])
+    assert result.exit_code == 1
+    text = _out(result)
+    assert "Warning: --key naming an HDF5 dataset is deprecated and will be removed in 1.0.0" in text
+    assert "Error: --key nope: plain.hdf5 holds nothing there" in text
+    assert "--dataset-key nope" not in text
+    assert not output.exists()
 
 
 def test_a_sample_key_never_doubles_as_the_hdf5_dataset_selector(tmp_path):
@@ -251,7 +266,9 @@ def test_names_repeated_within_a_sample_remain_repeated(tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["fixed", "categorical", "number"])
-def test_indexes_that_cannot_be_suffixed_in_place_become_strings(new_store, kind):
+def test_indexes_that_cannot_be_suffixed_in_place_keep_their_names_and_encoding(new_store, kind):
+    """A categorical index stays categorical, its labels suffixed and its
+    codes untouched; fixed-width text and numbers become a string array."""
     path, reopen = new_store()
     with reopen() as root:
         obs = root["obs"]
@@ -276,6 +293,9 @@ def test_indexes_that_cannot_be_suffixed_in_place_become_strings(new_store, kind
         frame.sample_identity(root, key="sample", delimiter="_", label=None, keep=None)
         from adata.elements.read import read_str_all
         assert read_str_all(obs["_index"]) == [name + "_sample" for name in expected]
+        encoding = spec.CATEGORICAL if kind == "categorical" else spec.STRING_ARRAY
+        assert spec.encoding_type(obs["_index"]) == encoding
+        assert not [key for key in obs.keys() if key.startswith("__adata")]
 
 
 def test_a_failed_transform_keeps_every_old_output(tmp_path, monkeypatch):
@@ -287,7 +307,7 @@ def test_a_failed_transform_keeps_every_old_output(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise ValueError("failed names")
 
-    monkeypatch.setattr(frame, "_write_names", fail)
+    monkeypatch.setattr(frame, "suffix_index", fail)
     with pytest.raises(ValueError, match="failed names"):
         convert_store(source, output, QUIET, options=Options(overwrite=True, key="s", index_unique="_"))
     assert output.read_bytes() == before
@@ -308,22 +328,267 @@ def test_sample_identity_does_not_read_the_matrix_again(tmp_path, monkeypatch):
 
 
 @pytest.mark.perf
-def test_categorical_indexes_look_up_labels_in_bounded_blocks(new_store, monkeypatch):
-    _, reopen = new_store()
-    with reopen() as root:
-        obs = root["obs"]
-        del obs["_index"]
-        n = 16000
-        write_categorical(obs, "_index", np.arange(n), [f"c{i}" for i in range(n)])
-        monkeypatch.setattr(frame, "TEXT_ROWS", 64)
-        from tests.perf_counters import count_io
+@pytest.mark.parametrize("zarr_format", [2, 3])
+def test_suffixed_zarr_names_encode_each_unit_once(tmp_path, monkeypatch, zarr_format):
+    """The index was rewritten a block of 4,096 names at a time into chunks
+    of up to 131,072, which a writer was not allowed to hold: each block
+    decoded and encoded its whole chunk again, some 30 times over. Its
+    chunks are now cut to what a writer holds, and each is written once."""
+    from tests.perf_counters import count_io
 
-        with count_io() as counted:
-            frame.sample_identity(root, key="s", delimiter="_", label=None, keep=None)
-        # The initial staged copy uses storage's independently bounded copy;
-        # name lookup must never cache that copied dictionary as a whole.
-        reads = {key.lstrip("/"): value for key, value in counted.largest_elements_by_name.items()}
-        assert reads["obs/__adata_old_index/categories"] <= 64
+    # A writer may then hold some 6,000 of these names, a tenth of a chunk.
+    monkeypatch.setattr(frame, "TEXT_BYTES", 1 << 20)
+    n = 40_000
+    counts = np.zeros((n, 2), dtype="i4")
+    source = write_10x_h5(tmp_path / "in.h5", counts, barcodes=[f"AAACCTGAGAAACCAT-{i}" for i in range(n)],
+                          ids=["a", "b"], names=["A", "B"])
+    output = tmp_path / "out.zarr"
+    with count_io() as counted:
+        convert_store(source, output, QUIET, options=Options(zarr_format=zarr_format, key="s1", index_unique="_"))
+    encoded, written = counted.encoded_by_name["/obs/_index"], counted.written_by_name["/obs/_index"]
+    assert encoded <= 1.5 * written, (encoded, written)
+    assert _read(output).obs_names[-1] == f"AAACCTGAGAAACCAT-{n - 1}_s1"
+
+
+def _categorical_index_store(path, n):
+    """anndata 0.13's sharded Zarr v3, its obs names a categorical in an
+    order of their own: pandas sorts the labels, so the codes are shuffled."""
+    from tests.perf_fixtures import write_anndata
+
+    names = np.array([f"AAACCTG-{i}" for i in range(n)], dtype=object)[np.random.default_rng(0).permutation(n)]
+    obj = ad.AnnData(sparse.random(n, 2, density=0.5, format="csr", dtype="f4", random_state=0),
+                     obs=pd.DataFrame(index=pd.CategoricalIndex(names)))
+    return write_anndata(obj, path, "zarr3"), names
+
+
+@pytest.mark.perf
+def test_a_categorical_index_decodes_its_labels_a_linear_number_of_times(tmp_path, monkeypatch):
+    """Each block of codes gathered its labels from wherever they were, and
+    shuffled codes reach every chunk of labels from every block: the labels
+    were decoded once a block, quadratic in the cells. The labels are now
+    suffixed in order and the codes left as they are."""
+    from tests.perf_counters import assert_grows_linearly, count_io
+
+    monkeypatch.setattr(frame, "TEXT_ROWS", 64)
+
+    def decoded(n):
+        source, _ = _categorical_index_store(tmp_path / f"in{n}.zarr", n)
+        output = tmp_path / f"out{n}.zarr"
+        convert_store(source, output, QUIET)
+        with open_store(output, "r+") as store, count_io() as counted:
+            frame.sample_identity(store.root, key="s", delimiter="_", label=None, keep=None)
+        return counted.decoded_bytes
+
+    assert_grows_linearly(decoded, what="decoded bytes", axis="n_obs", sizes=(500, 2000, 8000))
+
+
+def test_a_shuffled_categorical_index_keeps_its_names_in_order(tmp_path):
+    source, names = _categorical_index_store(tmp_path / "in.zarr", 300)
+    output = tmp_path / "out.zarr"
+    convert_store(source, output, QUIET, options=Options(key="s", index_unique="_", label="sample"))
+    got = _read(output)
+    assert got.obs_names.tolist() == [name + "_s" for name in names]
+    assert isinstance(got.obs.index, pd.CategoricalIndex)
+    assert got.obs["sample"].tolist() == ["s"] * 300
+
+
+@pytest.mark.parametrize("suffix", [".h5ad", ".zarr"])
+def test_an_anndata_07_categorical_index_is_suffixed(tmp_path, suffix):
+    """anndata 0.7 kept a categorical's labels in `__categories`, which its
+    codes reference; the copy makes it a current categorical, whose labels
+    are suffixed, and the obsm frame takes a copy of the new index."""
+    source = tmp_path / "in.h5ad"
+    with h5py.File(source, "w") as f:
+        for axis, names in (("obs", [b"a", b"b", b"c"]), ("var", [b"g1", b"g2"])):
+            group = f.create_group(axis)
+            group.attrs.update({"_index": "_index", "encoding-type": "dataframe", "encoding-version": "0.1.0"})
+            group.attrs["column-order"] = np.array(["n"], dtype=h5py.string_dtype())
+            group.create_dataset("n", data=np.arange(len(names)))
+            if axis == "var":
+                group.create_dataset("_index", data=np.array(names))
+                continue
+            labels = group.create_group("__categories").create_dataset("_index", data=np.array(names))
+            codes = group.create_dataset("_index", data=np.array([2, 0, 1], dtype=np.int8))
+            codes.attrs["categories"] = labels.ref
+        f.create_dataset("X", data=np.ones((3, 2), "f4"))
+        scores = f.create_group("obsm").create_group("scores")
+        scores.attrs.update({"_index": "_index", "encoding-type": "dataframe", "encoding-version": "0.2.0"})
+        scores.attrs["column-order"] = np.array(["score"], dtype=h5py.string_dtype())
+        write_string_array(scores, "_index", ["c", "a", "b"])
+        write_dense(scores, "score", np.arange(3.0))
+    output = tmp_path / ("out" + suffix)
+    convert_store(source, output, QUIET, options=Options(key="s", index_unique="_", label="sample"))
+    got = _read(output)
+    assert got.obs_names.tolist() == ["c_s", "a_s", "b_s"]
+    assert got.obsm["scores"].index.tolist() == ["c_s", "a_s", "b_s"]
+    assert got.obs["sample"].tolist() == ["s"] * 3
+
+
+def _ascii_index(path):
+    """An h5ad whose obs index, and an obsm frame's, are variable-length
+    ASCII text, as HDF5 writers other than anndata may store names."""
+    obj = ad.AnnData(np.ones((3, 2), dtype="f4"), obs=pd.DataFrame({"b": [1, 2, 3]}, index=["a", "b", "c"]))
+    obj.obsm["scores"] = pd.DataFrame({"score": [0.5, 1.5, 2.5]}, index=obj.obs_names)
+    obj.write_h5ad(path)
+    with h5py.File(path, "a") as f:
+        for where in ("obs", "obsm/scores"):
+            group = f[where]
+            name = group.attrs["_index"]
+            del group[name]
+            ds = group.create_dataset(name, data=np.array([b"a", b"b", b"c"], dtype=object),
+                                      dtype=h5py.string_dtype("ascii"))
+            spec.set_encoding(ds, spec.STRING_ARRAY)
+    return path
+
+
+@pytest.mark.parametrize("suffix", [".h5ad", ".zarr"])
+def test_an_ascii_index_takes_a_key_that_is_not_ascii(tmp_path, suffix):
+    """ASCII text was rewritten where it was, and a key or delimiter outside
+    ASCII failed after the whole conversion: `'ascii' codec can't encode`."""
+    source = _ascii_index(tmp_path / "in.h5ad")
+    output = tmp_path / ("out" + suffix)
+    result = runner.invoke(app, ["convert", str(source), "-o", str(output), "--key", "sα", "--index-unique", "–"])
+    assert result.exit_code == 0, _out(result)
+    got = _read(output)
+    assert got.obs_names.tolist() == ["a–sα", "b–sα", "c–sα"]
+    assert got.obsm["scores"].index.tolist() == got.obs_names.tolist()
+
+
+def _layout(array):
+    if isinstance(array, h5py.Dataset):
+        return array.chunks, array.compression, array.compression_opts
+    return array.chunks, getattr(array, "shards", None), [type(c).__name__ for c in array.compressors or ()]
+
+
+@pytest.mark.parametrize("compression", [None, "gzip"])
+@pytest.mark.parametrize("suffix", [".h5ad", ".zarr"])
+def test_suffixed_names_and_label_codes_keep_the_index_layout(tmp_path, suffix, compression):
+    """A nullable or categorical index was replaced by a string array with
+    no chunks or codecs, and the label's codes were uncompressed whatever
+    `--compression` said."""
+    source = tmp_path / "in.h5ad"
+    n = 5000
+    ad.AnnData(np.ones((n, 2), dtype="f4"),
+               obs=pd.DataFrame({"b": np.arange(n)}, index=[f"c{i}" for i in range(n)])).write_h5ad(
+        source, compression="gzip")
+    extra = [] if compression is None else ["--compression", compression]
+    base, output = tmp_path / ("base" + suffix), tmp_path / ("out" + suffix)
+    assert runner.invoke(app, ["convert", str(source), "-o", str(base), *extra]).exit_code == 0
+    result = runner.invoke(app, ["convert", str(source), "-o", str(output), *extra,
+                                 "--key", "s", "--index-unique", "_", "--label", "sample"])
+    assert result.exit_code == 0, _out(result)
+    with open_store(base, "r") as before, open_store(output, "r") as after:
+        old, new = before.root["obs/_index"], after.root["obs/_index"]
+        assert spec.encoding_type(new) == spec.encoding_type(old) == spec.NULLABLE_STRING_ARRAY
+        assert _layout(new["values"]) == _layout(old["values"])
+        codes = after.root["obs/sample/codes"]
+        assert _layout(codes)[1:] == _layout(old["values"])[1:]
+        assert spec.encoding_type(codes) == spec.ARRAY
+        if suffix == ".h5ad":
+            assert new["values"].compression == codes.compression == "gzip"
+        elif compression == "gzip":
+            assert "Gzip" in _layout(codes)[2][0]
+    assert _read(output).obs_names[:2].tolist() == ["c0_s", "c1_s"]
+
+
+@pytest.mark.parametrize("extra", [["--key", "s", "--label", "sample"], ["--key", "s", "--index-unique", "_"],
+                                   ["--keep-obs-names", "orig"]])
+def test_a_source_without_obs_is_refused_by_name(tmp_path, extra):
+    """The refusal was h5py's `object 'obs' doesn't exist`."""
+    source, output = tmp_path / "in.h5ad", tmp_path / "out.h5ad"
+    with h5py.File(source, "w") as f:
+        f.attrs["encoding-type"], f.attrs["encoding-version"] = "anndata", "0.1.0"
+        x = f.create_dataset("X", data=np.ones((3, 2), "f4"))
+        spec.set_encoding(x, spec.ARRAY)
+    result = runner.invoke(app, ["convert", str(source), "-o", str(output), *extra])
+    assert result.exit_code == 1
+    assert "'in.h5ad' has no obs, which --keep-obs-names, --index-unique and --label change" in _out(result)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("option", ["--key", "--label", "--index-unique", "--keep-obs-names"])
+def test_option_values_that_are_not_utf8_are_refused_by_name(tmp_path, option):
+    """The refusal was the codec's: `surrogates not allowed`."""
+    source, _ = _source(tmp_path, "h5ad")
+    output = tmp_path / "out.h5ad"
+    values = {"--key": "s", "--label": "sample", option: "a\udcff"}
+    args = [arg for flag, value in values.items() for arg in (flag, value)]
+    result = runner.invoke(app, ["convert", str(source), "-o", str(output), *args])
+    assert result.exit_code == 1
+    assert f"{option} is not valid UTF-8 text" in _out(result)
+    assert not output.exists()
+
+
+def test_a_packed_xenium_analysis_is_read_once_while_planning(tmp_path, monkeypatch):
+    """The preflight listed analysis.tar.gz a second time: a gzip'd tar is
+    read whole to list it."""
+    import shutil
+
+    from adata.conversion import xenium
+
+    truth = write_xenium_bundle(tmp_path / "run")
+    shutil.make_archive(str(truth.bundle / "analysis"), "gztar", truth.bundle, "analysis")
+    shutil.rmtree(truth.bundle / "analysis")
+    listed = []
+    original = xenium._packed_tables
+
+    def counted(archive):
+        listed.append(archive)
+        return original(archive)
+
+    monkeypatch.setattr(xenium, "_packed_tables", counted)
+    with pytest.raises(ValueError, match="collides"):
+        convert_store(truth.bundle, tmp_path / "out.h5ad", QUIET, options=Options(key="s", label="graphclust"))
+    assert len(listed) == 1
+    listed.clear()
+    convert_store(truth.bundle, tmp_path / "out.h5ad", QUIET, options=Options(key="s", label="sample"))
+    assert len(listed) == 1
+    assert "graphclust" in _read(tmp_path / "out.h5ad").obs
+
+
+def _sample_store(path, key, n):
+    rng = np.random.default_rng(len(key) + n)
+    obj = ad.AnnData(sparse.random(n, 4, density=0.5, format="csr", dtype="f4", random_state=rng),
+                     obs=pd.DataFrame({"batch": pd.Categorical(["x", "y"] * (n // 2))},
+                                      index=[f"AAAC-{i}" for i in range(n)]))
+    obj.obsm["scores"] = pd.DataFrame({"score": rng.random(n)}, index=obj.obs_names)
+    obj.write_h5ad(path)
+    return path
+
+
+@pytest.mark.parametrize("suffix", [".h5ad", ".zarr"])
+def test_naming_each_sample_then_concatenating_matches_concat_with_keys(tmp_path, suffix):
+    """The acceptance in #168: each raw sample converted with its key and
+    then concatenated plainly gives what concat gives the raw samples with
+    --keys, --index-unique and --label, values, names and aligned frames
+    alike. The label's categories differ only in order: concatenating
+    per-sample labels unifies them in natural order, as anndata does, while
+    --keys keeps the order given."""
+    keys = ["s10", "s2", "s1"]
+    raw = [_sample_store(tmp_path / f"raw_{key}.h5ad", key, 6) for key in keys]
+    named = []
+    for key, path in zip(keys, raw):
+        out = tmp_path / f"{key}{suffix}"
+        result = runner.invoke(app, ["convert", str(path), "-o", str(out), "--key", key,
+                                     "--index-unique", "_", "--label", "sample"])
+        assert result.exit_code == 0, _out(result)
+        named.append(out)
+    pooled, direct = tmp_path / f"pooled{suffix}", tmp_path / f"direct{suffix}"
+    assert runner.invoke(app, ["concat", *map(str, named), "-o", str(pooled)]).exit_code == 0
+    result = runner.invoke(app, ["concat", *map(str, raw), "-o", str(direct), "--keys", ",".join(keys),
+                                 "--index-unique", "_", "--label", "sample"])
+    assert result.exit_code == 0, _out(result)
+    got, expected = _read(pooled), _read(direct)
+    pd.testing.assert_index_equal(got.obs_names, expected.obs_names)
+    np.testing.assert_array_equal(_dense(got.X), _dense(expected.X))
+    pd.testing.assert_frame_equal(got.var, expected.var)
+    assert got.obs["sample"].astype(str).tolist() == expected.obs["sample"].astype(str).tolist()
+    assert got.obs["batch"].astype(str).tolist() == expected.obs["batch"].astype(str).tolist()
+    pd.testing.assert_frame_equal(got.obsm["scores"], expected.obsm["scores"], check_index_type=False)
+    assert list(expected.obs["sample"].cat.categories) == keys
+    assert list(got.obs["sample"].cat.categories) == ["s1", "s2", "s10"]
+    oracle = ad.concat([_read(path) for path in named])
+    assert list(oracle.obs["sample"].cat.categories) == ["s1", "s2", "s10"]
 
 
 def _fixed_index(root, kind, *, rows, width, chunk):
