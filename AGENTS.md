@@ -312,6 +312,16 @@ These are easy to break without any test noticing straight away:
   preserve the containing block's float format when splitting tasks. A
   gzip text worker returns a complete member; only the caller writes it.
 
+- **Keep sparse read size separate from sorting workspace.**
+  `storage.entry_read_size` gives source reads a 32 MiB floor. Its
+  `entry_bytes` is an entry's peak across the reads: every array still
+  held, plus both copies of one being converted (`storage.widened_bytes`:
+  int32 indices widened to int64 hold 12 bytes, not 8). Do not pass that
+  larger size to transpose/CSC scatters, sorts, bucket planning, bucket
+  reads or the cast check's casts and masks, which work a `--chunk` at a
+  time. CSR concat keeps whole rows for canonical sorting and separately
+  bounds empty-row counts.
+
 ## Tests
 
 - `tests/conftest.py::new_store` is parametrised over `h5ad`, `zarr2` and

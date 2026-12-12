@@ -42,6 +42,7 @@ from adata.storage import (
     cut_unit,
     dataset_create_kwargs,
     decode_chunks,
+    entry_read_size,
     detect_backend,
     fit_chunks,
     fit_fill,
@@ -769,8 +770,8 @@ def sparse_block_entries(n_rows: int, nnz: int, chunk_rows: int, *, entry_bytes:
     is copied in reads of the same size (`_chunk_step`).
     """
     per_row = -(-int(nnz) // max(1, int(n_rows))) if nnz else 1
-    floor = SPARSE_BLOCK_BYTES // max(1, int(entry_bytes))
-    return max(1, int(chunk_rows) * max(1, per_row), floor)
+    return entry_read_size(int(chunk_rows) * max(1, per_row), entry_bytes=entry_bytes,
+                           minimum_bytes=SPARSE_BLOCK_BYTES)
 
 
 def _sparse_blocks(
