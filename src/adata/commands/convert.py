@@ -34,6 +34,14 @@ from adata.util.markup import literal
 from adata.util.path import check_not_input, check_output, is_zarr_path
 from adata.util.staging import check_free_space, disk_size, staged_outputs
 
+#: Printed for a plain HDF5 input's dataset named with --key, which until
+#: 1.0.0 keeps its old meaning when no sample operation is asked for.
+LEGACY_KEY_WARNING = (
+    "--key naming an HDF5 dataset is deprecated and will be removed in 1.0.0; "
+    "use --dataset-key instead. --key now names a sample for --index-unique "
+    "and --label."
+)
+
 #: What a Matrix Market folder written by `--to 10x-mtx` holds. A folder
 #: holding anything else is not replaced, even with --overwrite.
 MTX_FILES = frozenset(
@@ -79,15 +87,15 @@ def convert_store(
     if legacy_key:
         # Before 0.18, --key selected a plain HDF5 dataset. A sample key
         # requires a naming operation, so that old spelling is unambiguous
-        # when neither --index-unique nor --label was requested.
-        given = (options.given - {"--key"}) | ({"--dataset-key"} if "--key" in options.given else set())
-        options = dataclasses.replace(options, key=None, dataset_key=options.key, given=frozenset(given))
+        # when neither --index-unique nor --label was requested. `given`
+        # keeps --key, so the importer's refusals name the flag typed. The
+        # warning comes first: a refusal while planning must not hide it.
+        options = dataclasses.replace(options, key=None, dataset_key=options.key)
+        console.print(f"[yellow]Warning:[/] {literal(LEGACY_KEY_WARNING)}")
     converter = converter_for(src_format, dst_format)
     check_options(converter, options, src_format, dst_format)
 
     plan = converter.plan(file, output, src_format, dst_format, options)
-    if legacy_key:
-        plan.warnings.insert(0, "Using --key for an HDF5 dataset is deprecated until 1.0.0; use --dataset-key instead. --key now names a sample with --index-unique or --label.")
     if sample.requested(options):
         sample.check_schema(converter, plan, options)
     for out in plan.outputs:
@@ -131,7 +139,8 @@ def convert_store(
             for path in staged:
                 with open_store(path, "r+") as store:
                     sample_identity(store.root, key=options.key, delimiter=options.index_unique,
-                                    label=options.label, keep=options.keep_obs_names)
+                                    label=options.label, keep=options.keep_obs_names,
+                                    compression=options.compression)
 
     for out in plan.outputs:
         console.print(f"[green]Wrote[/] {literal(str(out))}")

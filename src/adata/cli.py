@@ -1,12 +1,13 @@
 """CLI for AnnData stores (.h5ad / .zarr) with export and import subcommands."""
 
 import errno
+import functools
 import io
 import os
 import sys
 import warnings
 from pathlib import Path
-from typing import Any, List, Optional, Sequence, TextIO
+from typing import Any, Callable, List, Optional, Sequence, TextIO
 
 from rich.console import Console
 import typer
@@ -179,22 +180,47 @@ def _chunk_option(default: int, help: str, *aliases: str, hidden: bool = False):
     )
 
 
-def _configure_threads(ctx: typer.Context, value: Optional[int]) -> Optional[int]:
+def _parse_threads(value: str) -> Optional[int]:
+    """--threads, or ADATA_THREADS as click resolved it; None for blank text.
+
+    Only checks the value: the run itself is entered around the command
+    body (`_with_workers`), so a later option that fails to parse leaves
+    nothing configured behind it.
+    """
     try:
-        run = workers.configure(value, report=lambda message: console.print(literal(message)))
-        run.__enter__()
-    except Exception as error:
-        raise _fail(error)
-    ctx.call_on_close(lambda: run.__exit__(None, None, None))
-    return value
+        return workers.requested_threads(value)
+    except ValueError:
+        raise typer.BadParameter(f"{value!r} is not a positive integer.") from None
 
 
 def _threads_option():
-    """Compute workers, owned by this command's Typer context."""
+    """Compute workers, for the commands wrapped in `_with_workers`."""
     return typer.Option(
-        None, "--threads", min=1, envvar="ADATA_THREADS", callback=_configure_threads,
+        None, "--threads", envvar="ADATA_THREADS", parser=_parse_threads, metavar="N",
         help="Compute worker threads (default: up to 8 available CPUs); more workers use more memory",
     )
+
+
+def _with_workers(command: Callable[..., Any]) -> Callable[..., Any]:
+    """Run `command` inside one worker run, from its `threads` parameter.
+
+    The run is entered once every option has parsed, and left when the
+    command returns or fails, before click closes its context. Entering
+    it in the option's callback left it current, pool and all, after a
+    later option failed: click never closes a context it failed to make.
+    """
+
+    @functools.wraps(command)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        # `threads` was checked as it parsed (`_parse_threads`), and click
+        # has already read ADATA_THREADS into it: the run reads no more.
+        with workers.configure(
+            kwargs.get("threads"), environment=False,
+            report=lambda message: console.print(literal(message)),
+        ):
+            return command(*args, **kwargs)
+
+    return run
 
 
 def _space_check_option():
@@ -424,6 +450,7 @@ def ls(
 # SUBSET command
 # ============================================================================
 @app.command()
+@_with_workers
 def subset(
     file: Path = typer.Argument(
         ...,
@@ -528,6 +555,7 @@ def subset(
 # CONCAT command
 # ============================================================================
 @app.command("concat")
+@_with_workers
 def concat(
     files: List[Path] = typer.Argument(
         ...,
@@ -726,6 +754,7 @@ def _given(ctx: typer.Context, flags: dict) -> List[str]:
 
 
 @app.command("convert", context_settings={"allow_extra_args": True})
+@_with_workers
 def convert(
     ctx: typer.Context,
     file: Path = typer.Argument(
@@ -1168,6 +1197,7 @@ def convert(
 # RECAST command
 # ============================================================================
 @app.command("recast")
+@_with_workers
 def recast(
     file: Path = typer.Argument(
         ...,
@@ -1297,7 +1327,7 @@ def set_index(
     keep_old: Optional[str] = typer.Option(None, "--keep-old", help="Column for old names (default: old index name, or index)"),
     drop_old: bool = typer.Option(False, "--drop-old", help="Discard the old index instead of retaining it"),
     make_unique: bool = typer.Option(False, "--make-unique", help="Add -1, -2, … to duplicate new names, as anndata does"),
-    chunk: int = _chunk_option(4096, "Maximum labels read per block, also capped by text bytes"),
+    chunk: int = _chunk_option(4096, "Labels read per block, raised to whole chunks where they fit the text budget"),
     no_space_check: bool = _space_check_option(),
 ) -> None:
     """Promote a column to the dataframe index, retaining the original names.
@@ -1324,6 +1354,7 @@ def set_index(
 # SPLIT command
 # ============================================================================
 @app.command("split")
+@_with_workers
 def split(
     file: Path = typer.Argument(
         ...,
@@ -1406,6 +1437,7 @@ def split(
 # EXPORT subcommands
 # ============================================================================
 @export_app.command("dataframe")
+@_with_workers
 def export_dataframe(
     file: Path = typer.Argument(
         ...,
@@ -1514,6 +1546,7 @@ def export_array(
 
 
 @export_app.command("sparse")
+@_with_workers
 def export_sparse(
     file: Path = typer.Argument(
         ...,
@@ -1668,7 +1701,9 @@ def export_image(
 # IMPORT subcommands
 # ============================================================================
 @import_app.command("dataframe")
+@_with_workers
 def import_dataframe(
+    ctx: typer.Context,
     file: Path = typer.Argument(
         ...,
         help="Path to the source .h5ad/.zarr store",
@@ -1701,7 +1736,7 @@ def import_dataframe(
         None,
         "--index-column",
         "-i",
-        help="Column to use as index; with --merge, comma-separated table key columns. Defaults to first column.",
+        help="Column to use as index; with --merge, the table's key columns, comma separated unless the text names one column whole. Defaults to first column.",
     ),
     categorical: Optional[str] = typer.Option(
         None,
@@ -1715,11 +1750,11 @@ def import_dataframe(
         help="Make text columns that repeat a value categoricals, as anndata does",
     ),
     merge: bool = typer.Option(False, "--merge", help="Attach columns by key, preserving source row order"),
-    on: Optional[str] = typer.Option(None, "--on", help="Source key columns, comma separated; defaults to the frame index"),
+    on: Optional[str] = typer.Option(None, "--on", help="Source key columns, comma separated unless the text names one column whole; defaults to the frame index"),
     how: Optional[str] = typer.Option(None, "--how", help="Merge join type: left (default) or inner (root AnnData obs/var)"),
     suffix: Optional[str] = typer.Option(None, "--suffix", help="Suffix only clashing incoming column names"),
     replace: bool = typer.Option(False, "--replace", help="Replace clashing data columns; unmatched rows become missing"),
-    chunk: int = _chunk_option(4096, "Rows per key/output block for --merge"),
+    chunk: int = _chunk_option(4096, "Rows per key/output block; --merge only"),
     threads: Optional[int] = _threads_option(),
 ) -> None:
     """
@@ -1746,16 +1781,18 @@ def import_dataframe(
         )
         if merge:
             from adata.commands.merge import merge_dataframe
-            from adata.core.join import selectors
 
+            # Key lists are resolved against the frame and the header: a
+            # name that holds a comma or edge spaces is one column.
             merge_dataframe(file, entry, input_file, output, inplace, console,
-                            on=selectors(on, "--on"), index_columns=selectors(index_column, "--index-column"),
+                            on=on, index_columns=index_column,
                             how="left" if how is None else how, suffix=suffix, replace=replace,
                             categorical=cat_list or (), auto_categorical=auto_categorical,
                             chunk=chunk, space_check=not no_space_check)
             return
-        if on is not None or how is not None or suffix is not None or replace:
-            raise ValueError("--on, --how, --suffix and --replace require --merge.")
+        if (on is not None or how is not None or suffix is not None or replace
+                or _given(ctx, {"chunk": "--chunk"})):
+            raise ValueError("--on, --how, --suffix, --replace and --chunk require --merge.")
         import_into(
             file,
             output,
@@ -1839,6 +1876,7 @@ def import_array(
 
 
 @import_app.command("sparse")
+@_with_workers
 def import_sparse(
     file: Path = typer.Argument(
         ...,

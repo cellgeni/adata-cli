@@ -49,6 +49,21 @@ def test_scan_checks_row_width_before_calling_a_composite_key_consumer(tmp_path)
         scan_table(path, on_rows=rows)
 
 
+def test_scan_resolves_its_index_and_exclusions_from_the_header(tmp_path):
+    path = tmp_path / "keys.csv"
+    path.write_text('value,"cell,id",sample\n1,a,s\n2,b,s\n')
+    headers = []
+
+    def resolve(header):
+        headers.append(header)
+        return "cell,id", ("sample",)
+
+    scan = scan_table(path, on_header=resolve, block_bytes=12)
+    assert headers and all(header == ["value", "cell,id", "sample"] for header in headers)
+    assert scan.index == "cell,id" and [column.name for column in scan.columns] == ["value"]
+    assert scan.dtype_of(scan.columns[0]) == "int64"
+
+
 def test_scan_can_exclude_every_column_from_value_typing(tmp_path):
     path = tmp_path / "keys.csv"
     path.write_text("id,sample\na,s\nb,s\nc,t\n")

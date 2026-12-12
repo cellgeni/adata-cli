@@ -76,12 +76,16 @@ def test_left_merges_match_pandas_and_preserve_every_matrix(new_store, tmp_path,
     source, _ = _source(new_store)
     original = _read(source)
     table = tmp_path / "metadata.csv"
-    table.write_text("id,value,flag,note\na,3,True,A\nb,7,False,B\nunused,9,True,C\n")
+    table.write_text("id,value,flag,note,group\na,3,True,A,g1\nb,7,False,B,g1\nunused,9,True,C,g2\n")
     output = tmp_path / ("out.zarr" if source.is_dir() else "out.h5ad")
     result = _invoke(source, table, output, frame=frame)
     assert result.exit_code == 0, _out(result)
-    incoming = pd.read_csv(table, index_col=0).astype({"value": "Int64", "flag": "boolean", "note": "string"})
+    incoming = pd.read_csv(table, index_col=0).astype({"value": "Int64", "flag": "boolean"})
     expected = _frame(original, frame).join(incoming, how="left", sort=False)
+    # Text with join gaps is a categorical of the values present, as anndata
+    # writes a pandas merge; g2, only an unused table row's, is no category.
+    for name in ("note", "group"):
+        expected[name] = expected[name].astype("category")
     got = _read(output)
     pd.testing.assert_frame_equal(_frame(got, frame), expected)
     np.testing.assert_array_equal(got.X, original.X)
@@ -179,6 +183,7 @@ def test_duplicate_table_keys_are_refused_even_if_unused(new_store, tmp_path, mo
     result = _invoke(source, table, output)
     assert result.exit_code == 1
     assert "Duplicate table key" in _out(result) and "rows 1 and 2" in _out(result)
+    assert f"key {key!r} in 'metadata.csv'" in _out(result)
     assert not output.exists() and not list(tmp_path.glob("*.adata-*"))
 
 
@@ -204,7 +209,8 @@ def test_invalid_merge_plans_do_not_copy_the_store(new_store, tmp_path, monkeypa
     assert not output.exists() and not list(tmp_path.glob("*.adata-*"))
 
 
-@pytest.mark.parametrize("options", [["--on", "retained"], ["--suffix", "_x"], ["--replace"], ["--how", "left"]])
+@pytest.mark.parametrize("options", [["--on", "retained"], ["--suffix", "_x"], ["--replace"], ["--how", "left"],
+                                     ["--chunk", "2"], ["-C", "4096"]])
 def test_merge_options_require_the_merge_flag(new_store, tmp_path, options):
     source, _ = _source(new_store)
     table = tmp_path / "metadata.csv"
@@ -396,6 +402,205 @@ def test_no_space_check_is_honoured_by_both_merge_preflights(new_store, tmp_path
     assert checks == [False, False]
 
 
+def _space_case(tmp_path, n=3000, extra=1000):
+    """A merge of every kind of column, with unmatched and unused rows."""
+    source, table, output = tmp_path / "in.h5ad", tmp_path / "metadata.csv", tmp_path / "out.h5ad"
+    names = [f"cell{i:06d}" for i in range(n)]
+    with open_store(source, "w") as store:
+        ew.write_dataframe_header(store.root, "obs", names, [])
+        ew.write_dataframe_header(store.root, "var", [f"g{j}" for j in range(4)], [])
+        ew.write_dense(store.root, "X", np.ones((n, 4), np.float32), replace=True)
+    keys = names[: n - n // 10] + [f"unused{i}" for i in range(extra)]
+    with table.open("w") as handle:
+        handle.write("id,count,score,flag,label,group,note\n")
+        for i, key in enumerate(keys):
+            handle.write(f"{key},{i},{i / 7:.6f},{i % 2 == 0},label{i},g{i % 5},{'x' * 30}\n")
+    return source, table, output
+
+
+def test_the_space_estimate_is_close_to_what_a_merge_writes(tmp_path, monkeypatch):
+    """The second check charged every column's reorder at once, at 96 bytes
+    a column a row, and twice the source: 13 times the disk a merge used,
+    so merges that fitted were refused."""
+    from adata.core import merge as writer
+    from adata.util.staging import disk_size
+
+    source, table, output = _space_case(tmp_path)
+    estimates, base, samples = [], [], []
+
+    def used():
+        return sum(path.stat().st_size for path in tmp_path.iterdir()
+                   if path.name.startswith("out.") and not path.name.endswith("lock"))
+
+    def spy(target, needed, check=True):
+        estimates.append(needed() if callable(needed) else needed)
+        base.append(used())
+
+    def sampled(original):
+        def call(*args, **kwargs):
+            samples.append(used())
+            return original(*args, **kwargs)
+        return call
+
+    monkeypatch.setattr(command, "check_free_space", spy)
+    # A column's reorder is on disk while it fills, beside the output so far.
+    monkeypatch.setattr(writer.ColumnSpool, "_fill", sampled(writer.ColumnSpool._fill))
+    monkeypatch.setattr(command, "set_column_order", sampled(command.set_column_order))
+    command.merge_dataframe(source, "obs", table, output, False, QUIET)
+    assert estimates[0] == disk_size(source) + disk_size(table)
+    # What the merge added once the mapping was made, its output included.
+    measured = max(max(samples) - base[1], output.stat().st_size)
+    assert measured <= estimates[1] <= 3 * measured
+
+
+def test_a_merge_that_fits_the_disk_is_not_refused(tmp_path, monkeypatch):
+    import shutil
+    from collections import namedtuple
+
+    source, table, output = _space_case(tmp_path)
+    command.merge_dataframe(source, "obs", table, tmp_path / "probe.h5ad", False, QUIET)
+    # The probe's output plus its scratch is under twice the output's size
+    # (`test_the_space_estimate_is_close_to_what_a_merge_writes`).
+    room = 2 * (tmp_path / "probe.h5ad").stat().st_size + 2 * (1 << 20)
+    usage = namedtuple("usage", "total used free")
+    for free, refused in ((room, False), (room // 8, True)):
+        monkeypatch.setattr(shutil, "disk_usage", lambda path, free=free: usage(1 << 40, 0, free))
+        target = output.with_name(f"out{free}.h5ad")
+        result = _invoke(source, table, target)
+        assert (result.exit_code == 1) == refused, _out(result)
+        assert target.exists() != refused
+        assert ("Not enough free space" in _out(result)) == refused
+        assert not list(tmp_path.glob("*.adata-*"))
+
+
+def test_categories_only_unused_table_rows_have_are_dropped_as_anndata_writes_a_pandas_merge(new_store, tmp_path):
+    """Categories came from every table row, so a category only an unused
+    row had was kept, where anndata writing a pandas merge has none."""
+    source, _ = _source(new_store)
+    original = _read(source)
+    table, output = tmp_path / "metadata.csv", tmp_path / ("out.zarr" if source.is_dir() else "out.h5ad")
+    table.write_text("id,group,code\na,g1,1\nb,g1,1\nunused,g2,2\nother,g3,3\n")
+    result = _invoke(source, table, output, "--categorical", "code")
+    assert result.exit_code == 0, _out(result)
+    merged = original.obs.join(pd.read_csv(table, index_col=0, dtype={"code": str}), how="left", sort=False)
+    ad.AnnData(obs=merged).write_h5ad(tmp_path / "oracle.h5ad")
+    expected = ad.read_h5ad(tmp_path / "oracle.h5ad").obs
+    got = _read(output).obs
+    pd.testing.assert_frame_equal(got[["group", "code"]], expected[["group", "code"]])
+    assert got.group.cat.categories.tolist() == ["g1"] and got.code.cat.categories.tolist() == ["1"]
+
+
+def test_long_source_keys_narrow_the_key_block_at_the_default_chunk(tmp_path):
+    """Keys of some 500 characters or more were refused unless --chunk was
+    lowered: a key block of 4,096 rows passed the text allowance."""
+    source, table, output = tmp_path / "in.h5ad", tmp_path / "metadata.csv", tmp_path / "out.h5ad"
+    names = ["K" * 700 + str(i) for i in range(5000)]
+    with open_store(source, "w") as store:
+        ew.write_dataframe_header(store.root, "obs", names, [])
+        ew.write_dataframe_header(store.root, "var", ["g"], [])
+    table.write_text("id,value\n" + "".join(f"{name},{i}\n" for i, name in enumerate(names[::-1])))
+    result = runner.invoke(app, ["import", "dataframe", str(source), "obs", str(table), "-o", str(output), "--merge"])
+    assert result.exit_code == 0, _out(result)
+    assert _read(output).obs["value"].tolist() == list(range(4999, -1, -1))
+
+
+def test_a_duplicate_composite_key_is_named_by_its_fields(tmp_path):
+    source, table, output = tmp_path / "in.h5ad", tmp_path / "metadata.csv", tmp_path / "out.h5ad"
+    with open_store(source, "w") as store:
+        obs = ew.write_dataframe_header(store.root, "obs", ["a", "b"], ["sample"])
+        ew.write_string_array(obs, "sample", ["s1", "s1"])
+    table.write_text("sample,cell,value\ns1,a,1\ns2,a,2\ns1,a,3\n")
+    result = _invoke(source, table, output, "--on", "sample,_index", "-i", "sample,cell")
+    assert result.exit_code == 1
+    assert "Duplicate table key ('s1', 'a') in 'metadata.csv' at data rows 1 and 3" in _out(result)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("name", ["cell,id", "id "])
+def test_a_key_column_named_with_a_comma_or_spaces_is_one_column(tmp_path, name):
+    """`-i` and `--on` were split on commas and stripped, so a column named
+    "cell,id" or "id " could not be a key."""
+    source, table, output = tmp_path / "in.h5ad", tmp_path / "metadata.csv", tmp_path / "out.h5ad"
+    with open_store(source, "w") as store:
+        obs = ew.write_dataframe_header(store.root, "obs", ["r0", "r1", "r2"], [name])
+        ew.write_string_array(obs, name, ["b", "a", "z"])
+    pd.DataFrame({name: ["a", "b"], "value": [1, 2]}).to_csv(table, index=False)
+    result = _invoke(source, table, output, "--on", name, "-i", name)
+    assert result.exit_code == 0, _out(result)
+    assert _read(output).obs["value"].tolist() == [2, 1, pd.NA]
+
+
+@pytest.mark.parametrize("side", ["table", "source"])
+def test_a_key_list_that_names_nothing_explains_names_with_commas_or_spaces(tmp_path, side):
+    source, table, output = tmp_path / "in.h5ad", tmp_path / "metadata.csv", tmp_path / "out.h5ad"
+    with open_store(source, "w") as store:
+        obs = ew.write_dataframe_header(store.root, "obs", ["a"], ["id "])
+        ew.write_string_array(obs, "id ", ["a"])
+    table.write_text('"id ",value\na,1\n')
+    option = ["-i", "id"] if side == "table" else ["--on", "id", "-i", "id "]
+    result = _invoke(source, table, output, *option)
+    assert result.exit_code == 1
+    assert "must be given whole" in _out(result) and "'id '" in _out(result)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("refuse", [False, True])
+def test_every_column_is_checked_before_the_output_is_opened(tmp_path, monkeypatch, refuse):
+    from adata.core.merge import ColumnSpool
+
+    source, table, output = tmp_path / "in.h5ad", tmp_path / "metadata.csv", tmp_path / "out.h5ad"
+    with open_store(source, "w") as store:
+        ew.write_dataframe_header(store.root, "obs", ["a", "b", "c"], [])
+        ew.write_dataframe_header(store.root, "var", ["g"], [])
+    table.write_text("id,one,two,three\na,1,x,1.5\nb,2,y,2.5\n")
+    events = []
+    check, copy = ColumnSpool.check, command.copy_for_index
+
+    def checked(spool, name, counts, **kwargs):
+        events.append(("check", name, kwargs["backend"], kwargs["zarr_format"]))
+        if refuse and name == "two":
+            raise ValueError("refused by check")
+        return check(spool, name, counts, **kwargs)
+
+    monkeypatch.setattr(ColumnSpool, "check", checked)
+    monkeypatch.setattr(command, "copy_for_index", lambda *args: (events.append("copy"), copy(*args)))
+    result = _invoke(source, table, output)
+    if refuse:
+        assert result.exit_code == 1 and "refused by check" in _out(result)
+        assert "copy" not in events and not output.exists()
+        assert not list(tmp_path.glob("*.adata-*"))
+    else:
+        assert result.exit_code == 0, _out(result)
+        first = [event[1] for event in events[:3]]
+        assert first == ["one", "two", "three"] and events[3] == "copy"
+        assert all(event[2:] == ("hdf5", None) for event in events[:3])
+
+
+@pytest.mark.parametrize("fmt", [None, 2, 3])
+def test_the_check_is_given_the_outputs_own_zarr_format(tmp_path, monkeypatch, fmt):
+    from adata.core.merge import ColumnSpool
+
+    source = tmp_path / ("in.h5ad" if fmt is None else "in.zarr")
+    table, output = tmp_path / "metadata.csv", tmp_path / "out.zarr"
+    with open_store(source, "w", zarr_format=fmt) as store:
+        ew.write_dataframe_header(store.root, "obs", ["a", "b"], [])
+        ew.write_dataframe_header(store.root, "var", ["g"], [])
+    table.write_text("id,value\na,1.5\n")
+    formats, check = [], ColumnSpool.check
+
+    def checked(spool, name, counts, **kwargs):
+        formats.append((kwargs["backend"], kwargs["zarr_format"]))
+        return check(spool, name, counts, **kwargs)
+
+    monkeypatch.setattr(ColumnSpool, "check", checked)
+    result = _invoke(source, table, output)
+    assert result.exit_code == 0, _out(result)
+    with open_store(output, "r") as written:
+        actual = written.zarr_format
+    # The command's own check, and the writer's again as it writes.
+    assert set(formats) == {("zarr", actual)} and actual == (fmt or 3)
+
+
 @pytest.mark.parametrize("bad", ["category", "unsigned-category", "mask", "utf8"])
 def test_malformed_source_keys_are_refused_before_copying(tmp_path, monkeypatch, bad):
     """Unsigned categorical codes must not wrap to the missing-value code."""
@@ -424,6 +629,35 @@ def test_malformed_source_keys_are_refused_before_copying(tmp_path, monkeypatch,
     assert result.exit_code == 1 and not output.exists()
     if bad in ("category", "unsigned-category"):
         assert "invalid categorical code" in _out(result)
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("columns", [1, 6])
+def test_the_mapping_is_validated_and_sorted_once_whatever_the_column_count(tmp_path, monkeypatch, columns):
+    """Each column's write validated the mapping and sorted it by table row
+    again, about two fifths of a column's time."""
+    from adata.core import merge as writer
+
+    source, table, output = tmp_path / "in.h5ad", tmp_path / "metadata.csv", tmp_path / "out.h5ad"
+    with open_store(source, "w") as store:
+        ew.write_dataframe_header(store.root, "obs", [f"c{i % 50}" for i in range(200)], [])
+        ew.write_dataframe_header(store.root, "var", ["g"], [])
+    names = [f"v{j}" for j in range(columns)]
+    table.write_text("id," + ",".join(names) + "\n" + "".join(
+        f"c{i}," + ",".join(str(i + j) for j in range(columns)) + "\n" for i in range(40)))
+    validated, ordered = [], []
+    validate, order = writer.validate_mapping, writer.join_order
+
+    def counted(mapping, *args, **kwargs):
+        ordered.append(1)
+        return order(mapping, *args, **kwargs)
+
+    monkeypatch.setattr(writer, "validate_mapping", lambda mapping: (validated.append(1), validate(mapping))[1])
+    monkeypatch.setattr(writer, "join_order", counted)
+    monkeypatch.setattr(command, "join_order", counted)
+    command.merge_dataframe(source, "obs", table, output, False, QUIET)
+    assert len(validated) == 1 and len(ordered) == 1
+    assert list(_read(output).obs.columns) == names
 
 
 @pytest.mark.perf
