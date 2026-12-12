@@ -44,9 +44,11 @@ uv run python -m benchmarks.report results.json
 ```
 
 Test markers:
-- `integration` tests build uv environments with real anndata releases (0.7.8
-  to 0.13) and the oracles (scanpy, PyTables and others), all pinned exactly
-  in `tests/reference_stores.py`, so they need the network on the first run.
+- `integration` tests need what the unit suite does not. Most build uv
+  environments with real anndata releases (0.7.8 to 0.13) and the oracles
+  (scanpy, PyTables and others), all pinned exactly in
+  `tests/reference_stores.py`, so they need the network on the first run;
+  `tests/test_image.py` needs Docker and an image, named in `ADATA_IMAGE`.
   Every file that has them is run by one of CI's integration jobs, and a
   new one must be added to one (`test_release_pipeline.py` checks).
 - `perf` marks the cost guards (all of `tests/test_performance.py`, and a
@@ -68,14 +70,21 @@ CI (`.github/workflows/tests.yml`) runs on every pull request:
   inside a function is caught only on the paths it runs;
 - the unit suite at each direct dependency's floor, on 3.12 and 3.13, with
   every other package held at the version `uv.lock` pins;
-- the `integration` tests, in two jobs: `anndata 0.7.8-0.13 compatibility`
-  (`test_anndata_versions.py`, `test_concat_versions.py`) and `converters
-  against external readers` (`test_external_readers.py`, `test_loom.py`).
-  `.github/scripts/check_ran.py` fails each if a case skips that it does
-  not allow by name;
+- the `integration` tests, in three jobs:
+  `anndata 0.7.8-0.13 compatibility` (`test_anndata_versions.py`,
+  `test_concat_versions.py`), `converters against external readers`
+  (`test_external_readers.py`, `test_loom.py`) and `container image`
+  (`test_image.py`, below). `.github/scripts/check_ran.py` fails each if a
+  case skips that it does not allow by name;
 - `workflow lint` (actionlint and zizmor, and a check of the Node.js each
-  pinned action runs on) and `container image`, which builds the Docker
-  image and smoke-tests it.
+  pinned action runs on);
+- `container image`: every step `quay-on-tag.yml` runs before Quay's login,
+  word for word (`test_packaging.py` checks). One build of linux/amd64 and
+  linux/arm64, with an SBOM and provenance, into a registry of the job's
+  own; the build context and each platform's SBOM checked; and
+  `.github/scripts/smoke-image.sh` on each platform. Then the release's
+  copy to Quay as a `--dry-run`, and `test_image.py` converting with each
+  extra on each platform.
 
 Don't import click: typer 0.26 and later no longer install it. Compare the
 enums typer hands back (such as `ParameterSource`) by `.name`.

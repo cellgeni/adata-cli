@@ -361,6 +361,37 @@ def test_each_image_job_builds_every_platform_with_an_sbom_and_runs_each(workflo
     assert 'smoke-image.sh "$CANDIDATE@$DIGEST" "$VERSION" "$platform"' in smoke["run"]
 
 
+def test_the_pull_requests_image_job_converts_with_each_extra_on_every_platform():
+    """F242: the image job ran neither extra, on either platform. It runs
+    tests/test_image.py, whose cases are each extra on each platform the
+    image jobs build, the same cases wherever pytest collects them
+    (test_release_pipeline.py collects them without the job's variables),
+    and it checks with check_ran.py that every one of them ran: none may
+    skip."""
+    from tests import test_image
+
+    assert sorted(test_image.PLATFORMS) == sorted(PLATFORMS.split(","))
+    steps = _load("tests.yml")["jobs"]["image"]["steps"]
+    (run,) = [s for s in steps if "tests/test_image.py" in s.get("run", "")]
+    (check,) = [s for s in steps if "check_ran.py" in s.get("run", "")]
+    assert steps.index(run) < steps.index(check) and check.get("if") == "always()"
+    assert "--junitxml=image-results.xml" in run["run"]
+    args = check["run"].split()
+    assert args[args.index(".github/scripts/check_ran.py") + 1] == "image-results.xml"
+    assert "--skip-allowed" not in args
+
+    environ = {k: v for k, v in os.environ.items() if not k.startswith("ADATA_IMAGE")}
+    collected = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-qqq", "-p", "no:cacheprovider",
+         "-m", "integration", "tests/test_image.py"],
+        cwd=ROOT, env=environ, capture_output=True, text=True,
+    )
+    (count,) = re.findall(r"^tests/test_image\.py: (\d+)$", collected.stdout, re.M)
+    tests = [name for name in vars(test_image) if name.startswith("test_")]
+    assert int(count) == len(tests) * len(test_image.PLATFORMS) == 4
+    assert args[args.index("--at-least") + 1] == count
+
+
 def _release_only(step) -> bool:
     """Quay's login and the copy to Quay: what only a release runs."""
     return "secrets." in str(step) or "imagetools create" in step.get("run", "")

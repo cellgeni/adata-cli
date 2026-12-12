@@ -630,22 +630,15 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          ADATA_IMAGE="$CANDIDATE@$DIGEST" ADATA_IMAGE_PLATFORMS="$PLATFORMS" \
+          ADATA_IMAGE="$CANDIDATE@$DIGEST" \
             uv run pytest -v -W default tests/test_image.py -m integration \
             --junitxml=image-results.xml
 
-      - name: Confirm the cases actually ran
+      # Both extras on both platforms. A case skips when no image is named,
+      # and a skip passes as surely as a pass, so none may skip.
+      - name: Confirm every case ran
         if: always()
-        run: |
-          python3 - <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          root = ET.parse("image-results.xml").getroot()
-          suite = root.find("testsuite") if root.tag == "testsuites" else root
-          ran = int(suite.get("tests", 0)) - int(suite.get("skipped", 0))
-          print(f"{ran} image cases ran")
-          if ran < 4:
-              sys.exit(f"expected both extras on both platforms, 4 cases; {ran} ran")
-          PY
+        run: python3 .github/scripts/check_ran.py image-results.xml --at-least 4
 
   # Builds a store with each anndata release that tests/reference_stores.py
   # pins, 0.7.8 to 0.13, and checks the CLI against it:

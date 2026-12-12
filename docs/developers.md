@@ -287,22 +287,33 @@ ADATA_REQUIRE_VERSION_FIXTURES=1 uv run pytest tests/test_anndata_versions.py -m
 ```
 
 `integration` tests need the network on their first run, to build their
-environments. CI runs the unit suite and the cost guards on Python 3.12,
-3.13 and 3.14, and the unit suite again at each dependency's floor (with
-every other package at the version `uv.lock` pins), and sends the unit
-suite's coverage to Codecov. It runs the tests that depend on the
-filesystem on macOS, where it folds case, and the anndata-release and
-external-reader tests as jobs of their own; those jobs and the macOS one
-fail if a case skips that they do not allow by name, and every file with
-`integration` tests belongs to one of them. It lints the workflows, and
-reads the Node.js each pinned action runs on, and builds and smoke-tests
-the image. It also installs the package alone from a fresh resolution,
-without the lock, imports every module and runs `convert`, so a
-module-level import of something undeclared fails there. Don't import click, which typer 0.26
-and later no longer install. House style: test names read as sentences, a regression test's
-docstring says what used to go wrong, and comments say why. No linter or
-formatter runs on the code (CI lints only the workflows); match the code
-around you.
+environments, but for `test_image.py`'s, which need Docker and an image,
+named in `ADATA_IMAGE`. CI runs the unit suite and the cost guards on
+Python 3.12, 3.13 and 3.14, and the unit suite again at each dependency's
+floor (with every other package at the version `uv.lock` pins), and sends
+the unit suite's coverage to Codecov. It runs the tests that depend on the
+filesystem (`test_write_safety.py`, `test_staging.py`,
+`test_zarr_safety.py`, `test_split_names.py`) on macOS, where it folds
+case. The `integration` tests run in three jobs of their own: the
+anndata releases (`test_anndata_versions.py`, `test_concat_versions.py`),
+the external readers (`test_external_readers.py`, `test_loom.py`) and the
+image (`test_image.py`, below). Those jobs and the macOS one fail if a
+case skips that they do not allow by name (`.github/scripts/check_ran.py`),
+and every file with `integration` tests belongs to one of them. CI lints
+the workflows, and reads the Node.js each pinned action runs on. It builds
+the image with every step `quay-on-tag.yml` runs before Quay's login, word
+for word (`test_packaging.py` checks): linux/amd64 and linux/arm64 in one
+build, with an SBOM and provenance, into a registry of the job's own, the
+build context and each platform's SBOM checked, and
+`.github/scripts/smoke-image.sh` on each platform. Then it rehearses the
+release's copy to Quay with `--dry-run`, and converts with each extra on
+each platform (`test_image.py`). It also installs the package alone from
+a fresh resolution, without the lock, imports every module and runs
+`convert`, so a module-level import of something undeclared fails there.
+Don't import click, which typer 0.26 and later no longer install. House
+style: test names read as sentences, a regression test's docstring says
+what used to go wrong, and comments say why. No linter or formatter runs
+on the code (CI lints only the workflows); match the code around you.
 
 [Testing](reference/testing.md) has the detail: what each file covers, what the
 guards count and why, and the anndata releases checked.

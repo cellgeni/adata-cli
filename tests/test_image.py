@@ -3,15 +3,18 @@ built for.
 
 The `container image` job builds the image for every platform it is
 published for and runs this file against it, naming the image in
-`ADATA_IMAGE` (a reference Docker can pull) and the platforms in
-`ADATA_IMAGE_PLATFORMS`. The inputs are the suite's own fixtures. The image
-converts them as the caller, on a read-only root filesystem, as Singularity
-and Nextflow run it, and anndata reads back what it wrote.
+`ADATA_IMAGE` (a reference Docker can pull). Each test runs on each of
+`PLATFORMS`, whatever the environment holds, so pytest collects the same
+cases wherever it runs, and the job checks that every one ran. The inputs
+are the suite's own fixtures. The image converts them as the caller, on a
+read-only root filesystem, as Singularity and Nextflow run it, and anndata
+reads back what it wrote.
 
-To run it against an image of your own:
+To run it against an image of your own, which `docker build` makes for this
+machine's platform alone, select that platform (`-k amd64` on x86-64):
 
     docker build -t adata-cli:local .
-    ADATA_IMAGE=adata-cli:local uv run pytest tests/test_image.py -m integration
+    ADATA_IMAGE=adata-cli:local uv run pytest tests/test_image.py -m integration -k arm64
 """
 
 from __future__ import annotations
@@ -30,16 +33,14 @@ pytestmark = pytest.mark.integration
 ad = pytest.importorskip("anndata")
 
 IMAGE = os.environ.get("ADATA_IMAGE")
-PLATFORMS = os.environ.get("ADATA_IMAGE_PLATFORMS", "").replace(",", " ").split()
-#: What `uname -m` says on each platform, so a run on the wrong one fails.
-MACHINES = {"linux/amd64": "x86_64", "linux/arm64": "aarch64"}
+#: The platforms the image jobs build (tests/test_packaging.py checks), each
+#: with what `uname -m` says there, so a run on the wrong one fails.
+PLATFORMS = {"linux/amd64": "x86_64", "linux/arm64": "aarch64"}
 
 
 def _docker(platform, *args, data: Path | None = None) -> subprocess.CompletedProcess:
-    command = ["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
-               "--read-only", "--tmpfs", "/tmp"]
-    if platform:
-        command += ["--platform", platform]
+    command = ["docker", "run", "--rm", "--platform", platform,
+               "--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--tmpfs", "/tmp"]
     if data is not None:
         command += ["-v", f"{data}:/data"]
     done = subprocess.run([*command, IMAGE, *args], capture_output=True, text=True)
@@ -47,13 +48,12 @@ def _docker(platform, *args, data: Path | None = None) -> subprocess.CompletedPr
     return done
 
 
-@pytest.fixture(params=PLATFORMS or [None], ids=lambda p: p or "native")
+@pytest.fixture(params=sorted(PLATFORMS))
 def platform(request):
     if IMAGE is None:
         pytest.skip("ADATA_IMAGE names no image to run")
-    if request.param is not None:
-        machine = _docker(request.param, "uname", "-m").stdout.strip()
-        assert machine == MACHINES[request.param], f"{request.param} ran on {machine}"
+    machine = _docker(request.param, "uname", "-m").stdout.strip()
+    assert machine == PLATFORMS[request.param], f"{request.param} ran on {machine}"
     return request.param
 
 
