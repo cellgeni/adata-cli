@@ -33,205 +33,79 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 (integration branch `codex/0.18`)
 
+The plan of record is `plans/0.18-release.md`. The ten feature PRs are merged
+into `codex/0.18` in dependency order, on the 0.17.13 baseline (`0d8c736`):
+#173, #175, #176, #177, #178, #174, #179, #184, #180 and #185 (`06078e7`).
+Each had an independent review against pandas/anndata oracles and the AGENTS
+rules. Its fixes landed on the lowest branch that owned the code and were
+merged upward, with CI green on every head. The merged tree passed 6,269 unit
+tests and all 342 cost guards locally. Nothing is released and there is no
+version bump.
 
-### 0.18 dataframe inner merge (#169)
-
-Work is isolated on `codex/0.18-inner`, above the B11-integrated left merge
-(`82975f9`). `--how inner` supports root AnnData obs/var and subsets aligned
-matrices, frames, pairwise axes and raw inside the merge's staged write.
-Var selections match raw's independent names. Empty matches, nested frames
-and MuData inner axes are refused before opening the destination.
-
-- [x] Extract a validated subset plan/open-root writer and stream existing
-  frame values, categorical narrowing and colors. Selections and category
-  positions use named scratch; sort runs and mappings close between columns.
-  Sparse matrix writers retain their existing axis-pointer/remap metadata.
-- [x] 795 inner/subset/docs checks and 12 pinned AnnData reader checks passed
-  (two read-only-version skips); all 309 cost guards passed (one skipped).
-- [x] Final 859 merge/docs checks, including bounded categorical mappings
-  and oversized-chunk preflight, passed. The final cost run passed 311
-  guards and skipped one; an existing
-  split RSS guard exceeded its 32 MB allowance once (135 versus 93 MB),
-  then passed unchanged in isolation and on the B11 base. Its threshold
-  is unchanged; current-head CI remains required.
-- [x] Combined unit run: 5,713 passed, 9 skipped; the 90% coverage gate
-  passed before the final resource/preflight refinements, which the 859
-  checks above verify. CI will repeat the full gates on the final commit.
-- [ ] Review and CI on the complete draft; no release action.
-
-### 0.18 dataframe left merge (#169)
-
-Work is isolated on `codex/0.18-merge`, combining set-index's frame helpers
-and the column writer. `import dataframe --merge` attaches CSV columns by
-one or more lexical keys, retaining source rows, order and indexes. Table
-keys must be unique, including unused rows; repeated source keys are valid.
-Name clashes require `--suffix` or `--replace`. The ordinary whole-frame
-replacement mode is unchanged. The B11-based inner extension is above.
-
-- [x] Integrate B9's bounded CSV scanner with key spooling in its first
-  pass and typed column spools in its second, under one staging transaction.
-- [x] Check pandas/anndata results across HDF5 and both Zarr formats,
-  nested/aligned/MuData frames, clash policies, gaps and interrupted writes.
-  All five merge cost guards passed, including source and unused-table
-  growth and the two-pass contract.
-- [x] Full combined unit run: 5,626 passed, 9 skipped, 96.40% coverage.
-  All 163 feature tests passed after the final unsigned-category-code
-  check, which prevents an invalid code wrapping to a missing key.
-- [x] Full combined cost suite: 299 passed, 1 skipped, after the final
-  categorical-code check. CI on the complete draft remains the next gate.
-- [x] Review fixes on the merged writer (7019a88) and keys (a7a6c8e): one
-  `join_order` for every column; each column's `check` before the output
-  is opened, with the output's own Zarr format; a free-space estimate of
-  the spools, the largest column's reorder and one source copy (1.5-1.7x a
-  measured merge, from about 13x); categories only unused table rows have
-  are dropped; text gaps are categoricals (`--no-auto-categorical` keeps a
-  nullable-string-array); long source keys narrow the key block; duplicate
-  keys are named; whole-name key columns (`cell,id`, `id `); `--chunk`
-  refused without `--merge`.
-
-### 0.18 set-index
-
-Work is isolated on `codex/0.18-set-index`, combining the sample frame
-transforms and bounded keys. The command retains original names by default,
-refuses missing/duplicate labels before copying, and updates aligned
-dataframe indexes with their axis. A plain string column is promoted by
-metadata alone after the staged copy. MuData waits for explicit map support.
-
-- [x] Implement staged planning, name promotion and aligned index updates.
-- [x] Full unit run: 5,138 passed, 9 skipped, 96.45% coverage on Python
-  3.12.13; all 261 combined cost guards passed. After the final Zarr-copy
-  alias preflight, all 166 set-index feature checks passed.
-- [x] Integrate B9 and the common frame reader's row/chunk preflight,
-  preserving set-index's explicit row limit and missing-label validation.
-
-### 0.18 sample identity (#168)
-
-Implemented on `codex/0.18-sample`, based on the worker foundation. The API
-uses `--key` for samples and `--dataset-key` for a plain HDF5 matrix.
-Legacy HDF5 `--key` commands without sample operations retain their meaning
-with a deprecation warning until 1.0.0. All AnnData importers declare their output obs namespaces so name
-clashes are refused before conversion. The staged transform preserves original
-names, writes the sample categorical and updates aligned dataframe indexes
-without another matrix copy.
-
-- [x] Implement options, converter preflight and streamed frame transforms.
-- [x] Revise the interface to `--key` / `--dataset-key` with legacy HDF5
-  compatibility; 774 conversion, docs and relevant cost checks passed.
-- [x] Before the key-option revision, full unit suite: 4,925 passed, 9 skipped; coverage 96.50% on
-  Python 3.12.13. All 253 cost guards passed, including the sample-name
-  matrix-read and bounded categorical lookup guards.
-- [x] Integrate merged B9 readers. Name blocks check the underlying values
-  or categorical labels before reading, including physical chunk limits and
-  fixed-width nullable values; the output allowance includes decoded text.
-
-### 0.18 dataframe merge writer (#169)
-
-Work is isolated on `codex/0.18-merge-writer`, above the bounded-key
-foundation. Typed blocks spool once to raw values and disk row references;
-byte-bounded external sorts restore source row order without a whole column
-or row map in memory. Values are read in table order, avoiding random scratch
-reads on shuffled tables. Idle column spools keep no files or buffers, so a
-table reader can feed several columns in its existing second pass. The sort
-fan-in accounts for long values. One column writes at a time through `RowWriter`.
-
-- [x] Preserve numeric precision, categorical order, source layout and masks;
-  introduce typed missing values for unmatched left rows. Nullable strings
-  require anndata 0.11 or newer; nullable integers/bools read from 0.8.
-- [x] Verify pandas/anndata oracles, cross-backend writes and failure cleanup:
-  283 focused checks passed. All 280 cost guards passed (1 skipped), including
-  bounded memory, sequential scratch reads and one write per output unit.
-  Twelve pinned-reader checks passed; anndata 0.7 was skipped as read-only.
-- [x] Full unit suite after B9 integration: 5,179 passed, 9 skipped;
-  96.45% coverage on Python 3.12.13.
-- [x] Integrate B9's completed audit merge (`52c2edd`).
-- [ ] Wire frame/clash planning and the CSV reader; extract the
-  inner-join subset writer after B11. No merge CLI is exposed by this change.
-
-### 0.18 bounded keys (#169 and set-index)
-
-Work is isolated on `codex/0.18-keys`. Keys are sorted in byte-bounded runs,
-with their boundaries on disk and fixed fan-in merges. Source/table row
-mappings and name uniqueness remain on disk too. Composite identifiers use
-length-prefixed UTF-8 fields; missing source keys remain distinct from empty
-strings. Repeated source keys support many-to-one matching, while duplicate
-table keys are refused even if unused.
-
-- [x] Implement sorting, membership, uniqueness and source-ordered mappings.
-- [x] 34 key tests passed, including pandas/anndata oracles, failure
-  cleanup and memory/file-count guards; 576 docs checks passed.
-- [ ] Integrate audited CSV readers after B9; inner joins follow B11.
-
-### 0.18 Matrix Market workers
-
-Work is isolated on `codex/0.18-mtx`, based on the gzip branch with B9
-and B10 integrated. The caller reads and writes; workers parse bounded
-text pieces or format/compress entry pieces. The shared worker allowance
-includes temporary arrays, text expansion and completed results. Long
-lines retain B9's cap and run inline if they cannot fit. Gzip exports write
-ordered complete members; one worker keeps the ordinary gzip stream.
-
-- [x] Wire the common import/export codec and both MTX export callers.
-- [x] Validate 1,581 affected-path tests with MTX codecs at one and four
-  workers; 283 full-suite cost guards passed (1 skipped). Six pinned scanpy
-  readbacks passed. The R Matrix reader check is added but awaits Rscript.
-- [x] Review fix: each input block's parse spans are gathered back into one
-  triple, so an unsorted import writes each scratch bucket once per block
-  again at any `--threads` (a 20 MB by-gene file: 157 writes back to 4).
-- [x] Changed from 0.17: MTX entry errors are chosen 256 KiB of lines at a
-  time in file order (fields, then numbers, then ranges), the same at any
-  `--threads`, where 0.17 counted a 16 MiB block's fields first. Documented
-  under Worker threads and pinned in `test_mtx_workers.py`.
-- [ ] Measure end-to-end Lustre/local benefit in Job S before inclusion.
-  Fractional-MTX and CSV process prototypes remain a separate Job T gate.
-
-### 0.18 sparse read sizing
-
-Work is isolated on `codex/0.18-read-sizing`, above the gzip writer and the
-merged B11 audit (`b470486`). Source reads in concat/recast use the common
-32 MiB byte floor; scratch buckets keep their existing limits. CSR concat
-coalesces whole small rows and bounds temporaries for long empty runs.
-
-- [x] Account for data/index widths and widened casts, while preserving
-  output layout and separating reads from bucket planning and bucket reads.
-- [x] scipy/anndata and physical-I/O checks; full unit coverage: 5,047
-  passed, 9 skipped, 96.38%; cost guards: 287 passed, 1 skipped, Python
-  3.12.13. Scatter/count/sort batches retain their original sizes; source
-  buffers are released before the next block is read.
-- [x] Review fix: reads count both copies of an array being widened
-  (`storage.widened_bytes`; int32 indices held 12 bytes an entry, so the
-  transpose's first pass peaked at 1.5x the floor), and the sparse cast
-  check holds its floor-sized read but casts a `--chunk` at a time (a lossy
-  float64 check had peaked at 8.75x). Both guarded by peak allocations.
-- [ ] Record end-to-end local/Lustre evidence with the final baseline.
-
-### 0.18 worker foundation
-
-Work is isolated on `codex/0.18-workers`, based on `214c623` (B10 merged).
-The 0.17 audit work continues independently.
-
-- [x] Command-scoped worker configuration, affinity/scheduler limits,
-  ordered task queues and a shared byte allowance.
-- [x] Shared `--threads` / `ADATA_THREADS` options and documentation.
-- [x] Worker/CLI and docs checks (598 passed), unit coverage (4,842 passed,
-  9 skipped; 96.51%) and cost guards (249 passed), Python 3.12.13.
-- [x] Parallel eligible HDF5 gzip writer implemented on `codex/0.18-gzip`,
-  stacked on the worker foundation, including the 10x and loom exporters.
-  The dense importers write through `RowWriter` too, but gain nothing.
-- [ ] Possible follow-up: sub-slab tiling for dense imports. `convert --dense`
-  from loom or HDF5 chunks its matrix a whole slab at a time, so no write
-  covers two chunks and none is compressed on the workers; `recast --layout
-  dense` writes an HDF5 matrix unchunked and uncompressed.
-- [x] Gzip value/filter/cache/failure and command oracles: 119 passed; full
-  unit suite: 4,960 passed, 9 skipped; cost guards: 250 passed, plus the new tiny-chunk memory guard.
-- [ ] Run the planned cluster comparisons; the local 32 MiB chunk-write
-  probe at four workers measured 3.81x for sparse values, 3.11x for loom
-  tiles and 1.34x for empty loom tiles. These are kernel timings, not
-  end-to-end release claims. The full probe data is in
-  `benchmarks/lustre/results/2026-12-gzip-local.json`.
-- [ ] Remaining 0.18 workstreams in the approved plan; no version bump or
-  release yet.
-
+- [x] Worker foundation (#173): `--threads` / `ADATA_THREADS`, command-scoped
+  workers with affinity and scheduler caps. Review fixes: a run no longer leaks
+  after a failed parse; blank `ADATA_THREADS` means unset, with one parser.
+- [x] Parallel HDF5 gzip (#174): complete eligible chunks are compressed on
+  workers and written on the caller, byte for byte as HDF5 does. Review fixes:
+  chunk offsets are planned lazily; `RowWriter` realigns after a mid-chunk
+  start (concat's later inputs). `commands.md` lists the commands that can
+  benefit. Dense imports write one chunk per slab and gain nothing.
+- [x] Matrix Market workers (#179): ordered multi-member gzip and span
+  parsing. Review fixes: one triple per input block again (a by-gene import
+  had made 40–64× more scratch writes). Errors are reported per 256 KiB span,
+  the same at any `--threads`, and this is documented.
+- [x] Sparse read sizing (#184): source reads coalesce toward 32 MiB, with
+  sort and bucket batches unchanged. Review fixes: widened copies count
+  against the budget, and the cast check holds its read, not its casts
+  (8.75× → 1.02× the floor).
+- [x] Sample identity (#168, #176): `convert --key`, `--index-unique`,
+  `--label`, `--keep-obs-names` and `--dataset-key`. Legacy HDF5 `--key
+  DATASET` warns until 1.0.0. Review fixes: Zarr index renames encode each
+  unit once (25 s → 2.1 s at 1.6M cells); a categorical index stays
+  categorical (linear decode); ASCII indexes are rebuilt; layout and
+  `--compression` are kept.
+- [x] Bounded keys (#175) and set-index (#177). Review fixes: unbuffered key
+  probes (Lustre); a Zarr case alias between an aligned frame's index and the
+  new column is refused (it had dropped the index and exited 0); shards are
+  encoded once; float names match anndata's setter; plan first, then a
+  free-space check sized to the work.
+- [x] Dataframe merge (#169): column writer (#178), left (#180) and inner
+  (#185) joins. Review fixes:
+  - text gaps are a categorical with code -1, which anndata 0.8–0.10 read;
+  - long values keep the template's chunks;
+  - the join is sorted once for all columns (200k rows × 16 columns:
+    93 s → 18 s), and the space estimate is 1.5–1.7× use (was ~13×);
+  - categories only unused table rows had are dropped;
+  - text blocks are cut by width;
+  - refusals come before the output exists, and `subset`'s behaviour is
+    unchanged.
+- [x] The agreed CLI checked end to end on a trial build of all ten:
+  sample conversion → concat → left and inner joins against anndata/pandas.
+  Recheck on the final candidate.
+- [x] Job R (736301) done: the direct reader is deferred from 0.18. Its
+  Lustre O_DIRECT default matched h5py on raw reads of anndata-written stores,
+  so `subset` gained nothing and `subset_var` used 2.8× the memory. Reads are
+  about a quarter of `subset`'s time, so even instant reads can't reach 1.5×.
+  Details: `plans/0.18-storage-review.md`.
+- [x] Job T competitors written (#181): DuckDB CSV and fractional-MTX
+  exporters, byte-identical to adata, plus `job_t.sh`. #182's DuckDB join is
+  updated for the reviewed merge. Both stay open as benchmark-only probes.
+- [x] Job S script written (`codex/0.18-job-s`, not yet pushed): 0.17.13
+  against the candidate at 1/4/8 workers, Lustre and `/tmp`, three rounds,
+  outputs checked against the baseline.
+- [ ] Full CI on the combined candidate, then Jobs S and T on the farm. Keep
+  each optimisation only if it clears ≥1.5× speed or ≤½ peak memory on both
+  tiers with equal output. Watch `import sparse` at 4 workers: one small local
+  run took 5.9 s against the baseline's 2.3 s.
+- [ ] Release gates in the plan: floors, fresh install, pinned readers, docs,
+  workflow lint, container; then `release/0.18.0`.
+- [ ] Possible follow-up: sub-slab tiling for dense imports, so `convert
+  --dense` can compress on workers.
+- [ ] With `--no-auto-categorical`, a merged text column with gaps stays a
+  `nullable-string-array`, which needs anndata 0.11 or later. This is
+  documented; confirm the choice before release.
 
 The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings
 (F165-F250) in 16 batches, #133-#148. Wave 0 is done: B0 (#133), Zarr
@@ -271,6 +145,17 @@ batches) finished with 0.17.6. The batch names B1 to B10 in the follow-ups
 below are October's.
 
 ## Follow-ups noticed
+
+- Found on the 0.17 line during the 0.18 review (all reproduced on 0.17.13
+  unless noted; each needs a 0.17.x fix):
+  - `export dataframe -o x.csv.gz` writes plain text under the `.gz` name.
+  - `export dataframe` of a column shorter than its index silently drops the
+    extra rows and exits 0; a 2-D column is flattened and cut short.
+  - `subset` crashes on a scalar `uns` `<col>_colors` in Zarr v2 and v3
+    (`prune_colors` forwards the 0-d source's `chunks=()`).
+  - `import dataframe` reads a TSV as comma-separated.
+  - `subset.sparse_block_entries` probably undercounts int32 indices widened
+    to int64, as #184's reads did (not yet measured).
 
 - From wave 3 of the December audit fixes (0.17.13):
   - Beside a Zarr output the transpose's buckets are now an uncompressed
