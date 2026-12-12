@@ -1,12 +1,13 @@
 """CLI for AnnData stores (.h5ad / .zarr) with export and import subcommands."""
 
 import errno
+import functools
 import io
 import os
 import sys
 import warnings
 from pathlib import Path
-from typing import Any, List, Optional, Sequence, TextIO
+from typing import Any, Callable, List, Optional, Sequence, TextIO
 
 from rich.console import Console
 import typer
@@ -178,22 +179,47 @@ def _chunk_option(default: int, help: str, *aliases: str, hidden: bool = False):
     )
 
 
-def _configure_threads(ctx: typer.Context, value: Optional[int]) -> Optional[int]:
+def _parse_threads(value: str) -> Optional[int]:
+    """--threads, or ADATA_THREADS as click resolved it; None for blank text.
+
+    Only checks the value: the run itself is entered around the command
+    body (`_with_workers`), so a later option that fails to parse leaves
+    nothing configured behind it.
+    """
     try:
-        run = workers.configure(value, report=lambda message: console.print(literal(message)))
-        run.__enter__()
-    except Exception as error:
-        raise _fail(error)
-    ctx.call_on_close(lambda: run.__exit__(None, None, None))
-    return value
+        return workers.requested_threads(value)
+    except ValueError:
+        raise typer.BadParameter(f"{value!r} is not a positive integer.") from None
 
 
 def _threads_option():
-    """Compute workers, owned by this command's Typer context."""
+    """Compute workers, for the commands wrapped in `_with_workers`."""
     return typer.Option(
-        None, "--threads", min=1, envvar="ADATA_THREADS", callback=_configure_threads,
+        None, "--threads", envvar="ADATA_THREADS", parser=_parse_threads, metavar="N",
         help="Compute worker threads (default: up to 8 available CPUs); more workers use more memory",
     )
+
+
+def _with_workers(command: Callable[..., Any]) -> Callable[..., Any]:
+    """Run `command` inside one worker run, from its `threads` parameter.
+
+    The run is entered once every option has parsed, and left when the
+    command returns or fails, before click closes its context. Entering
+    it in the option's callback left it current, pool and all, after a
+    later option failed: click never closes a context it failed to make.
+    """
+
+    @functools.wraps(command)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        # `threads` was checked as it parsed (`_parse_threads`), and click
+        # has already read ADATA_THREADS into it: the run reads no more.
+        with workers.configure(
+            kwargs.get("threads"), environment=False,
+            report=lambda message: console.print(literal(message)),
+        ):
+            return command(*args, **kwargs)
+
+    return run
 
 
 def _space_check_option():
@@ -423,6 +449,7 @@ def ls(
 # SUBSET command
 # ============================================================================
 @app.command()
+@_with_workers
 def subset(
     file: Path = typer.Argument(
         ...,
@@ -527,6 +554,7 @@ def subset(
 # CONCAT command
 # ============================================================================
 @app.command("concat")
+@_with_workers
 def concat(
     files: List[Path] = typer.Argument(
         ...,
@@ -721,6 +749,7 @@ def _given(ctx: typer.Context, flags: dict) -> List[str]:
 
 
 @app.command("convert", context_settings={"allow_extra_args": True})
+@_with_workers
 def convert(
     ctx: typer.Context,
     file: Path = typer.Argument(
@@ -1147,6 +1176,7 @@ def convert(
 # RECAST command
 # ============================================================================
 @app.command("recast")
+@_with_workers
 def recast(
     file: Path = typer.Argument(
         ...,
@@ -1267,6 +1297,7 @@ def recast(
 # SPLIT command
 # ============================================================================
 @app.command("split")
+@_with_workers
 def split(
     file: Path = typer.Argument(
         ...,
@@ -1349,6 +1380,7 @@ def split(
 # EXPORT subcommands
 # ============================================================================
 @export_app.command("dataframe")
+@_with_workers
 def export_dataframe(
     file: Path = typer.Argument(
         ...,
@@ -1457,6 +1489,7 @@ def export_array(
 
 
 @export_app.command("sparse")
+@_with_workers
 def export_sparse(
     file: Path = typer.Argument(
         ...,
@@ -1611,6 +1644,7 @@ def export_image(
 # IMPORT subcommands
 # ============================================================================
 @import_app.command("dataframe")
+@_with_workers
 def import_dataframe(
     file: Path = typer.Argument(
         ...,
@@ -1763,6 +1797,7 @@ def import_array(
 
 
 @import_app.command("sparse")
+@_with_workers
 def import_sparse(
     file: Path = typer.Argument(
         ...,
