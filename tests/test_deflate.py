@@ -65,6 +65,35 @@ def test_a_flush_followed_by_more_rows_keeps_prior_values(tmp_path, grow):
         np.testing.assert_array_equal(ds[:], values)
 
 
+def test_a_writer_started_mid_chunk_writes_whole_chunks_after_the_boundary(tmp_path, monkeypatch):
+    """A writer started part way into a chunk (a later input of `concat`)
+    counted its units from its start, so none lined up with the store's
+    chunks and every write fell back to HDF5: a million rows from row
+    100,003 wrote no chunk on the workers."""
+    written = []
+    write = deflate.write_chunk
+    monkeypatch.setattr(deflate, "write_chunk", lambda ds, offset, payload: (
+        written.append(offset[0]), write(ds, offset, payload))[1])
+    start, n, chunk = 100_003, 1_000_000, 1024
+    values = np.arange(start + n, dtype="f4")
+    with h5py.File(tmp_path / "a.h5", "w") as f, workers.configure(4):
+        kw = dict(maxshape=(None,), chunks=(chunk,), dtype="f4", compression="gzip", fillvalue=-1)
+        reference = f.create_dataset("reference", data=values, **kw)
+        ds = f.create_dataset("v", shape=(0,), **kw)
+        first = RowWriter(ds, grow=True)
+        first.write(values[:start])
+        first.flush()
+        del written[:]
+        writer = RowWriter(ds, grow=True, start=start)
+        writer.write(values[start:])
+        writer.flush()
+        boundary = -(-start // chunk) * chunk
+        assert written == list(range(boundary, (start + n) // chunk * chunk, chunk))
+        np.testing.assert_array_equal(ds[:], reference[:])
+    with h5py.File(tmp_path / "a.h5") as f:
+        np.testing.assert_array_equal(f["v"][:], values)
+
+
 def test_column_bands_and_ragged_edges_match_hdf5(tmp_path):
     values = np.arange(13 * 17, dtype=">i4").reshape(13, 17)
     with h5py.File(tmp_path / "a.h5", "w") as f, workers.configure(4):
@@ -166,8 +195,14 @@ def test_only_compression_runs_on_workers(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("threads", [1, 4])
 @pytest.mark.parametrize("command", ["subset", "concat", "recast", "split", "10x", "loom", "import"])
-def test_commands_keep_their_values_with_parallel_gzip(tmp_path, threads, command):
+def test_commands_keep_their_values_with_parallel_gzip(tmp_path, monkeypatch, threads, command):
     from scipy import io, sparse
+
+    # Values alone would pass with the workers never used: count the raw
+    # chunk writes too.
+    raw = []
+    write = deflate.write_chunk
+    monkeypatch.setattr(deflate, "write_chunk", lambda *args: (raw.append(1), write(*args))[1])
 
     values = np.arange(512 * 256, dtype="f4").reshape(512, 256) % 7
     source, output = tmp_path / "source.h5ad", tmp_path / "output.h5ad"
@@ -182,7 +217,8 @@ def test_commands_keep_their_values_with_parallel_gzip(tmp_path, threads, comman
         args = ["concat", source, source, "--keys", "a,b", "--index-unique", "-", "-o", output]
         expected = np.concatenate([values, values])
     elif command == "recast":
-        args = ["recast", source, "X", "--layout", "dense", "-o", output]
+        # A dense recast writes an unchunked matrix, which no worker encodes.
+        args = ["recast", source, "X", "--layout", "csc", "-o", output]
         expected = values
     elif command == "split":
         args = ["split", source, "--by", "batch", "-o", tmp_path / "parts"]
@@ -197,14 +233,18 @@ def test_commands_keep_their_values_with_parallel_gzip(tmp_path, threads, comman
         args = ["convert", intermediate, "-o", output]
         expected = values
     else:
-        table = tmp_path / "values.mtx"
-        io.mmwrite(table, sparse.csr_matrix(values))
-        args = ["import", "sparse", source, "X", table, "-o", output]
-        expected = values
+        # A cells x cells graph: X's 110,000 entries fill one 65,536-entry
+        # chunk and part of another, and a lone chunk stays with HDF5.
+        table = tmp_path / "graph.mtx"
+        expected = np.arange(512 * 512, dtype="f4").reshape(512, 512) % 7 + 1
+        io.mmwrite(table, sparse.csr_matrix(expected))
+        args = ["import", "sparse", source, "obsp/graph", table, "-o", output]
     result = runner.invoke(app, list(map(str, [*args, "--threads", threads])))
     assert result.exit_code == 0, _out(result)
-    got = ad.read_h5ad(output).X
+    read = ad.read_h5ad(output)
+    got = read.obsp["graph"] if command == "import" else read.X
     np.testing.assert_array_equal(got.toarray() if sparse.issparse(got) else got, expected)
+    assert bool(raw) == (threads > 1)
 
 
 @pytest.mark.parametrize("threads", [1, 4])
@@ -254,21 +294,38 @@ def test_each_parallel_chunk_is_encoded_and_counted_once(tmp_path):
 
 @pytest.mark.perf
 def test_tiny_chunks_do_not_build_a_plan_for_the_whole_array(tmp_path, monkeypatch):
-    """The queue must include chunk descriptors and completed compressed bytes."""
+    """The queue must include chunk descriptors and completed compressed bytes.
+
+    Planning a block's chunks used to hold every chunk's offset at once:
+    itertools.product makes a tuple of each axis first, and a block of a
+    million one-byte chunks took 42 MB to plan, 40 times the block.
+    """
     import tracemalloc
 
     monkeypatch.setattr(deflate, "write_chunk", lambda *args: None)
-    peaks = []
-    for n in (128, 16384):
+
+    def peak(n, budget):
         values = np.zeros(n, dtype="u1")
-        with h5py.File(tmp_path / f"tiny-{n}.h5", "w") as f, workers.configure(4, byte_budget=2 << 20):
+        with h5py.File(tmp_path / f"tiny-{n}.h5", "w") as f, workers.configure(4, byte_budget=budget):
             ds = f.create_dataset("v", shape=(n,), chunks=(1,), dtype="u1", compression="gzip")
             plan = deflate.plan_for(ds)
             tracemalloc.start()
             try:
-                plan.write(ds, (0,), values)
-                peaks.append(tracemalloc.get_traced_memory()[1])
+                assert plan.write(ds, (0,), values)
+                return tracemalloc.get_traced_memory()[1]
             finally:
                 tracemalloc.stop()
+
+    # The queue itself, through the real workers.
+    peaks = [peak(n, 2 << 20) for n in (128, 16384)]
     assert max(peaks) < 4 << 20
     assert peaks[1] - peaks[0] < 1 << 20
+
+    # The plan alone, at a million chunks: each tile is taken and let go
+    # as the queue would, without a million futures to wait for.
+    def lazily(function, items, *, task_bytes):
+        for offset, _ in items:
+            yield offset, b""
+
+    monkeypatch.setattr(deflate.workers, "ordered_map", lazily)
+    assert peak(1 << 20, 2 << 20) < 1 << 20
