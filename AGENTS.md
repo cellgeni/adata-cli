@@ -120,8 +120,11 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     another, through the same kind of scratch buckets;
   - `keys.py` sorts keys and row mappings on disk; `merge.py` spools typed
     column blocks and writes them in source row order with typed join gaps.
-    Idle column spools hold no files or buffers. Their callers own reader
-    bounds, frame planning and the staged transaction;
+    Idle column spools keep their scratch files but hold no open files or
+    buffers. A merge sorts its mapping once for every column
+    (`join_order`) and runs each column's `check` before it opens the
+    output. Their callers own reader bounds, frame planning and the staged
+    transaction;
   - `query.py` and `select.py` hold the expression language behind
     `--obs-query`.
 - **`elements/`**: the AnnData on-disk spec.
