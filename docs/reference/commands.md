@@ -882,6 +882,23 @@ text, Zarr outputs and partial chunk overwrites use the ordinary writer, as
 does every dataset with one worker. Copying compressed chunks without
 re-encoding them (HDF5's object-copy path) does not need workers.
 
+Matrix Market imports parse bounded pieces of each text block on the
+workers; gzip input still inflates on the caller, and each block's entries
+are gathered back on the caller, so the two input passes and their scratch
+writes are the same at any `--threads`. The entry lines are checked 256 KiB
+of whole lines at a time, in file order (a 16 MiB input block holding a
+longer line is checked whole), and the first piece with a problem is the
+one reported. Within a piece, the fields on each line are counted first,
+then each is read as a number (an integer must fit int64), then the
+coordinates are checked to be whole and within the size line's dimensions;
+its entries are then counted against the size line's. The error reported is
+the same at any `--threads`. Exports format pieces of each matrix block on
+workers and, for gzip output, compress each piece into a complete gzip
+member. Members are written in order; decompressed text is identical to the
+one-worker output, including fractional values and large integers.
+Fractional formatting still spends time in Python and is not expected to
+scale like integer formatting. CSV formatting remains serial.
+
 ## Writing outputs
 
 What every command that writes a store or file checks, and how it writes.

@@ -363,6 +363,16 @@ byte allowance per task (input, workspace and result); every active map
 shares the command's budget. Keep HDF5 reads and writes on the caller,
 consume each block before the next, and close the iterator on early exit.
 
+Matrix Market parsing drains each bounded input block before reading
+another, so read errors cannot overtake earlier parse errors. The block's
+spans are gathered back into one triple on the caller, so the bucket
+scatter, which writes once per bucket a triple reaches, sees the same
+blocks at any thread count. Formatters
+preserve the containing block's float format when splitting tasks. Gzip
+text workers return complete deterministic members; the caller writes them
+in order. One worker keeps the ordinary gzip stream. Input inflation and
+the two-pass scan/write state stay on the caller.
+
 Raw HDF5 compression is confined to `storage/deflate.py`. Streaming writes
 use `RowWriter`, or `deflate.put_block` for an aligned rectangular block.
 Only complete eligible chunks use raw writes; preserve the h5py fallback

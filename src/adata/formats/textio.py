@@ -22,6 +22,31 @@ import numpy as np
 
 GZIP_MAGIC = b"\x1f\x8b"
 
+
+def gzip_member(data: bytes, level: int = 4) -> bytes:
+    """A complete member with no filename or timestamp, on every Python."""
+    result = gzip.compress(data, compresslevel=level, mtime=0)
+    # Python 3.12 delegates mtime=0 to zlib, which puts the host OS in
+    # this byte. GzipFile and Python 3.13+ consistently use 255 (unknown).
+    return result[:9] + b"\xff" + result[10:]
+
+
+class GzipMembers:
+    """A caller-owned stream accepting both text and precompressed members."""
+
+    def __init__(self, raw: BinaryIO, level: int) -> None:
+        self.raw, self.level = raw, level
+        self.written = False
+
+    def write(self, data: bytes) -> int:
+        self.write_member(gzip_member(data, self.level))
+        return len(data)
+
+    def write_member(self, data: bytes) -> None:
+        self.raw.write(data)
+        self.written = True
+
+
 #: Bytes of a text file handled at once: about a million MTX lines. Not
 #: `elements.read.TEXT_BYTES`, the 64 MiB a read of text in a store holds.
 TEXT_BLOCK_BYTES = 1 << 24
@@ -67,15 +92,23 @@ def open_binary(path: Path) -> Iterator[BinaryIO]:
 
 
 @contextmanager
-def create_binary(path: Path, *, gzipped: bool, level: int = 4) -> Iterator[BinaryIO]:
+def create_binary(path: Path, *, gzipped: bool, level: int = 4,
+                  members: bool = False) -> Iterator[BinaryIO | GzipMembers]:
     """Create a file for writing bytes, gzipped if asked.
 
     The gzip header's timestamp and file name are left empty, so the same
-    content always gives the same bytes.
+    content always gives the same bytes. With `members`, CPU workers may
+    return complete members for the caller to write with `write_member`.
     """
     with open(path, "wb") as raw:
         if not gzipped:
             yield raw
+            return
+        if members:
+            stream = GzipMembers(raw, level)
+            yield stream
+            if not stream.written:
+                stream.write(b"")
             return
         with gzip.GzipFile(
             filename="", fileobj=raw, mode="wb", compresslevel=level, mtime=0
@@ -451,21 +484,23 @@ def float_format(dtype: np.dtype) -> str:
 
 
 def format_rows(
-    columns: Sequence[np.ndarray], last: Optional[np.ndarray], sep: bytes = b" "
+    columns: Sequence[np.ndarray], last: Optional[np.ndarray], sep: bytes = b" ",
+    *, integer_floats: bool = True,
 ) -> bytes:
     """Integer `columns`, then an optional value column of any numeric dtype.
 
     Integer values -- and floats that all hold whole numbers, which is how
     counts usually arrive -- take the vectorised path. Other floats are
     formatted per value, exactly: `%.9g` round-trips a float32, `%.17g` a
-    float64.
+    float64. `integer_floats=False` retains a containing fractional
+    block's format when its pieces happen to contain only whole values.
     """
     if last is None:
         return format_int_rows(columns, sep)
     values = np.asarray(last)
     if values.dtype.kind in "iub":
         return format_int_rows([*columns, values], sep)
-    if values.dtype.kind == "f":
+    if values.dtype.kind == "f" and integer_floats:
         whole = np.isfinite(values).all() and (np.abs(values) < 2**53).all()
         if whole and np.array_equal(values, np.trunc(values)):
             return format_int_rows([*columns, values.astype(np.int64)], sep)

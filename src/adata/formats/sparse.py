@@ -36,6 +36,7 @@ from adata.formats.textio import create_binary
 from adata.formats.validate import check_target, validate_dimensions
 from adata.storage import is_dataset, is_group, is_zarr_group
 from adata.util.markup import literal
+from adata.util import workers
 
 
 def export_mtx(
@@ -85,7 +86,7 @@ def export_mtx(
     target = (
         nullcontext(sys.stdout.buffer)
         if to_stdout
-        else create_binary(out, gzipped=out.suffix == ".gz")
+        else create_binary(out, gzipped=out.suffix == ".gz", members=workers.count() > 1)
     )
     status = (
         nullcontext()

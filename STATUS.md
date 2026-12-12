@@ -105,6 +105,29 @@ table keys are refused even if unused.
   cleanup and memory/file-count guards; 576 docs checks passed.
 - [ ] Integrate audited CSV readers after B9; inner joins follow B11.
 
+### 0.18 Matrix Market workers
+
+Work is isolated on `codex/0.18-mtx`, based on the gzip branch with B9
+and B10 integrated. The caller reads and writes; workers parse bounded
+text pieces or format/compress entry pieces. The shared worker allowance
+includes temporary arrays, text expansion and completed results. Long
+lines retain B9's cap and run inline if they cannot fit. Gzip exports write
+ordered complete members; one worker keeps the ordinary gzip stream.
+
+- [x] Wire the common import/export codec and both MTX export callers.
+- [x] Validate 1,581 affected-path tests with MTX codecs at one and four
+  workers; 283 full-suite cost guards passed (1 skipped). Six pinned scanpy
+  readbacks passed. The R Matrix reader check is added but awaits Rscript.
+- [x] Review fix: each input block's parse spans are gathered back into one
+  triple, so an unsorted import writes each scratch bucket once per block
+  again at any `--threads` (a 20 MB by-gene file: 157 writes back to 4).
+- [x] Changed from 0.17: MTX entry errors are chosen 256 KiB of lines at a
+  time in file order (fields, then numbers, then ranges), the same at any
+  `--threads`, where 0.17 counted a 16 MiB block's fields first. Documented
+  under Worker threads and pinned in `test_mtx_workers.py`.
+- [ ] Measure end-to-end Lustre/local benefit in Job S before inclusion.
+  Fractional-MTX and CSV process prototypes remain a separate Job T gate.
+
 ### 0.18 worker foundation
 
 Work is isolated on `codex/0.18-workers`, based on `214c623` (B10 merged).

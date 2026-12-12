@@ -14,6 +14,7 @@ time, the network.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -352,7 +353,11 @@ print("RESULT " + json.dumps(problems))
 
 
 @pytest.mark.parametrize("layout", ["csr", "csc", "dense"])
-def test_scanpy_reads_the_mtx_folder_we_export(tmp_path, layout):
+@pytest.mark.parametrize("threads", [1, 4])
+def test_scanpy_reads_the_mtx_folder_we_export(tmp_path, layout, threads, monkeypatch):
+    from adata.formats import mtx
+
+    monkeypatch.setattr(mtx, "FORMAT_TASK_ENTRIES", 17)
     ad = pytest.importorskip("anndata")
     pd = pytest.importorskip("pandas")
     sparse = pytest.importorskip("scipy.sparse")
@@ -373,9 +378,30 @@ def test_scanpy_reads_the_mtx_folder_we_export(tmp_path, layout):
     ).write_h5ad(source)
 
     out = tmp_path / "exported"
-    _convert(str(source), "-o", str(out), "--to", "10x-mtx")
+    _convert(str(source), "-o", str(out), "--to", "10x-mtx", "--threads", str(threads))
     problems = _run(["scanpy"], _READ_MTX_EXPORT_WITH_SCANPY, str(source), str(out))
     assert problems == [], problems
+
+
+def test_r_matrix_reads_ordered_gzip_members(tmp_path, monkeypatch):
+    from adata.formats import mtx, textio
+    from adata.util import workers
+
+    executable = shutil.which("Rscript")
+    if executable is None:
+        pytest.skip("needs Rscript with Matrix; required for the MTX release compatibility gate")
+    monkeypatch.setattr(mtx, "FORMAT_TASK_ENTRIES", 3)
+    path = tmp_path / "members.mtx.gz"
+    values = np.arange(1, 13, dtype=np.int64)
+    with workers.configure(4), textio.create_binary(path, gzipped=True, members=True) as output:
+        mtx.write_header(output, field="integer", n_rows=3, n_cols=4, nnz=12)
+        mtx.write_entries(output, iter([((values - 1) % 3, (values - 1) // 3, values)]))
+    script = ('f <- gzfile(commandArgs(TRUE)[1], "rt"); '
+              'x <- as.matrix(Matrix::readMM(f)); close(f); '
+              'stopifnot(identical(dim(x), c(3L, 4L)), all(x == matrix(1:12, nrow=3)))')
+    result = subprocess.run([executable, "--vanilla", "-e", script, str(path)],
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("filtered", [False, True], ids=["full", "filtered"])
