@@ -32,6 +32,28 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 process-formatting benchmark prototype
+
+The benchmark-only `codex/0.18-text-probe` branch adds spawned CSV and
+fractional-MTX formatters for Job T. Each child opens HDF5 read-only, with
+CPU pools disabled; the parent stages output and holds one task/result per
+child. Category dictionaries are read only for labels used by a block.
+Input identity is checked across worker opens and reads. This adds no CLI
+backend or dependency to the production package.
+
+- [x] Prototype text matches serial CLI output; failures preserve outputs
+  and terminate pending processes, including termination, interruption and
+  broken pipes. All 22 probe/measurement checks and 578 docs checks passed.
+- [x] Add whole-command measurement of simultaneous process-tree RSS,
+  CPU, wall time and sampled allocated scratch space, including startup,
+  input reads and transport. Sampling errors invalidate the memory result.
+  A live command smoke check captured the concurrent tree and produced
+  exactly the serial CLI's decompressed MTX text; it is not a performance
+  acceptance measurement.
+- [ ] Run paired Jobs S/T on local and Lustre storage, with the same
+  dependencies, ordering, typing and validation for every competitor.
+  No process or DuckDB backend decision has been made.
+
 ### 0.18 Matrix Market workers
 
 Work is isolated on `codex/0.18-mtx`, based on the gzip branch with B9
