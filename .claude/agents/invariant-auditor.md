@@ -25,17 +25,22 @@ Record, with file:line evidence, whether each rule holds (`yes`, `no` or `n/a`):
 1. Output checked first: `util/path.check_output` or `output_target`, before any store
    is opened.
 2. Free space: `staging.check_free_space`, given a `disk_size` estimate as a function;
-   `--no-space-check` honoured.
+   `--no-space-check` honoured. `n/a` for a Zarr output, which `check_free_space` skips
+   on purpose.
 3. Staging: the write is inside `staging.staged_outputs([...])`; with `--inplace` the
    source is opened inside the block; scratch beside an output comes from
    `staging.scratch_file`.
-4. Zarr version: `open_store(..., zarr_format=...)` is given the source's version.
+4. Zarr version: `open_store(..., zarr_format=...)` is passed explicitly. It is the
+   version `--zarr-format` names when given; otherwise the source's for a command that
+   reads a store, the version the Zarr inputs share for `concat`, and the default for a
+   store built from another format.
 5. Layout kept: index dtypes, chunking, compression and shards kept, unless changing them
    is the command's job.
 6. Streaming: `storage.RowWriter` with `flush()` after the last block; no whole matrix or
    column loaded outside `--in-memory`.
 7. Validation before the output exists; an empty selection is a refusal.
-8. `Store.close` errors never caught and dropped.
+8. `Store.close` errors never caught and dropped. The one exception: a close made while
+   another exception propagates (`__exit__`) stays quiet.
 
 Note on the way: text from a store or the user printed through Rich without
 `util/markup.literal`; images opened without `formats/image.open_image`; zarr opened

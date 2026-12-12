@@ -49,6 +49,11 @@ comment on GitHub or post anywhere. Your report goes back to the agent that call
    permissions, reusable-workflow inputs, environments and concurrency; actions pinned by
    SHA with the version in a comment; tags and inputs passed to scripts through `env:`.
    Check an action's own docs (WebFetch) rather than recalling them.
+8. Conventions AGENTS.md lists that are cheap to check: a new `--chunk` or
+   `--no-space-check` uses `_chunk_option` or `_space_check_option`, not its own
+   `typer.Option`; a literal `[` in help text is `\\[` in the source; text written
+   without Rich (`ls --plain`) goes through `markup.visible`; enums typer hands back
+   (such as `ParameterSource`) are compared by `.name`.
 
 ## How to check
 
