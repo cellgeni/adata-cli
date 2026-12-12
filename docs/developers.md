@@ -88,13 +88,17 @@ element faithfully).
   does the same for the rows of a table that comes in another order than the
   matrix beside it. `keys.py` sorts keys and row mappings on disk; `merge.py`
   spools typed column blocks and writes them in source row order with typed
-  join gaps. Idle column spools hold no files or buffers. `join.py` plans
-  dataframe left merges and reads lexical source keys; `formats/merge.py`
-  spools table keys in the common CSV scanner's first pass and feeds typed
-  column spools in its second. `commands/merge.py` owns the staging lock,
-  scratch space checks and copy. Integer/bool gaps
-  use nullable masks; string gaps use `nullable-string-array`, which requires
-  anndata 0.11 or newer. Inner joins wait for B11's subset writer.
+  join gaps. Idle column spools keep their scratch files but hold no open
+  files or buffers. A merge sorts its mapping once for every column
+  (`join_order`) and runs each column's `check` before it opens the output.
+  `join.py` plans dataframe left merges and reads lexical source keys;
+  `formats/merge.py` spools table keys in the common CSV scanner's first
+  pass and feeds typed column spools in its second. `commands/merge.py`
+  owns the staging lock, scratch space checks and copy. Integer/bool gaps
+  use nullable masks; text gaps make a categorical with code -1, as concat
+  writes text with missing values, which every anndata from 0.8 reads (a
+  nullable-string-array column stays one). Inner joins wait for B11's
+  subset writer.
 - **`elements/spec.py`** is the single source of truth for `encoding-type` and
   `encoding-version`. `read.py` accepts every layout from anndata 0.7 on;
   `write.py` always writes the current one; `strings.py` reconciles how HDF5
@@ -348,7 +352,10 @@ deprecated and stay until 1.0.0.
 ## CPU workers
 
 `util/workers.configure` owns a command's lazy pool, restored and closed
-when the command ends. CPU transforms use `ordered_map` with a conservative
+when the command ends. In the CLI, `_threads_option()` only parses the
+count; `@_with_workers`, under the command's decorator, enters the run
+around the command body, so an option that fails to parse leaves no run
+behind. CPU transforms use `ordered_map` with a conservative
 byte allowance per task (input, workspace and result); every active map
 shares the command's budget. Keep HDF5 reads and writes on the caller,
 consume each block before the next, and close the iterator on early exit.

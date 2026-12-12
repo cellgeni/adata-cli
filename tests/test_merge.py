@@ -14,6 +14,7 @@ import pytest
 from adata.core import keys, merge
 from adata.elements import spec, write as ew
 from adata.storage import RowWriter, create_dataset, open_store
+from adata.util.names import natural_sorted
 from adata.util.staging import staged_outputs
 
 
@@ -86,12 +87,15 @@ def test_mapped_columns_match_pandas_and_anndata(new_store, kind, targets, tmp_p
                 original = original.astype("UInt64" if kind == "uint64" else kind.capitalize())
             elif kind == "bool":
                 original = original.astype("boolean")
-            elif kind == "text":
-                original = original.astype(pd.StringDtype())
         names = [["b", "c", "a"][row] if row >= 0 else "missing" for row in targets]
         # pandas' many-to-one lookup is the order/missing-value oracle. Cast
         # integers before reindexing so uint64 precision never passes a float.
         expected = original.reindex(names).reset_index(drop=True)
+        if kind == "text" and -1 in targets:
+            # Text with gaps is a categorical of the values present, in the
+            # natural order anndata gives the categories it makes.
+            present = natural_sorted({value for value in expected if isinstance(value, str)})
+            expected = expected.astype(object).astype(pd.CategoricalDtype(present))
         with _mapping(beside, targets, 3) as mapping, merge.column_spool(col, beside) as spool:
             _feed(spool, col)
             got = spool.write(target["uns"], "joined", mapping, chunk=1)
@@ -175,7 +179,7 @@ def test_a_partial_scratch_setup_is_removed(tmp_path, monkeypatch):
         return original(beside)
 
     with h5py.File(tmp_path / "source.h5ad", "w") as root:
-        col = ew.write_dense(root, "column", np.array([1, 2]))
+        col = ew.write_string_array(root, "column", ["a", "b"])  # text keeps two scratch files
         monkeypatch.setattr(merge, "scratch_file", fail_second)
         with pytest.raises(OSError, match="scratch creation failed"):
             with merge.column_spool(col, tmp_path / "out.h5ad"):
@@ -183,7 +187,7 @@ def test_a_partial_scratch_setup_is_removed(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("*.adata-scratch-*"))
 
 
-@pytest.mark.parametrize("kind", ["int64", "text"])
+@pytest.mark.parametrize("kind", ["text", "nullable-text"])
 def test_invalid_spool_offsets_fail_without_an_unbounded_read(tmp_path, kind):
     with h5py.File(tmp_path / "source.h5ad", "w") as root:
         col = _template(root, kind)
@@ -291,7 +295,7 @@ def test_long_values_fit_the_column_sorters_record_allowance(new_store, tmp_path
             _feed(spool, col, chunk=1)
             result = spool.write(root["uns"], "result", mapping, chunk=100)
             got = pd.Series(ad.io.read_elem(result))
-            expected = pd.Series(pd.array(["", text, text, pd.NA], dtype=pd.StringDtype()))
+            expected = pd.Series(pd.Categorical(["", text, text, None], categories=["", text]))
             pd.testing.assert_series_equal(got, expected)
 
 
@@ -301,7 +305,8 @@ def test_invalid_plans_are_refused_before_creating_a_column(new_store, tmp_path,
     beside = tmp_path / "out.h5ad"
     targets = [0, 9] if problem == "table-row" else [2, 0]
     with opening() as root:
-        col = _template(root["uns"], "int64")
+        # Numbers keep no per-row file; a nullable column's mask does.
+        col = _template(root["uns"], "nullable-int" if problem == "truncated-index" else "int64")
         with _mapping(beside, targets, 3) as mapping, merge.column_spool(col, beside) as spool:
             if problem != "unfinished":
                 _feed(spool, col)
@@ -422,7 +427,8 @@ def test_shuffled_and_repeated_matches_read_the_spool_only_forward(tmp_path, mon
         with _mapping(beside, targets, 64) as mapping, merge.column_spool(col, beside, budget=4096) as spool:
             _feed(spool, col, chunk=8)
             original = Path.open
-            returned = {spool.data: 0, spool.index: 0}
+            assert spool.index is None  # a number's place in the spool is its row
+            returned = {spool.data: 0}
 
             class ForwardReader:
                 def __init__(self, path, handle):
@@ -451,7 +457,6 @@ def test_shuffled_and_repeated_matches_read_the_spool_only_forward(tmp_path, mon
             monkeypatch.setattr(Path, "open", opened)
             result = spool.write(root, "result", mapping, chunk=3)
             assert returned[spool.data] == 4 * 8
-            assert returned[spool.index] == 4 * merge._REFERENCE.itemsize
             np.testing.assert_array_equal(result["values"][:], [max(row, 0) for row in targets])
 
 
@@ -482,3 +487,211 @@ def test_merge_memory_is_set_by_the_budget_and_not_the_row_count(tmp_path):
     small, large = measure(1024), measure(32768)
     assert large < 1_000_000
     assert large < small + 250_000
+
+
+def test_category_keys_sort_text_as_natural_sorted_does():
+    rng = np.random.default_rng(13)
+    alphabet = ["a", "A", "b", "0", "1", "2", "9", "é", "é", "-", " ", "٣", "细"]
+    values = {"".join(rng.choice(alphabet, size=int(rng.integers(0, 7)))) for _ in range(3000)}
+    values |= {"01", "1", "001", "a01", "a1", "a1b", "a1b2", "a10", "a2", "", "Müller", "Muscle"}
+    assert sorted(values, key=merge.category_key) == natural_sorted(values)
+
+
+@pytest.mark.parametrize("targets", [[3, -1, 0, 1, 3, 2, -1], [-1, -1]])
+def test_text_with_gaps_is_a_categorical_of_the_values_present(new_store, targets, tmp_path):
+    """Text with join gaps was a nullable-string-array, which anndata 0.8 to
+    0.10 cannot open at all; concat writes such text as a categorical."""
+    _, opening = new_store()
+    beside = tmp_path / "out.h5ad"
+    words = ["a10", "a2", "", "unused-not-here"]
+    with opening() as root:
+        col = ew.write_string_array(root["uns"], "column", words)
+        col.attrs["note"] = "kept"
+        with _mapping(beside, targets, len(words)) as mapping, merge.column_spool(col, beside) as spool:
+            _feed(spool, col)
+            got = spool.write(root["uns"], "result", mapping, chunk=2)
+            assert spec.encoding_type(got) == spec.CATEGORICAL and not bool(got.attrs["ordered"])
+            assert got.attrs["note"] == "kept"
+            present = natural_sorted({words[t] for t in targets if t >= 0})
+            expected = pd.Series(pd.Categorical([words[t] if t >= 0 else None for t in targets], categories=present))
+            pd.testing.assert_series_equal(pd.Series(ad.io.read_elem(got)), expected)
+            assert got["codes"].dtype == np.int8
+
+
+def test_nullable_text_with_gaps_stays_nullable_and_keeps_its_na_value(new_store, tmp_path):
+    _, opening = new_store()
+    beside = tmp_path / "out.h5ad"
+    with opening() as root:
+        col = ew.write_masked(root["uns"], "column", ["x", "", "z"], [False, True, False],
+                              spec.NULLABLE_STRING_ARRAY, na_value="NA")
+        with _mapping(beside, [2, -1, 1, 0], 3) as mapping, merge.column_spool(col, beside) as spool:
+            _feed(spool, col)
+            got = spool.write(root["uns"], "result", mapping)
+            assert spec.encoding_type(got) == spec.NULLABLE_STRING_ARRAY
+            assert spec.decode_attr(got.attrs["na-value"]) == "NA"
+            np.testing.assert_array_equal(got["mask"][:], [False, True, True, False])
+
+
+@pytest.mark.perf
+def test_one_long_value_keeps_the_templates_chunks_within_the_budget(new_store, tmp_path):
+    """The column's longest value sized every unit and block: one 1M-char
+    value cut a 200,000-row column's chunks to 2 rows, 100,000 Zarr files."""
+    _, opening = new_store()
+    beside = tmp_path / "out.h5ad"
+    budget = 16 << 20
+    n, rows_per_chunk = 6000, 1000
+    words = np.array([f"v{i}" for i in range(n)], dtype=object)
+    words[5] = "x" * 1_000_000
+    with opening() as root:
+        col = create_dataset(root["uns"], "column", data=words, chunks=(rows_per_chunk,))
+        spec.set_encoding(col, spec.STRING_ARRAY)
+        with _mapping(beside, list(range(n - 1, -1, -1)), n) as mapping, \
+                merge.column_spool(col, beside, budget=budget) as spool:
+            for lo in range(0, n, 500):
+                spool.add(words[lo:lo + 500])
+            gc.collect()
+            tracemalloc.start()
+            try:
+                got = spool.write(root["uns"], "result", mapping)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            assert got.chunks == (rows_per_chunk,)
+            text = lambda v: v.decode() if isinstance(v, bytes) else str(v)  # noqa: E731
+            assert text(got[n - 6]) == words[5] and text(got[0]) == words[n - 1]
+            assert peak < budget
+
+
+def _float_template(root, layout):
+    import numcodecs
+
+    if layout == "hdf5-scaleoffset":
+        col = root.create_dataset("column", data=np.array([1.25, 2.5]), scaleoffset=2)
+    elif layout == "zarr2-fixedscaleoffset":
+        col = root.create_array("column", shape=(2,), dtype="f8", chunks=(2,), filters=[
+            numcodecs.FixedScaleOffset(offset=0, scale=100, dtype="f8", astype="i4")])
+    elif layout == "zarr2-astype":
+        col = root.create_array("column", shape=(2,), dtype="f8", chunks=(2,), filters=[
+            numcodecs.AsType(encode_dtype="i4", decode_dtype="f8")])
+    elif layout == "zarr2-delta":
+        col = root.create_array("column", shape=(2,), dtype="f8", chunks=(2,), filters=[numcodecs.Delta(dtype="f8")])
+    else:
+        from numcodecs.zarr3 import FixedScaleOffset
+
+        col = root.create_array("column", shape=(2,), dtype="f8", chunks=(2,), filters=[
+            FixedScaleOffset(offset=0, scale=100, dtype="<f8", astype="<i4")])
+    col[:] = [1.25, 2.5]
+    spec.set_encoding(col, spec.ARRAY)
+    return col
+
+
+@pytest.mark.parametrize("layout,fmt", [("hdf5-scaleoffset", None), ("zarr2-fixedscaleoffset", 2),
+                                        ("zarr2-astype", 2), ("zarr2-delta", 2), ("zarr3-fixedscaleoffset", 3)])
+def test_float_gaps_are_refused_before_the_output_when_its_filters_cannot_hold_nan(tmp_path, layout, fmt):
+    """A Zarr FixedScaleOffset template's gaps came back as 0.0: only HDF5's
+    scale-offset was refused."""
+    source = tmp_path / ("source.h5ad" if fmt is None else "source.zarr")
+    beside = tmp_path / ("out.h5ad" if fmt is None else "out.zarr")
+    with open_store(source, "w", zarr_format=fmt) as store:
+        col = _float_template(store.root, layout)
+        with _mapping(beside, [1, -1, 0], 2) as mapping, merge.column_spool(col, beside) as spool:
+            spool.add(np.array([1.25, 2.5]))
+            with pytest.raises(ValueError, match="cannot hold NaN"):
+                spool.check("joined", mapping.counts, backend="hdf5" if fmt is None else "zarr", zarr_format=fmt)
+            with _mapping(beside, [1, 0, 0], 2) as full:
+                spool.check("joined", full.counts, backend="hdf5" if fmt is None else "zarr", zarr_format=fmt)
+    assert not beside.exists()
+
+
+@pytest.mark.parametrize("target_format", [2, 3])
+def test_a_scale_offset_template_writes_nan_gaps_into_zarr(tmp_path, target_format):
+    """HDF5 scale-offset does not travel to Zarr, so a Zarr output was
+    refused for a filter it would never have had."""
+    output = tmp_path / "out.zarr"
+    with open_store(tmp_path / "source.h5ad", "w") as source, open_store(output, "w", zarr_format=target_format) as out:
+        col = _float_template(source.root, "hdf5-scaleoffset")
+        with _mapping(output, [1, -1, 0], 2) as mapping, merge.column_spool(col, output) as spool:
+            spool.add(np.array([1.25, 2.5]))
+            got = spool.write(out.root, "joined", mapping)
+            np.testing.assert_array_equal(got[:], [2.5, np.nan, 1.25])
+
+
+@pytest.mark.perf
+def test_one_mapping_sort_serves_every_column_and_numbers_keep_one_scratch_file(new_store, tmp_path, monkeypatch):
+    """Each column validated and sorted the shared mapping again, and kept
+    a 17-byte index row for every number whose place is its row."""
+    _, opening = new_store()
+    beside = tmp_path / "out.h5ad"
+    sorts, validations = [], []
+    real_sort, real_validate = merge.sorted_records, merge.validate_mapping
+
+    def counted_sort(records, *args, **kwargs):
+        sorts.append(1)
+        return real_sort(records, *args, **kwargs)
+
+    def counted_validate(mapping):
+        validations.append(1)
+        return real_validate(mapping)
+
+    n, columns = 500, 4
+    targets = [(i * 7) % n if i % 5 else -1 for i in range(n)]
+    with opening() as root, _mapping(beside, targets, n) as mapping, ExitStack() as stack:
+        templates = [ew.write_dense(root["uns"], f"c{i}", np.arange(n, dtype=np.int64) * (i + 1)) for i in range(columns)]
+        spools = [stack.enter_context(merge.column_spool(col, beside)) for col in templates]
+        for col, spool in zip(templates, spools):
+            _feed(spool, col, chunk=100)
+            assert spool.index is None and spool.data.stat().st_size == n * 8
+        monkeypatch.setattr(merge, "sorted_records", counted_sort)
+        monkeypatch.setattr(merge, "validate_mapping", counted_validate)
+        with merge.join_order(mapping, beside) as order:
+            for i, spool in enumerate(spools):
+                got = spool.write(root["uns"], f"j{i}", order)
+                expected = [t * (i + 1) if t >= 0 else 0 for t in targets]
+                np.testing.assert_array_equal(got["values"][:], expected)
+                np.testing.assert_array_equal(got["mask"][:], [t < 0 for t in targets])
+    assert len(validations) == 1
+    assert len(sorts) == 1 + columns  # the mapping once, then each column's values
+
+
+@pytest.mark.parametrize("fmt", [None, 3])
+def test_a_mask_added_to_a_plain_column_takes_the_values_layout(tmp_path, fmt):
+    """The mask was contiguous and uncompressed beside gzip'd values."""
+    output = tmp_path / ("out.h5ad" if fmt is None else "out.zarr")
+    source = tmp_path / ("source.h5ad" if fmt is None else "source.zarr")
+    n = 4000
+    with open_store(source, "w", zarr_format=fmt) as src, open_store(output, "w", zarr_format=fmt) as out:
+        if fmt is None:
+            col = src.root.create_dataset("column", data=np.arange(n), chunks=(500,), compression="gzip",
+                                          compression_opts=9, shuffle=True)
+        else:
+            col = src.root.create_array("column", shape=(n,), dtype="i8", chunks=(250,), shards=(1000,))
+            col[:] = np.arange(n)
+        spec.set_encoding(col, spec.ARRAY)
+        with _mapping(output, [-1] + list(range(1, n)), n) as mapping, merge.column_spool(col, output) as spool:
+            _feed(spool, col, chunk=1000)
+            got = spool.write(out.root, "joined", mapping)
+        values, mask = got["values"], got["mask"]
+        assert mask.chunks == values.chunks == col.chunks
+        if fmt is None:
+            assert (mask.compression, mask.compression_opts, mask.shuffle) == ("gzip", 9, True)
+        else:
+            assert mask.shards == values.shards == (1000,)
+            assert [type(c).__name__ for c in mask.compressors] == [type(c).__name__ for c in values.compressors]
+        np.testing.assert_array_equal(mask[:], [True] + [False] * (n - 1))
+
+
+@pytest.mark.parametrize("name", ["CD4/CD8", "", ".", "..", "_index", "zarr.json"])
+def test_names_no_column_can_have_are_refused_before_anything_is_written(new_store, tmp_path, name):
+    """'CD4/CD8' made a group CD4 holding a column CD8."""
+    _, opening = new_store()
+    beside = tmp_path / "out.h5ad"
+    with opening() as root:
+        col = _template(root["uns"], "int64")
+        with _mapping(beside, [2, 0], 3) as mapping, merge.column_spool(col, beside) as spool:
+            _feed(spool, col)
+            with pytest.raises(ValueError, match="Cannot name a merged column"):
+                spool.check(name, mapping.counts, backend="hdf5")
+            members = set(root["uns"].keys())
+            with pytest.raises(ValueError, match="Cannot name a merged column"):
+                spool.write(root["uns"], name, mapping)
+            assert set(root["uns"].keys()) == members

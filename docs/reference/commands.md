@@ -865,7 +865,9 @@ as it writes.
 
 ## Worker threads
 
-`--threads N` takes precedence over `ADATA_THREADS`. Without either, the
+`--threads N` takes precedence over `ADATA_THREADS`. Either takes a whole
+number of at least 1 (`4`, `+4` and `04` are all four); an empty value is
+the same as none. Without either, the
 compute worker limit is the smaller of eight and the CPUs available to the
 process. CPU affinity and valid `LSB_DJOB_NUMPROC`/`SLURM_CPUS_PER_TASK`
 allocations cap explicit requests too; a capped request is reported on
