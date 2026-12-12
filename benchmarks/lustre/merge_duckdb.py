@@ -182,18 +182,27 @@ class Backend:
         con.execute(f"CREATE TABLE matches AS SELECT l.r AS source_row, r.r AS table_row "
                     f"FROM {left.name} l JOIN {right.name} r USING (k)")
         matched, used = con.execute("SELECT count(*), count(DISTINCT table_row) FROM matches").fetchone()
-        path = self.root / "rows.bin"
-        with path.open("wb") as output:
-            with con.sql("SELECT * FROM matches ORDER BY source_row").to_arrow_reader(RESULT_ROWS) as reader:
-                for batch in reader:
-                    sources = batch.column(0).to_pylist()
-                    tables = batch.column(1).to_pylist()
-                    output.write(b"".join(PAIR.pack(a, b) for a, b in zip(sources, tables)))
-        # Only the small disk map is needed during column writes. Closing
-        # here also includes the database's final writes in command timing.
-        con.close()
-        self.connection = None
-        yield RowMapping(MappingRecords(path, matched), MatchCounts(source_rows, right.count, matched, used))
+        # The map gets scratch of its own: the command closes its key sorts,
+        # and with the first of them the database folder, once the mapping
+        # exists, while the column writes still read the map.
+        path = scratch_file(beside)
+        try:
+            with path.open("wb") as output:
+                with con.sql("SELECT * FROM matches ORDER BY source_row").to_arrow_reader(RESULT_ROWS) as reader:
+                    for batch in reader:
+                        sources = batch.column(0).to_pylist()
+                        tables = batch.column(1).to_pylist()
+                        output.write(b"".join(PAIR.pack(a, b) for a, b in zip(sources, tables)))
+            # Only the small disk map is needed during column writes. Closing
+            # here also includes the database's final writes in command timing.
+            con.close()
+            self.connection = None
+            yield RowMapping(MappingRecords(path, matched), MatchCounts(source_rows, right.count, matched, used))
+        finally:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as error:
+                warnings.warn(f"Could not remove DuckDB row map {path}: {error}", stacklevel=2)
 
 
 @contextmanager
