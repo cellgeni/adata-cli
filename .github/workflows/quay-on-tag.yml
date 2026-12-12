@@ -137,6 +137,21 @@ jobs:
           sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           provenance: mode=max
 
+      # The check the release makes of each Quay tag after its copy, made
+      # here of the job's registry, so a pull request tries it first: the
+      # raw manifest a name gives back hashes to the digest that was built.
+      - name: The registry gives back the digest that was built
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          for tag in "$CANDIDATE" "$CANDIDATE@$DIGEST"; do
+            pushed="sha256:$(docker buildx imagetools inspect --raw "$tag" | sha256sum | cut -d' ' -f1)"
+            if [ "$pushed" != "$DIGEST" ]; then
+              echo "::error::$tag names $pushed, not $DIGEST, which was built"
+              exit 1
+            fi
+          done
+
       # The SBOM is syft's reading of each platform's image, so it also
       # says what is installed: the package at this version, both extras,
       # and each Debian package at the version the Dockerfile pins.
@@ -152,8 +167,9 @@ jobs:
           dockerfile = open("Dockerfile").read().replace("\\\n", " ")
           pinned = dict(
               arg.split("=", 1)
-              for line in re.findall(r"\bapt(?:-get)?\s+(?:-\S+\s+)*install\s+([^&;|]*)", dockerfile)
-              for arg in line.split() if "=" in arg
+              for line in re.findall(r"\bapt(?:-get)?\s+(?:(?:-o\s+\S+|-\S+)\s+)*install\s+([^&;|]*)", dockerfile)
+              for arg in re.sub(r"(?:^|\s)-o\s+\S+", " ", line).split()
+              if not arg.startswith("-") and "=" in arg
           )
           wanted = {"pyadata-cli": os.environ["VERSION"], "pandas": None, "scipy": None, "pyarrow": None, **pinned}
           built = set(os.environ["PLATFORMS"].split(","))

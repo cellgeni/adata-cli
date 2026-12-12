@@ -31,8 +31,10 @@ ENV UV_NO_DEV=1 \
 # version, so a pin against it would stop resolving at Debian's next fix,
 # and a release's image could no longer be built. Signatures are checked as
 # ever; an old snapshot's Release files are past their Valid-Until, hence
-# Check-Valid-Until. The live sources are put back afterwards, for anyone
-# who builds on this image.
+# Check-Valid-Until. apt retries each download, so a snapshot server slow
+# or briefly failing does not fail the build; one that is down fails it,
+# and a rebuild once it is back succeeds. The live sources are put back
+# afterwards, for anyone who builds on this image.
 #
 # To take Debian's fixes, move the snapshot and the versions together: the
 # versions are what `apt-cache policy <package>` gives with the new
@@ -47,8 +49,8 @@ RUN mv /etc/apt/sources.list.d/debian.sources /etc/apt/debian.sources.live \
            "Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg" \
            "Check-Valid-Until: no" ""; \
        done > /etc/apt/sources.list.d/snapshot.sources \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
+    && apt-get -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
          ca-certificates=20250419~deb12u2 \
          curl=7.88.1-10+deb12u15 \
          procps=2:4.0.2-3 \

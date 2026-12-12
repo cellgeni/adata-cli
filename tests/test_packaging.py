@@ -200,8 +200,10 @@ DEBIAN_PACKAGE = re.compile(r"[a-z0-9][a-z0-9.+-]*")
 DEBIAN_VERSION = re.compile(r"(\d+:)?[0-9][A-Za-z0-9.+~:-]*")
 
 
-#: An apt install, however its options are placed, up to the next command.
-APT_INSTALL = re.compile(r"\bapt(?:-get)?\s+(?:-\S+\s+)*install\s+([^&;|]*)")
+#: An apt install, however its options are placed (`-o` takes a value), up
+#: to the next command.
+APT_INSTALL = re.compile(r"\bapt(?:-get)?\s+(?:(?:-o\s+\S+|-\S+)\s+)*install\s+([^&;|]*)")
+APT_OPTION = re.compile(r"(?:^|\s)-o\s+\S+")
 
 
 def test_the_image_installs_each_debian_package_at_a_pinned_version():
@@ -215,7 +217,10 @@ def test_the_image_installs_each_debian_package_at_a_pinned_version():
     dockerfile = (ROOT / "Dockerfile").read_text().replace("\\\n", " ")
     installs = APT_INSTALL.findall(dockerfile)
     assert installs
-    packages = [arg for line in installs for arg in line.split() if not arg.startswith("-")]
+    packages = [
+        arg for line in installs for arg in APT_OPTION.sub(" ", line).split()
+        if not arg.startswith("-")
+    ]
     assert packages
     for package in packages:
         name, equals, version = package.partition("=")
@@ -227,8 +232,12 @@ def test_the_image_installs_each_debian_package_at_a_pinned_version():
     (run,) = [r for r in re.findall(r"^RUN (.*)$", dockerfile, re.M) if APT_INSTALL.search(r)]
     assert "https://snapshot.debian.org/archive/$archive/$DEBIAN_SNAPSHOT" in run
     assert "for archive in debian debian-security" in run and "bookworm-security" in run
-    assert run.index("snapshot.sources") < run.index("apt-get update") < run.index("apt-get install")
-    assert run.index("apt-get install") < run.rindex("debian.sources.live /etc/apt/sources.list.d/debian.sources")
+    update = re.search(r"apt-get(?:\s+-o\s+\S+)*\s+update", run)
+    install = APT_INSTALL.search(run)
+    assert run.index("snapshot.sources") < update.start() < install.start()
+    assert install.start() < run.rindex("debian.sources.live /etc/apt/sources.list.d/debian.sources")
+    # snapshot.debian.org is a server like any other: each fetch is retried.
+    assert "-o Acquire::Retries=" in update[0] and "-o Acquire::Retries=" in install[0]
 
 
 def test_the_build_context_is_only_what_uv_sync_needs():
@@ -328,6 +337,10 @@ def test_a_release_runs_the_pull_requests_image_steps_and_then_only_login_and_co
     (rehearsal,) = [s for s in pull_request["steps"] if "imagetools create --dry-run" in s.get("run", "")]
     assert rehearsal["env"] == copy["env"], "the pull request rehearses the release's copy"
     assert pull_request["steps"].index(smoke) < pull_request["steps"].index(rehearsal)
+    # The release's test of what Quay holds, line for line, is a shared step
+    # too, made of the job's own registry: every pull request tries it first.
+    (hashing,) = [line.strip() for line in copy["run"].splitlines() if "sha256sum" in line]
+    assert [s for s in shared if hashing in s.get("run", "")], hashing
     assert pull_request["services"] == release["services"]
     assert {k: v for k, v in release["env"].items() if k != "VERSION"} == pull_request["env"]
     assert release["env"]["VERSION"] == "${{ inputs.version }}"
