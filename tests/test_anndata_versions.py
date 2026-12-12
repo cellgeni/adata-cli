@@ -290,6 +290,25 @@ def test_merge_missing_values_read_in_supported_anndata_releases(
     assert read_back(out, expression) == expected
 
 
+def test_a_merged_store_reads_in_the_anndata_release_that_wrote_its_source(
+    store, tmp_path, fmt, read_back
+):
+    """`import dataframe --merge` end to end: text gaps as a categorical,
+    nullable numbers and bools, and only the categories matched rows use."""
+    table = tmp_path / "metadata.csv"
+    table.write_text("id,m_label,m_count,m_flag,m_group\n"
+                     "cell_0,x,1,True,g1\ncell_2,y,2,False,g1\nunused,z,3,True,g2\n")
+    out = tmp_path / f"merged.{fmt}"
+    result = runner.invoke(app, ["import", "dataframe", str(store), "obs", str(table), "-o", str(out), "--merge"])
+    assert result.exit_code == 0, _out(result)
+    expression = ("(str(a.obs['m_label'].dtype), list(a.obs['m_label'].cat.categories), "
+                  "a.obs['m_label'].iloc[[0, 2]].tolist(), str(a.obs['m_count'].dtype), "
+                  "int(a.obs['m_count'].isna().sum()), str(a.obs['m_flag'].dtype), "
+                  "list(a.obs['m_group'].cat.categories), a.n_obs)")
+    expected = (f"('category', ['x', 'y'], ['x', 'y'], 'Int64', {N_OBS - 2}, 'boolean', ['g1'], {N_OBS})")
+    assert read_back(out, expression) == expected
+
+
 def test_subset_preserves_raw_across_versions(store, tmp_path, fmt, read_back):
     names = tmp_path / "keep.txt"
     names.write_text("cell_0\ncell_2\n")

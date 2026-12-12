@@ -25,6 +25,31 @@ def _read(records):
         return list(stream)
 
 
+def test_scanner_callbacks_spool_keys_for_one_later_sort(tmp_path):
+    beside = tmp_path / "out.h5ad"
+    values = [(str(i % 13).encode(), keys.row_key(i)) for i in range(400)]
+    with keys.record_spool(beside, budget=4096, fan_in=2) as spool:
+        for key, value in values:
+            spool.append(key, value)
+        assert spool.count == 400
+        with keys.sorted_records(spool.read(), beside, budget=4096, fan_in=2) as sorted_keys:
+            assert _read(sorted_keys) == sorted(values)
+        assert list(spool.read()) == values
+        with pytest.raises(ValueError, match="cannot be extended"):
+            spool.append(b"late", b"")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("problem", ["type", "size", "interrupt"])
+def test_a_failed_key_callback_cleans_its_spool(tmp_path, problem):
+    with pytest.raises((TypeError, ValueError, KeyboardInterrupt)):
+        with keys.record_spool(tmp_path / "out.h5ad", budget=4096, fan_in=2) as spool:
+            if problem == "interrupt":
+                raise KeyboardInterrupt
+            spool.append("text" if problem == "type" else b"x" * 4096, b"")
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("n", [0, 1, 25, 3000])
 def test_sorted_runs_match_python_order_and_clean_up(tmp_path, n):
     values = [(f"name{(i * 17) % 31}".encode(), keys.row_key(i)) for i in range(n)]

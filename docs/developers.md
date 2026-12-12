@@ -91,12 +91,16 @@ element faithfully).
   join gaps. Idle column spools keep their scratch files but hold no open
   files or buffers. A merge sorts its mapping once for every column
   (`join_order`) and runs each column's `check` before it opens the output.
-  Their callers own reader bounds, frame planning and the staged
-  transaction. Integer/bool gaps use nullable masks; text gaps make a
-  categorical with code -1, as concat writes text with missing values,
-  which every anndata from 0.8 reads (a nullable-string-array column stays
-  one). The merge command will use B9's merged reader interfaces; inner
-  joins wait for B11.
+  `join.py` plans dataframe left merges and reads lexical source keys;
+  `formats/merge.py` spools table keys in the common CSV scanner's first
+  pass and feeds typed column spools in its second. `commands/merge.py`
+  owns the staging lock, scratch space checks and copy. Integer/bool gaps
+  use nullable masks; text gaps make a categorical with code -1, as concat
+  writes text with missing values, which every anndata from 0.8 reads (a
+  nullable-string-array column stays one, and `--no-auto-categorical` asks
+  for one). A merged categorical drops the categories only unused table
+  rows have, as `drop_unused` does for a subset. Inner joins wait for B11's
+  subset writer.
 - **`elements/spec.py`** is the single source of truth for `encoding-type` and
   `encoding-version`. `read.py` accepts every layout from anndata 0.7 on;
   `write.py` always writes the current one; `strings.py` reconciles how HDF5

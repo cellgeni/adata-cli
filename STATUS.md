@@ -33,6 +33,38 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+
+
+### 0.18 dataframe left merge (#169)
+
+Work is isolated on `codex/0.18-merge`, combining set-index's frame helpers
+and the column writer. `import dataframe --merge` attaches CSV columns by
+one or more lexical keys, retaining source rows, order and indexes. Table
+keys must be unique, including unused rows; repeated source keys are valid.
+Name clashes require `--suffix` or `--replace`. The ordinary whole-frame
+replacement mode is unchanged. Inner joins wait for B11.
+
+- [x] Integrate B9's bounded CSV scanner with key spooling in its first
+  pass and typed column spools in its second, under one staging transaction.
+- [x] Check pandas/anndata results across HDF5 and both Zarr formats,
+  nested/aligned/MuData frames, clash policies, gaps and interrupted writes.
+  All five merge cost guards passed, including source and unused-table
+  growth and the two-pass contract.
+- [x] Full combined unit run: 5,626 passed, 9 skipped, 96.40% coverage.
+  All 163 feature tests passed after the final unsigned-category-code
+  check, which prevents an invalid code wrapping to a missing key.
+- [x] Full combined cost suite: 299 passed, 1 skipped, after the final
+  categorical-code check. CI on the complete draft remains the next gate.
+- [x] Review fixes on the merged writer (7019a88) and keys (a7a6c8e): one
+  `join_order` for every column; each column's `check` before the output
+  is opened, with the output's own Zarr format; a free-space estimate of
+  the spools, the largest column's reorder and one source copy (1.5-1.7x a
+  measured merge, from about 13x); categories only unused table rows have
+  are dropped; text gaps are categoricals (`--no-auto-categorical` keeps a
+  nullable-string-array); long source keys narrow the key block; duplicate
+  keys are named; whole-name key columns (`cell,id`, `id `); `--chunk`
+  refused without `--merge`.
+
 ### 0.18 set-index
 
 Work is isolated on `codex/0.18-set-index`, combining the sample frame
@@ -278,6 +310,13 @@ below are October's.
   - 0.17.12's Linux benchmark showed the transpose peaking 17 MB higher.
     numpy 2.4.1 and 2.5.5 peak alike on macOS, so it is not reproduced
     there; 0.17.13's benchmark will show whether it persists (#172).
+
+- From the #180 review: `import dataframe` reads every table as
+  comma-separated, so a TSV is one column. Without `--merge` its whole
+  header becomes the index's name and the frame gets no columns; with
+  `--merge` it is refused as having no value columns. This predates the
+  merge; a delimiter from the extension (`.tsv`, `.tab`) or a `--delimiter`
+  option would fix both modes.
 - From wave 2 of the December audit fixes (0.17.12):
   - `concat --join outer` leaves out a layer, or an obsm entry, that only
     some inputs have; `anndata.concat` keeps it, padded as it pads X. This

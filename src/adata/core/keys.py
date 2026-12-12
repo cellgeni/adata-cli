@@ -296,6 +296,46 @@ def record_limit(budget: int, fan_in: int) -> int:
     return limit
 
 
+class RecordSpool:
+    """A bounded record sink for a scanner that calls back with row blocks."""
+
+    def __init__(self, handle: BinaryIO, limit: int):
+        self.handle, self.limit = handle, limit
+        self.count = 0
+        self.size = None
+
+    def append(self, key: bytes, value: bytes) -> None:
+        if self.size is not None:
+            raise ValueError("A key spool cannot be extended after it is read.")
+        if not isinstance(key, bytes) or not isinstance(value, bytes):
+            raise TypeError("External keys and their payloads must be bytes.")
+        size = len(key) + len(value)
+        if size > self.limit:
+            raise ValueError(f"A key record holds {size:,} bytes, above the {self.limit:,}-byte allowance.")
+        _put(self.handle, (key, value))
+        self.count += 1
+
+    def read(self) -> Iterator[Record]:
+        """Finish the scan, then iterate its records without another CSV pass."""
+        if self.size is None:
+            self.handle.flush()
+            self.size = self.handle.tell()
+        yield from _records(self.handle, 0, self.size, self.limit)
+
+
+@contextmanager
+def record_spool(beside: Path, *, budget: int = SORT_BYTES,
+                 fan_in: int = MERGE_INPUTS) -> Iterator[RecordSpool]:
+    """A named scratch sink, with the same record limit as its later sort."""
+    limit = record_limit(budget, fan_in)
+    scratch = _Scratch(beside)
+    try:
+        with scratch.new().open("w+b", buffering=FILE_BUFFER) as handle:
+            yield RecordSpool(handle, limit)
+    finally:
+        scratch.close()
+
+
 @contextmanager
 def sorted_records(records: Iterable[Record], beside: Path, *, budget: int = SORT_BYTES,
                    fan_in: int = MERGE_INPUTS) -> Iterator[SortedRecords]:

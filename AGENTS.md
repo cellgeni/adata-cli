@@ -127,8 +127,13 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     Idle column spools keep their scratch files but hold no open files or
     buffers. A merge sorts its mapping once for every column
     (`join_order`) and runs each column's `check` before it opens the
-    output. Their callers own reader bounds, frame planning and the staged
-    transaction;
+    output. `join.py` plans dataframe left merges and reads lexical source
+    keys; `formats/merge.py` spools table keys during the common CSV
+    scanner's first pass, then feeds typed column spools in its second.
+    `commands/merge.py` owns the staging lock, scratch space checks and
+    copy. Text gaps make a categorical with code -1 (anndata 0.8 on reads
+    it), and a merged categorical drops categories only unused table rows
+    have. Inner joins wait for B11's subset writer;
   - `query.py` and `select.py` hold the expression language behind
     `--obs-query`.
 - **`elements/`**: the AnnData on-disk spec.
