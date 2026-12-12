@@ -115,8 +115,22 @@ The 0.17 audit work continues independently.
 - [x] Shared `--threads` / `ADATA_THREADS` options and documentation.
 - [x] Worker/CLI and docs checks (598 passed), unit coverage (4,842 passed,
   9 skipped; 96.51%) and cost guards (249 passed), Python 3.12.13.
-- [ ] Parallel eligible HDF5 gzip writes, followed by the remaining 0.18
-  workstreams in the approved plan; no version bump or release yet.
+- [x] Parallel eligible HDF5 gzip writer implemented on `codex/0.18-gzip`,
+  stacked on the worker foundation, including the 10x and loom exporters.
+  The dense importers write through `RowWriter` too, but gain nothing.
+- [ ] Possible follow-up: sub-slab tiling for dense imports. `convert --dense`
+  from loom or HDF5 chunks its matrix a whole slab at a time, so no write
+  covers two chunks and none is compressed on the workers; `recast --layout
+  dense` writes an HDF5 matrix unchunked and uncompressed.
+- [x] Gzip value/filter/cache/failure and command oracles: 119 passed; full
+  unit suite: 4,960 passed, 9 skipped; cost guards: 250 passed, plus the new tiny-chunk memory guard.
+- [ ] Run the planned cluster comparisons; the local 32 MiB chunk-write
+  probe at four workers measured 3.81x for sparse values, 3.11x for loom
+  tiles and 1.34x for empty loom tiles. These are kernel timings, not
+  end-to-end release claims. The full probe data is in
+  `benchmarks/lustre/results/2026-12-gzip-local.json`.
+- [ ] Remaining 0.18 workstreams in the approved plan; no version bump or
+  release yet.
 
 
 The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings

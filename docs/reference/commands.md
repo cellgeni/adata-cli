@@ -859,6 +859,29 @@ A task that cannot fit runs on the caller. Increasing workers can therefore
 increase memory use up to the allowance; it does not load the input whole.
 This option does not set Zarr's own codec concurrency.
 
+Eligible HDF5 gzip chunks are compressed on the workers and written by the
+calling thread. A chunk is eligible when its dataset holds numbers or
+booleans, is chunked with gzip alone or shuffle followed by gzip, and one
+write covers it whole along with at least one other chunk. The commands
+whose writes can qualify are:
+
+- `subset`, `split` and `concat`: the matrices they write;
+- `recast`: a sparse matrix's `data`, `indices` and `indptr`, for a change
+  of dtype or CSR/CSC layout, and a dense matrix's change of dtype;
+- `convert`: an `.h5ad` written with `--compression gzip`, the 10x HDF5
+  and loom matrices it exports, and the sparse matrix of a 10x HDF5 or
+  loom file it imports;
+- `import sparse`: the matrix it writes.
+
+Dense imports gain nothing: `convert --dense` from a loom or a plain HDF5
+file writes its matrix in chunks of a whole slab, so no write covers two
+of them, and `recast --layout dense` writes an HDF5 matrix unchunked and
+uncompressed. `export dataframe`, `export sparse` and `import dataframe`
+take `--threads` but write nothing through the workers yet. Other filters,
+text, Zarr outputs and partial chunk overwrites use the ordinary writer, as
+does every dataset with one worker. Copying compressed chunks without
+re-encoding them (HDF5's object-copy path) does not need workers.
+
 ## Writing outputs
 
 What every command that writes a store or file checks, and how it writes.
