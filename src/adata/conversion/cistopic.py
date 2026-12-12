@@ -39,6 +39,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 import numpy as np
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import STRING_STEP, Target, write_obs_index, write_var
 from adata.core.csr_build import CsrAppender, scratch_group
@@ -187,6 +188,15 @@ class CistopicImport(Converter):
             warnings=warnings,
             detail=detail,
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        from adata.formats.pandas_frame import _column_keys, label_text
+
+        frame = plan.detail.cell_data
+        columns = [] if frame is None else _column_keys(
+            [label_text(c, "An obs column") for c in frame.columns], [], "obs"
+        )
+        return [FrameSchema(columns=[c for c in columns if c is not None])]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console

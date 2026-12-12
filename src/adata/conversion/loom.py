@@ -56,6 +56,7 @@ import numpy as np
 from rich.console import Console
 
 from adata.conversion import scope
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.dense import slab_size, sparse_dtype, write_dense_matrix
 from adata.conversion.features import (
@@ -480,6 +481,11 @@ class LoomImport(Converter):
             warnings=warnings,
             detail=detail,
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        detail = plan.detail
+        columns = detail.obs.columns + ([c.column for c in detail.scope.clusterings] if detail.scope else [])
+        return [FrameSchema(columns=columns)]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console

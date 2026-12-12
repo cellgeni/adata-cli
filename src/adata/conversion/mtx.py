@@ -43,6 +43,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import (
     STRING_STEP,
@@ -468,6 +469,9 @@ class MtxImport(Converter):
             n_rows=n_barcodes, n_cols=n_features, transpose=True, owner=owner,
             local=local, n_targets=len(targets), target_cols=widths,
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        return [FrameSchema() for _ in plan.outputs]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console

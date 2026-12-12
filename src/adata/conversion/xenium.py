@@ -42,6 +42,7 @@ import numpy as np
 from rich.console import Console
 
 from adata.conversion import tenx
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import STRING_STEP, Target, describe_import, write_obs_index, write_var
 from adata.conversion.spatial import (
@@ -98,6 +99,9 @@ class _Plan:
     #: What those tables take on disk once unpacked, which the free-space
     #: check counts (`commands.convert`).
     unpacked_bytes: int = 0
+    #: What the analysis holds ("clusters", "X_umap", ...), as planning
+    #: found it: reading analysis.tar.gz again means decompressing it whole.
+    found: List[str] = field(default_factory=list)
 
 
 def _bundle(source: Path) -> Path:
@@ -250,8 +254,16 @@ class XeniumImport(Converter):
                 zarr_format=(options.zarr_format or 3) if dst_format == "zarr" else None,
                 archive=archive if packed else None,
                 unpacked_bytes=sum(packed.values()),
+                found=list(found),
             ),
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        detail = plan.detail
+        columns = [c.name for c in detail.cells.scan.columns if c.name not in _CENTROIDS]
+        if detail.analysis.clusters is not None or (detail.archive is not None and "clusters" in detail.found):
+            columns.append("graphclust")
+        return [FrameSchema(columns=columns) for _ in plan.outputs]
 
     def write(self, plan: ConversionPlan, staged: Sequence[Path], console: Console) -> None:
         detail: _Plan = plan.detail

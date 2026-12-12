@@ -8,6 +8,8 @@ from typing import Any, Callable, FrozenSet, List, Optional, Sequence
 
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
+
 
 @dataclass(frozen=True)
 class Options:
@@ -21,6 +23,12 @@ class Options:
     compression: Optional[str] = None
     force: bool = False
     overwrite: bool = False
+
+    # Sample identity on every AnnData output.
+    key: Optional[str] = None
+    index_unique: Optional[str] = None
+    label: Optional[str] = None
+    keep_obs_names: Optional[str] = None
 
     # Reading a 10x matrix.
     genome: Optional[str] = None
@@ -61,7 +69,7 @@ class Options:
     first_column_names: Optional[bool] = None
 
     # Reading a plain HDF5 matrix.
-    key: Optional[str] = None
+    dataset_key: Optional[str] = None
     obs_names_key: Optional[str] = None
     var_names_key: Optional[str] = None
 
@@ -99,6 +107,10 @@ class Converter:
 
     #: Format-specific flags this converter understands, e.g. `--genome`.
     options: FrozenSet[str] = frozenset()
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        """The resulting obs namespaces, one per output, before writing."""
+        raise NotImplementedError(f"{plan.src_format} has no planned obs schema.")
 
     def plan(
         self,

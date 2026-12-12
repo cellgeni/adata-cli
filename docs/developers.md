@@ -113,7 +113,12 @@ a converter to another format.
 3. Add fixtures shaped like the real tool's output to `tests/conftest.py`, and
    a comparison against the reader people use in
    `tests/test_external_readers.py`.
-4. Give it a page under `docs/reference/formats/` and a row in the tables on
+4. An importer writing AnnData declares `obs_schemas(plan)`: one schema per
+   output, the obs columns it will write. The sample options (`--key`,
+   `--index-unique`, `--label`, `--keep-obs-names`) check their columns
+   against it before any output exists, then change obs, and the indexes of
+   obsm's dataframes, inside the staged write without visiting a matrix.
+5. Give it a page under `docs/reference/formats/` and a row in the tables on
    the formats index and the `convert` section of
    [Commands](reference/commands.md#convert).
 

@@ -47,6 +47,26 @@ table keys are refused even if unused.
   cleanup and memory/file-count guards; 576 docs checks passed.
 - [ ] Integrate audited CSV readers after B9; inner joins follow B11.
 
+### 0.18 sample identity (#168)
+
+Implemented on `codex/0.18-sample`, based on the worker foundation. The API
+uses `--key` for samples and `--dataset-key` for a plain HDF5 matrix.
+Legacy HDF5 `--key` commands without sample operations retain their meaning
+with a deprecation warning until 1.0.0. All AnnData importers declare their output obs namespaces so name
+clashes are refused before conversion. The staged transform preserves original
+names, writes the sample categorical and updates aligned dataframe indexes
+without another matrix copy.
+
+- [x] Implement options, converter preflight and streamed frame transforms.
+- [x] Revise the interface to `--key` / `--dataset-key` with legacy HDF5
+  compatibility; 774 conversion, docs and relevant cost checks passed.
+- [x] Before the key-option revision, full unit suite: 4,925 passed, 9 skipped; coverage 96.50% on
+  Python 3.12.13. All 253 cost guards passed, including the sample-name
+  matrix-read and bounded categorical lookup guards.
+- [x] Integrate merged B9 readers. Name blocks check the underlying values
+  or categorical labels before reading, including physical chunk limits and
+  fixed-width nullable values; the output allowance includes decoded text.
+
 ### 0.18 worker foundation
 
 Work is isolated on `codex/0.18-workers`, based on `214c623` (B10 merged).
