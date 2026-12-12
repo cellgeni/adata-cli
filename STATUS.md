@@ -7,6 +7,7 @@ moves; the plan of record for the current item is in the section below.
 
 | Version | What | Issues |
 |---|---|---|
+| 0.17.14 | December audit fixes, wave 4 (CI and packaging): the image for linux/arm64 as well as amd64, with an SBOM, provenance and pinned Debian packages, and Quay given the image that ran; CI on Python 3.14 and macOS, every integration test run, a skip it does not allow fails it, coverage to Codecov by OIDC; the package claims only what is tested (Linux and macOS, 3.12-3.14, no `py.typed`) and builds with its own uv_build | #146, #147 |
 | 0.17.13 | December audit fixes, wave 3 (streaming): reads bounded by bytes, not by what a file claims (text decoded value by value; fixed-width text, MTX lines and the names a converter holds whole within set limits, crafted claims refused); converters write each Zarr chunk once, MuData reads sparse blocks bounded in bytes, text copied from Zarr to h5ad compressed; the streaming transpose no longer slows with the square of its nonzeros, `split` into many groups no longer holds every cell per group, a numeric `in` list in one pass | #143, #144, #145 |
 | 0.17.12 | December audit fixes, wave 2 (fidelity): `concat` pads an outer join as anndata does (NaN in dense matrices, var columns before `--merge`, a text column's missing value); queries of thousands of terms; names files with a byte-order mark; `split` names in every script, long labels cut; float16 sparse matrices widened, `--make-unique` names kept for export, Flex target sets, quoted MTX names, loom graphs checked first; the image on typer 0.29, rich 15 and numpy 2.5 | #141, #142, #159 |
 | 0.17.11 | December audit fixes, wave 1 (safety): HDF5, Zarr, pickle and image inputs checked more closely; a failed swap of several outputs undone whole, a dead run's lock taken over by one run at a time, a killed run's scratch named (Xenium's unpack folder aside); every `import` checks before it copies, and an imported `obs` column is one anndata reads; a reader that stops early ends any command with exit 0; only a reviewed tag on `main` publishes | #135, #136, #137, #138, #139, #140 |
@@ -39,17 +40,22 @@ codecs that ran code, in 0.17.9 with advisory GHSA-q5v7-469m-2xj2; and B0b
 (#134), a patched numcodecs, in 0.17.10. Wave 1 (B1-B6, #135-#140), on
 safety, is done in 0.17.11, with advisory GHSA-44m4-cx93-4p4p for B3's
 image formats. Wave 2 (B7 and B8, #141 and #142), on fidelity, is done in
-0.17.12, and wave 3 (B9, B10 and B11, #143-#145), on streaming, in
-0.17.13. Next is wave 4 (B12 and B13, #146 and #147). F251, which B3's
-review found, and an outer join's dropped layers, which B7's found, have
-no batch yet (below).
+0.17.12, wave 3 (B9, B10 and B11, #143-#145), on streaming, in 0.17.13,
+and wave 4 (B12 and B13, #146 and #147), on CI and packaging, in 0.17.14.
+What remains is S (#148), the repository's settings and housekeeping.
+F251, which B3's review found, and an outer join's dropped layers, which
+B7's found, have no batch yet (below).
 
 Repository settings: the workflow token, the publishing environments and
 the tag ruleset were applied on 2026-12-04, and the `quay` environment,
 secret scanning with push protection, Dependabot security updates, private
-vulnerability reporting and CodeQL on 2026-12-06. The ruleset on `main`
-waits for B12 (#146) to rename two jobs; it, deleting merged branches and
-the housekeeping are in S (#148).
+vulnerability reporting and CodeQL on 2026-12-06, and the ruleset on
+`main` on 2026-12-12, once B12 (#146) had renamed two jobs: every change
+goes through a pull request, which needs 14 checks (all but `coverage
+upload`, so that a Codecov outage holds no merge) and CodeQL's results.
+GitHub turned on its extra approval for unattributed changes by default,
+and it is left on. Deleting merged branches and the housekeeping are in S
+(#148).
 
 Dependabot's first pull requests were merged on 2026-12-09, after
 0.17.11:
@@ -72,6 +78,36 @@ below are October's.
 
 ## Follow-ups noticed
 
+- From wave 4 of the December audit fixes (0.17.14):
+  - The image's Debian packages come from snapshot.debian.org as it stood
+    at `DEBIAN_SNAPSHOT`, and take Debian's fixes only when the snapshot
+    and the five pinned versions move together, by hand. Nothing reminds
+    anyone; moving them with each release is the habit to keep (#188).
+  - The image's uv cannot pass 0.9.30, the last uv with a bookworm image,
+    until the base moves to trixie (below). `uv_build`'s range in
+    `pyproject.toml` moves with CI's uv and the image's, and
+    `test_packaging.py` checks both (#188).
+  - The 0.17.14 tag is the first to try Quay's login with the `quay`
+    environment's secrets on stdin, the copy of the checked index to Quay,
+    and Quay taking attestation manifests. An old Singularity on the farm
+    may not pick a platform from the index; one `singularity pull` of
+    0.17.14 there settles it (#188).
+  - A Python 3.15 leg once h5py, numcodecs and the four other locked
+    packages with no cp315 wheel have one. The floors job stays on 3.12
+    and 3.13 while scipy 1.15, pyarrow 18 and shapely 2.0.6 are floors,
+    since they have no 3.14 wheels (#189).
+  - `export dataframe` writes a float NaN as `nan`, where pandas writes an
+    empty field, and heads an unnamed index `_index`. Both are documented
+    and pinned by tests; changing either is a change to `src/` (#189).
+  - A Dependabot `uv` pull request whose lock needs a newer direct
+    dependency than its floor turns the floors job red; the job's comment
+    says to raise the floor or hold the package back (#189).
+  - The audit's property-based harness could become an opt-in suite; it
+    needs `hypothesis` in the lock (#189).
+  - 0.17.13's benchmark: `export-sparse` peaked at 270.5 MB (256.0-261.3
+    before), `rss-vs-size` at 274.3 MB (240.6-265.0), and `recast-narrow`
+    took 2.875 s (1.60-2.52). 0.17.14's will show whether they persist
+    (#186).
 - From wave 3 of the December audit fixes (0.17.13):
   - Beside a Zarr output the transpose's buckets are now an uncompressed
     file, 16 bytes and the value an entry: about 50 GB for the audit's
@@ -132,9 +168,6 @@ below are October's.
     `StringDType` (kind `T`) text as it is, rather than render it to
     `<U`; `select.py` setting `Column.text` makes that unnecessary for now
     (#172).
-  - 0.17.12's Linux benchmark showed the transpose peaking 17 MB higher.
-    numpy 2.4.1 and 2.5.5 peak alike on macOS, so it is not reproduced
-    there; 0.17.13's benchmark will show whether it persists (#172).
 - From wave 2 of the December audit fixes (0.17.12):
   - `concat --join outer` leaves out a layer, or an obsm entry, that only
     some inputs have; `anndata.concat` keeps it, padded as it pads X. This
@@ -163,8 +196,6 @@ below are October's.
     dataframe` of a column named `.ZATTRS` into a Zarr v2 store fails part
     way on macOS. Calling the shared rule would fix it, and would also
     refuse `_index` and names over 255 bytes (#165).
-  - For B12 (#146): `test_concat_versions.py`, which checks concat against
-    anndata 0.8 to 0.13, runs in no CI job (#165).
 - From wave 1 of the December audit fixes (0.17.11):
   - F251, from B3's review (#155): in a MuData store, an import replaces
     `mod`, `obsmap`, `varmap` or a whole modality (`mod/rna`) as it would
@@ -237,9 +268,7 @@ below are October's.
     with `Error: 'NoneType' object has no attribute 'buffer'`, as in
     0.17.10; a refusal saying stdout is closed would be clearer (found in
     #160's review).
-  - For B12 (#146), from #152 and #154: the `workflow lint` job runs
-    `zizmor .github/workflows`, which skips `.github/dependabot.yml`
-    (`zizmor .github` would lint it); `publish.yml` could queue release
+  - From #152 and #154: `publish.yml` could queue release
     tags with `concurrency.queue: max` once actionlint accepts the key,
     which would retire "push one tag at a time"; and the unit suite never
     runs at pandas 2.2.3, the `pickle` extra's floor, since the floors job
@@ -316,11 +345,13 @@ below are October's.
     December audit's review: its FIFO reader stayed blocked with no writer
     left. The reader thread is not a daemon, so it
     also kept pytest from exiting; a daemon thread would at least let the
-    run end (B10).
+    run end (B10). Since 0.17.14 it also runs in CI's macOS job; #189 ran
+    it 40 times under load locally without a failure.
 - From wave 2 of the October audit fixes:
   - The container's base image to Debian trixie (B9; of the rest of that
     item, Dependabot came with #139 in 0.17.11, and the 3.14 leg and
-    Codecov are in #146).
+    Codecov with #146 in 0.17.14). It would also let the image's uv move
+    past 0.9.30.
   - Under an outer join, an input lacking some genes counts as lacking varm
     and varp entirely; anndata pads them (B3b; var's columns are padded
     since 0.17.12, #141).
