@@ -97,7 +97,9 @@ element faithfully).
   owns the staging lock, scratch space checks and copy. Integer/bool gaps
   use nullable masks; text gaps make a categorical with code -1, as concat
   writes text with missing values, which every anndata from 0.8 reads (a
-  nullable-string-array column stays one). Inner joins wait for B11's
+  nullable-string-array column stays one, and `--no-auto-categorical` asks
+  for one). A merged categorical drops the categories only unused table
+  rows have, as `drop_unused` does for a subset. Inner joins wait for B11's
   subset writer.
 - **`elements/spec.py`** is the single source of truth for `encoding-type` and
   `encoding-version`. `read.py` accepts every layout from anndata 0.7 on;

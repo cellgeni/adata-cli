@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Iterator, Optional, Sequence, Union
 
 import numpy as np
 
@@ -29,13 +29,34 @@ class FrameJoin:
     incoming: Sequence[tuple]
 
 
-def selectors(value: Optional[str], option: str) -> Optional[tuple]:
+def resolve_columns(value: Union[None, str, Sequence[str]], names: Sequence[str], option: str,
+                    where: str) -> Optional[tuple]:
+    """The key columns `value` names among `names`, in order.
+
+    A sequence names columns exactly. Text that names a column whole is that
+    one column, so a header such as `cell,id` or `id ` can be a key; other
+    text is a comma-separated list, each part stripped. A part that names
+    nothing is refused, with the header's names that hold a comma or edge
+    spaces, which only their whole text names.
+    """
     if value is None:
         return None
-    names = tuple(part.strip() for part in value.split(","))
-    if any(not name for name in names) or len(set(names)) != len(names):
+    if isinstance(value, str):
+        if value in names:
+            return (value,)
+        parts = tuple(part.strip() for part in value.split(","))
+    else:
+        parts = tuple(value)
+    if not parts or any(not part for part in parts) or len(set(parts)) != len(parts):
         raise ValueError(f"{option} needs a comma-separated list of distinct, nonempty column names.")
-    return names
+    missing = [part for part in parts if part not in names]
+    if missing:
+        odd = [name for name in names if "," in name or name != name.strip()]
+        hint = ("" if not odd else
+                f" A name with a comma or leading or trailing spaces must be given whole, "
+                f"as it is written: {', '.join(map(repr, odd))}.")
+        raise ValueError(f"{option} names {', '.join(map(repr, missing))}, which {where} does not have.{hint}")
+    return parts
 
 
 def source_frame(root: Any, path: str) -> Any:
@@ -51,7 +72,7 @@ def source_frame(root: Any, path: str) -> Any:
     return node
 
 
-def plan_join(root: Any, path: str, incoming: Sequence[str], *, on: Optional[Sequence[str]],
+def plan_join(root: Any, path: str, incoming: Sequence[str], *, on: Union[None, str, Sequence[str]],
               suffix: Optional[str], replace: bool, portable: bool) -> FrameJoin:
     if suffix is not None and replace:
         raise ValueError("--suffix and --replace are mutually exclusive.")
@@ -60,12 +81,8 @@ def plan_join(root: Any, path: str, incoming: Sequence[str], *, on: Optional[Seq
     index, index_name = resolve_index(frame)
     rows = element_len(index)
     columns = dataframe_columns(frame, index_name)
-    keys = tuple(on) if on is not None else (index_name,)
-    if not keys or len(set(keys)) != len(keys):
-        raise ValueError("--on needs at least one distinct source key column.")
+    keys = resolve_columns(on, (index_name, *columns), "--on", repr(path)) or (index_name,)
     for name in keys:
-        if name not in (index_name, *columns):
-            raise ValueError(f"No key column {name!r} in {path!r}.")
         _check_column(frame[name], frame, rows)
         if is_group(frame[name]) and "mask" in frame[name] and frame[name]["mask"].dtype.kind != "b":
             raise ValueError("A nullable source key must have a boolean mask.")
@@ -124,20 +141,35 @@ def _key_strings(values: np.ndarray) -> list:
 
 
 def source_keys(root: Any, plan: FrameJoin, *, chunk: int) -> Iterator[tuple]:
-    """Lexical keys at stored numeric precision, with missing rows omitted."""
+    """Lexical keys at stored numeric precision, with missing rows omitted.
+
+    A block of keys holds at most `TEXT_BYTES` of decoded text: a block
+    that holds more is read again in fewer rows, and the rows that follow
+    keep the smaller block, so long keys narrow the block rather than
+    refuse the merge.
+    """
     frame = root[plan.path]
     columns = [frame[name] for name in plan.keys]
     most = max(1, min(chunk, TEXT_ROWS) // len(columns))
     step = min(_name_rows(column, frame, "", most) for column in columns)
-    for lo in range(0, plan.rows, step):
+    lo = 0
+    while lo < plan.rows:
+        hi = min(lo + step, plan.rows)
         blocks, held = [], 0
         for column in columns:
-            values = _key_values(column, frame, lo, min(lo + step, plan.rows))
+            values = _key_values(column, frame, lo, hi)
             held += sum(64 + 4 * len(value) for value in values if value is not None)
             if held > TEXT_BYTES:
-                raise ValueError(f"A composite source-key block exceeds {TEXT_BYTES:,} bytes; reduce --chunk.")
+                break
             blocks.append(values)
+        if held > TEXT_BYTES:
+            if hi - lo == 1:
+                raise ValueError(f"The source key at row {lo + 1:,} holds more than {TEXT_BYTES:,} bytes of text.")
+            # Rows of about this width that fit, with room to spare.
+            step = max(1, min(hi - lo - 1, (hi - lo) * TEXT_BYTES // (2 * held)))
+            continue
         for offset, fields in enumerate(zip(*blocks)):
             key = composite_key(fields)
             if key is not None:
                 yield key, row_key(lo + offset)
+        lo = hi

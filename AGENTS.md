@@ -131,7 +131,9 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     keys; `formats/merge.py` spools table keys during the common CSV
     scanner's first pass, then feeds typed column spools in its second.
     `commands/merge.py` owns the staging lock, scratch space checks and
-    copy. Inner joins wait for B11's subset writer;
+    copy. Text gaps make a categorical with code -1 (anndata 0.8 on reads
+    it), and a merged categorical drops categories only unused table rows
+    have. Inner joins wait for B11's subset writer;
   - `query.py` and `select.py` hold the expression language behind
     `--obs-query`.
 - **`elements/`**: the AnnData on-disk spec.

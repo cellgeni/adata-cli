@@ -1703,6 +1703,7 @@ def export_image(
 @import_app.command("dataframe")
 @_with_workers
 def import_dataframe(
+    ctx: typer.Context,
     file: Path = typer.Argument(
         ...,
         help="Path to the source .h5ad/.zarr store",
@@ -1735,7 +1736,7 @@ def import_dataframe(
         None,
         "--index-column",
         "-i",
-        help="Column to use as index; with --merge, comma-separated table key columns. Defaults to first column.",
+        help="Column to use as index; with --merge, the table's key columns, comma separated unless the text names one column whole. Defaults to first column.",
     ),
     categorical: Optional[str] = typer.Option(
         None,
@@ -1749,11 +1750,11 @@ def import_dataframe(
         help="Make text columns that repeat a value categoricals, as anndata does",
     ),
     merge: bool = typer.Option(False, "--merge", help="Attach columns by key, preserving source row order"),
-    on: Optional[str] = typer.Option(None, "--on", help="Source key columns, comma separated; defaults to the frame index"),
+    on: Optional[str] = typer.Option(None, "--on", help="Source key columns, comma separated unless the text names one column whole; defaults to the frame index"),
     how: Optional[str] = typer.Option(None, "--how", help="Merge join type (currently left, the default)"),
     suffix: Optional[str] = typer.Option(None, "--suffix", help="Suffix only clashing incoming column names"),
     replace: bool = typer.Option(False, "--replace", help="Replace clashing data columns; unmatched rows become missing"),
-    chunk: int = _chunk_option(4096, "Rows per key/output block for --merge"),
+    chunk: int = _chunk_option(4096, "Rows per key/output block; --merge only"),
     threads: Optional[int] = _threads_option(),
 ) -> None:
     """
@@ -1780,16 +1781,18 @@ def import_dataframe(
         )
         if merge:
             from adata.commands.merge import merge_dataframe
-            from adata.core.join import selectors
 
+            # Key lists are resolved against the frame and the header: a
+            # name that holds a comma or edge spaces is one column.
             merge_dataframe(file, entry, input_file, output, inplace, console,
-                            on=selectors(on, "--on"), index_columns=selectors(index_column, "--index-column"),
+                            on=on, index_columns=index_column,
                             how="left" if how is None else how, suffix=suffix, replace=replace,
                             categorical=cat_list or (), auto_categorical=auto_categorical,
                             chunk=chunk, space_check=not no_space_check)
             return
-        if on is not None or how is not None or suffix is not None or replace:
-            raise ValueError("--on, --how, --suffix and --replace require --merge.")
+        if (on is not None or how is not None or suffix is not None or replace
+                or _given(ctx, {"chunk": "--chunk"})):
+            raise ValueError("--on, --how, --suffix, --replace and --chunk require --merge.")
         import_into(
             file,
             output,
