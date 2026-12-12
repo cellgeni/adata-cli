@@ -67,6 +67,13 @@ ordered complete members; one worker keeps the ordinary gzip stream.
 - [x] Validate 1,581 affected-path tests with MTX codecs at one and four
   workers; 283 full-suite cost guards passed (1 skipped). Six pinned scanpy
   readbacks passed. The R Matrix reader check is added but awaits Rscript.
+- [x] Review fix: each input block's parse spans are gathered back into one
+  triple, so an unsorted import writes each scratch bucket once per block
+  again at any `--threads` (a 20 MB by-gene file: 157 writes back to 4).
+- [x] Changed from 0.17: MTX entry errors are chosen 256 KiB of lines at a
+  time in file order (fields, then numbers, then ranges), the same at any
+  `--threads`, where 0.17 counted a 16 MiB block's fields first. Documented
+  under Worker threads and pinned in `test_mtx_workers.py`.
 - [ ] Measure end-to-end Lustre/local benefit in Job S before inclusion.
   Fractional-MTX and CSV process prototypes remain a separate Job T gate.
 
@@ -81,7 +88,12 @@ The 0.17 audit work continues independently.
 - [x] Worker/CLI and docs checks (598 passed), unit coverage (4,842 passed,
   9 skipped; 96.51%) and cost guards (249 passed), Python 3.12.13.
 - [x] Parallel eligible HDF5 gzip writer implemented on `codex/0.18-gzip`,
-  stacked on the worker foundation, including 10x/loom/dense writer paths.
+  stacked on the worker foundation, including the 10x and loom exporters.
+  The dense importers write through `RowWriter` too, but gain nothing.
+- [ ] Possible follow-up: sub-slab tiling for dense imports. `convert --dense`
+  from loom or HDF5 chunks its matrix a whole slab at a time, so no write
+  covers two chunks and none is compressed on the workers; `recast --layout
+  dense` writes an HDF5 matrix unchunked and uncompressed.
 - [x] Gzip value/filter/cache/failure and command oracles: 119 passed; full
   unit suite: 4,960 passed, 9 skipped; cost guards: 250 passed, plus the new tiny-chunk memory guard.
 - [ ] Run the planned cluster comparisons; the local 32 MiB chunk-write

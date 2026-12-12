@@ -21,6 +21,10 @@ from adata.util import workers
 
 runner = CliRunner()
 
+#: The parse span the docs describe (256 KiB), read before `small_tasks`
+#: shrinks it for the other tests.
+REAL_PARSE_TASK_BYTES = mtx.PARSE_TASK_BYTES
+
 
 @pytest.fixture(autouse=True)
 def small_tasks(monkeypatch):
@@ -271,3 +275,88 @@ def test_parser_memory_does_not_grow_with_the_file(tmp_path, monkeypatch):
         assert count == n
     assert max(peaks) < 1 << 20
     assert peaks[1] < peaks[0] + (256 << 10)
+
+
+_HEAD = "%%MatrixMarket matrix coordinate integer general\n4 3 200000\n"
+
+
+def _lines(**bad):
+    """200,000 good entry lines, with `bad` (body index to text) in place;
+    the file's first entry is line 3."""
+    body = ["1 1 1"] * 200000
+    for index, text in bad.items():
+        body[int(index.lstrip("_"))] = text
+    return _HEAD + "\n".join(body) + "\n"
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("text,message", [
+    # A range error in the first span reported before a field-count error
+    # in the third.
+    (_lines(_3000="5 1 2", _100000="1 1"), "a row index is outside 1..4, the size its header gives."),
+    # Spans of 43,690 six-byte lines: the third starts at line 87,383.
+    (_lines(_100000="1 1 x"), "a line from line 87,383 on is not 3 numbers (integers)."),
+    # Within one span, fields are counted before numbers are read...
+    (_lines(_100="1 1 x", _200="1 1"), "line 203 does not hold 3 fields: it holds 2."),
+    # ...and numbers are read before ranges are checked.
+    (_lines(_100="5 1 1", _200="1 1 x"), "a line from line 3 on is not 3 numbers (integers)."),
+], ids=["range-then-fields", "not-a-number", "fields-first", "numbers-before-ranges"])
+def test_the_first_span_with_a_problem_is_reported_at_any_thread_count(tmp_path, monkeypatch, threads, text, message):
+    """0.17 checked a whole 16 MiB block's field counts before any of its
+    numbers or ranges, so a row out of range near the top of a file was
+    reported as a short line 97,000 lines below it, and a word as "from line
+    3 on". The text is now checked 256 KiB at a time in file order, as the
+    docs say, and the same error is reported at one worker and at four."""
+    assert REAL_PARSE_TASK_BYTES == 256 << 10
+    monkeypatch.setattr(mtx, "PARSE_TASK_BYTES", REAL_PARSE_TASK_BYTES)
+    path = tmp_path / "bad.mtx"
+    path.write_text(text)
+    with workers.configure(threads) as run, pytest.raises(ValueError) as error:
+        list(mtx.iter_entries(mtx.read_header(path)))
+    assert str(error.value) == f"bad.mtx: {message}"
+    assert run.reserved == 0
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize("threads", [1, 4])
+def test_an_unsorted_import_writes_each_bucket_once_per_input_block(tmp_path, monkeypatch, threads):
+    """The parser yielded the entries of each parse span rather than of each
+    input block, and the bucket scatter writes once for every bucket a yield
+    reaches. A genes x cells file sorted by gene, read as cells, took 157
+    scratch writes where one yield per 16 MiB block took 4, at one worker
+    as at four: 64 times the writes, each a 64th of the size, on Lustre."""
+    from adata.core import csr_build
+    from tests.conftest import write_10x_mtx
+
+    monkeypatch.setattr(mtx, "PARSE_TASK_BYTES", 1024)
+    # Buckets of 4,096 entries (MIN_BUCKET_ENTRIES), so several of them.
+    monkeypatch.setattr(mtx, "DEFAULT_CHUNK", 64)
+    counts = np.random.default_rng(0).poisson(0.8, (400, 100))
+    source = write_10x_mtx(
+        tmp_path / "mtx", counts,
+        barcodes=[f"BC{i:06d}-1" for i in range(400)],
+        ids=[f"ENSG{i}" for i in range(100)], names=[f"G{i}" for i in range(100)],
+        order="gene",
+    )
+    writes, buckets = [], []
+    original_write, original_init = csr_build._write_at, csr_build.BucketSorter.__init__
+
+    def write_at(handle, data, offset):
+        writes.append(data.nbytes)
+        return original_write(handle, data, offset)
+
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        buckets.append(self.n_buckets)
+
+    monkeypatch.setattr(csr_build, "_write_at", write_at)
+    monkeypatch.setattr(csr_build.BucketSorter, "__init__", init)
+    output = tmp_path / "out.h5ad"
+    result = runner.invoke(app, ["convert", str(source), "-o", str(output), "--threads", str(threads)])
+    assert result.exit_code == 0, result.output
+    # The whole file is one input block, cut into about 200 parse spans.
+    # Sorted by gene, that block reaches every bucket: one write each.
+    assert len(buckets) == 1 and buckets[0] > 1
+    assert len(writes) == buckets[0]
+    assert sum(writes) == 24 * np.count_nonzero(counts)
+    np.testing.assert_array_equal(ad.read_h5ad(output).X.toarray(), counts)

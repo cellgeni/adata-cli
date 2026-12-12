@@ -761,7 +761,9 @@ as it writes.
 
 ## Worker threads
 
-`--threads N` takes precedence over `ADATA_THREADS`. Without either, the
+`--threads N` takes precedence over `ADATA_THREADS`. Either takes a whole
+number of at least 1 (`4`, `+4` and `04` are all four); an empty value is
+the same as none. Without either, the
 compute worker limit is the smaller of eight and the CPUs available to the
 process. CPU affinity and valid `LSB_DJOB_NUMPROC`/`SLURM_CPUS_PER_TASK`
 allocations cap explicit requests too; a capped request is reported on
@@ -776,20 +778,44 @@ increase memory use up to the allowance; it does not load the input whole.
 This option does not set Zarr's own codec concurrency.
 
 Eligible HDF5 gzip chunks are compressed on the workers and written by the
-calling thread. This applies to streaming numeric/bool output, including
-10x and loom, with gzip alone or shuffle followed by gzip. Other filters,
-text, and partial chunk overwrites use HDF5's ordinary writer. One worker
-keeps that ordinary writer for all datasets. Copying compressed chunks
-without re-encoding them (HDF5's object-copy path) does not need workers.
+calling thread. A chunk is eligible when its dataset holds numbers or
+booleans, is chunked with gzip alone or shuffle followed by gzip, and one
+write covers it whole along with at least one other chunk. The commands
+whose writes can qualify are:
+
+- `subset`, `split` and `concat`: the matrices they write;
+- `recast`: a sparse matrix's `data`, `indices` and `indptr`, for a change
+  of dtype or CSR/CSC layout, and a dense matrix's change of dtype;
+- `convert`: an `.h5ad` written with `--compression gzip`, the 10x HDF5
+  and loom matrices it exports, and the sparse matrix of a 10x HDF5 or
+  loom file it imports;
+- `import sparse`: the matrix it writes.
+
+Dense imports gain nothing: `convert --dense` from a loom or a plain HDF5
+file writes its matrix in chunks of a whole slab, so no write covers two
+of them, and `recast --layout dense` writes an HDF5 matrix unchunked and
+uncompressed. `export dataframe`, `export sparse` and `import dataframe`
+take `--threads` but write nothing through the workers yet. Other filters,
+text, Zarr outputs and partial chunk overwrites use the ordinary writer, as
+does every dataset with one worker. Copying compressed chunks without
+re-encoding them (HDF5's object-copy path) does not need workers.
 
 Matrix Market imports parse bounded pieces of each text block on the
-workers; gzip input still inflates on the caller. The two input passes,
-numeric checks and error order are retained. Exports format pieces of each
-matrix block on workers and, for gzip output, compress each piece into a
-complete gzip member. Members are written in order; decompressed text is
-identical to the one-worker output, including fractional values and large
-integers. Fractional formatting still spends time in Python and is not
-expected to scale like integer formatting. CSV formatting remains serial.
+workers; gzip input still inflates on the caller, and each block's entries
+are gathered back on the caller, so the two input passes and their scratch
+writes are the same at any `--threads`. The entry lines are checked 256 KiB
+of whole lines at a time, in file order (a 16 MiB input block holding a
+longer line is checked whole), and the first piece with a problem is the
+one reported. Within a piece, the fields on each line are counted first,
+then each is read as a number (an integer must fit int64), then the
+coordinates are checked to be whole and within the size line's dimensions;
+its entries are then counted against the size line's. The error reported is
+the same at any `--threads`. Exports format pieces of each matrix block on
+workers and, for gzip output, compress each piece into a complete gzip
+member. Members are written in order; decompressed text is identical to the
+one-worker output, including fractional values and large integers.
+Fractional formatting still spends time in Python and is not expected to
+scale like integer formatting. CSV formatting remains serial.
 
 ## Writing outputs
 

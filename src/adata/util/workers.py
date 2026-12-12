@@ -10,6 +10,7 @@ waiting for a reservation that only that caller can release.
 
 from __future__ import annotations
 
+import operator
 import os
 import threading
 from collections import deque
@@ -26,16 +27,37 @@ _CURRENT: ContextVar[Optional["Run"]] = ContextVar("adata_workers", default=None
 _WORKER = threading.local()
 
 
+THREADS_NAME = "--threads / ADATA_THREADS"
+
+
 def _positive(value: object, name: str) -> int:
+    """A positive integer, from an int or from text as `int()` reads it.
+
+    Text is read as click reads an integer option (`" 4 "`, `"+4"` and
+    `"04"` are 4), so a count means the same from the command line, from
+    ADATA_THREADS and from a library caller. A bool or a float is refused.
+    """
     try:
-        if isinstance(value, bool) or str(value).strip() != str(int(value)):
+        if isinstance(value, bool):
             raise ValueError
-        number = int(value)
+        number = int(value.strip()) if isinstance(value, str) else operator.index(value)
     except (ValueError, TypeError, OverflowError):
         raise ValueError(f"{name} must be a positive integer, not {value!r}.") from None
     if number < 1:
         raise ValueError(f"{name} must be at least 1, not {number}.")
     return number
+
+
+def requested_threads(value: object, name: str = THREADS_NAME) -> Optional[int]:
+    """A requested count, or None when none was given.
+
+    Empty or blank text is no request, as an empty environment variable is
+    to click: `ADATA_THREADS=` in a job script falls back to the default
+    rather than failing every command that offers --threads.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    return _positive(value, name)
 
 
 def available_cpus() -> int:
@@ -56,11 +78,16 @@ def available_cpus() -> int:
     return max(1, int(count))
 
 
-def thread_count(requested: Optional[int] = None) -> int:
-    """CLI, then ADATA_THREADS, then up to eight available CPUs."""
-    value = requested if requested is not None else os.environ.get("ADATA_THREADS")
-    wanted = 8 if value is None else _positive(value, "--threads / ADATA_THREADS")
-    return min(wanted, available_cpus())
+def thread_count(requested: object = None, *, environment: bool = True) -> int:
+    """The request, then ADATA_THREADS, then up to eight available CPUs.
+
+    The CLI passes the value click resolved from --threads or ADATA_THREADS
+    with `environment=False`, so the variable is read by one parser only.
+    """
+    wanted = requested_threads(requested)
+    if wanted is None and environment:
+        wanted = requested_threads(os.environ.get("ADATA_THREADS"))
+    return min(8 if wanted is None else wanted, available_cpus())
 
 
 def _call(function: Callable[[T], R], item: T) -> R:
@@ -108,8 +135,8 @@ class Run:
 
 @contextmanager
 def configure(
-    requested: Optional[int] = None, *, byte_budget: int = WORK_BYTES,
-    report: Optional[Callable[[str], None]] = None,
+    requested: object = None, *, byte_budget: int = WORK_BYTES,
+    report: Optional[Callable[[str], None]] = None, environment: bool = True,
 ) -> Iterator[Run]:
     """Own a command's pool, including shutdown on BaseException.
 
@@ -118,9 +145,11 @@ def configure(
     """
     if getattr(_WORKER, "active", False):
         raise RuntimeError("A worker cannot start another worker pool.")
-    threads = thread_count(requested)
-    value = requested if requested is not None else os.environ.get("ADATA_THREADS")
-    if report is not None and value is not None and int(value) > threads:
+    wanted = requested_threads(requested)
+    if wanted is None and environment:
+        wanted = requested_threads(os.environ.get("ADATA_THREADS"))
+    threads = thread_count(wanted, environment=False)
+    if report is not None and wanted is not None and wanted > threads:
         report(f"Using {threads} worker threads, limited by the CPUs available to this job.")
     run = Run(threads, byte_budget)
     token = _CURRENT.set(run)
