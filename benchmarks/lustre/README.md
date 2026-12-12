@@ -77,6 +77,59 @@ the build, added to the step names) to `PARTS=chunks`.
 
 ## Reading the results
 
+### 0.18 DuckDB merge comparison
+
+`merge_duckdb.py` compares DuckDB key matching with the ordinary
+`import dataframe --merge` implementation. It runs that same command,
+temporarily replacing only its two key sorts and join. Both variants use
+the same two CSV passes, lexical/composite key encoder, value typing,
+duplicate-key rule (including unused table rows), source order, column
+writer and staged transaction. Incoming values never pass through SQL
+type inference. This measures the key-matching choice, not a DuckDB CSV
+reader, text formatter or complete alternative merge writer.
+
+Use an isolated probe environment with `duckdb==1.5.3` and the same Arrow
+and adata dependencies as the reference. No new package extra is selected.
+
+```bash
+python -m benchmarks.lustre.merge_duckdb --memory-mib 128 --spill-mib 8192 -- import dataframe input.h5ad obs metadata.csv --merge -o run-output/merged.h5ad --chunk 4096 --threads 4
+adata import dataframe input.h5ad obs metadata.csv --merge -o reference-output/merged.h5ad --chunk 4096 --threads 4
+python -m pytest tests/test_merge_duckdb.py
+```
+
+SQL keys are binary encodings, preserving `007`, `NA`, empty strings,
+Unicode and field boundaries. Arrow input batches are byte bounded and
+mapping output is fetched in fixed-size batches. Source reads build each
+input batch on the caller; SQL workers never advance an HDF5 reader.
+One transaction per input table includes its database writes in timing.
+The SQL database, spill
+and final row map live under scratch named for the output. The database
+closes before column writing; failures clean it up within the staging
+lock. Run one command per process, since the temporary command hooks are
+not thread-safe. `--threads` controls SQL threads too, respecting the
+CLI's affinity and scheduler cap.
+
+The [DuckDB memory limit](https://duckdb.org/docs/1.5/configuration/pragmas#memory-limit)
+does not cap every native allocation, Python or Arrow. Measure whole-command
+RSS and scratch with Job T's process-tree runner from the text-probe draft
+(#181), including database startup, loading, sorting, spill and teardown.
+Record both memory and spill limits; a refusal under either limit is a
+failed comparison, not grounds for silently increasing it. Use the same
+final baseline, inputs and dependency versions for alternating 1/4/8-thread
+trials on local and Lustre storage. Compare output values, index/column
+order, encodings and layout before accepting timings; HDF5 files need not
+be byte-identical.
+
+The optional tests reuse the existing pandas/anndata merge oracles on all
+three storage backends, and check mapping order, duplicate diagnostics,
+transfer bounds and cleanup after failures. Install DuckDB explicitly to
+run them; the base CI environment skips this benchmark-only module.
+Correctness checks do not establish the Job T performance bar. Fair text
+export/import competitors, cluster trials and the backend decision remain
+open, and trials wait for the final 0.17 baseline.
+
+### Existing probe metrics
+
 - **CPU share** is (user + system time) / wall:
   - near 1, the step is computing;
   - well under 1, it is waiting on storage;

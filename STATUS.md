@@ -32,6 +32,28 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 DuckDB merge comparison
+
+Work is isolated on `codex/0.18-merge-duckdb`, above the left merge. This
+benchmark replaces only key sorting/matching, retaining the command's
+CSV scanner, typing, validation, column writer and staging. No dependency
+or production backend is added.
+
+- [x] Disk-backed binary keys, all-table duplicate checks, source-order
+  restoration, bounded Arrow transfers and named SQL/spill scratch.
+- [x] SQL threads use the command's affinity/scheduler cap; the database
+  closes before output writing. Memory/spill allowances are explicit.
+- [x] With DuckDB 1.5.3, all 100 merge/failure/transfer checks and 616 docs
+  checks passed. A CLI smoke comparison kept values, frame order and layout.
+- [x] A one-million-row mapping check passed at a 64 MiB SQL setting,
+  with 101,056,512 bytes of reported spill. This is a component correctness
+  check, not peak-RSS or end-to-end acceptance evidence.
+- [x] Record a failed low-memory case: 100,000 keys with an 800-byte suffix
+  exhausted 64 MiB during duplicate checking. It published no output and
+  removed all scratch. The allowance was not raised to turn it into a pass.
+- [ ] Job T's paired local/Lustre runs, equivalent text competitors and
+  backend decision. The final 0.17 baseline remains a prerequisite.
+
 ### 0.18 dataframe left merge (#169)
 
 Work is isolated on `codex/0.18-merge`, combining set-index's frame helpers
