@@ -12,11 +12,12 @@
 #
 # PARTS=profile submits only the profiled reruns, PARTS=chunks only
 # Job E (a command by --chunk, on CHUNK_LABELS; WHAT and CHUNKS as in
-# job_chunks.sh), PARTS=ceiling only Job F, and PARTS=write only Job C on
-# Lustre (WRITE_TRIALS and ROUNDS as in job_engines.sh), after AFTER (an LSF
-# dependency expression such as "done(123)") when it is set. RUN reuses
-# an earlier run's job-name prefix. AVOID_HOSTS keeps jobs off those hosts;
-# ON_HOST sends them to one.
+# job_chunks.sh), PARTS=ceiling only Job F, PARTS=write only Job C on
+# Lustre (WRITE_TRIALS and ROUNDS as in job_engines.sh), and PARTS=t only
+# Job T (job_t.sh on Lustre, then on /tmp; COMMITS and the T_* settings
+# pass through), after AFTER (an LSF dependency expression such as
+# "done(123)") when it is set. RUN reuses an earlier run's job-name
+# prefix. AVOID_HOSTS keeps jobs off those hosts; ON_HOST sends them to one.
 set -euo pipefail
 source "$PROBE/scripts/env.sh"
 RUN=${RUN:-$(date +%m%d%H%M)}
@@ -56,6 +57,11 @@ case "${PARTS:-all}" in
     profile) for label in $PROFILE_LABELS; do profile "$label" "${AFTER:-}"; done ;;
     chunks)  for label in ${CHUNK_LABELS:-$INPUTS}; do chunks "$label" "${AFTER:-}"; done ;;
     ceiling) sub "${P}_ceiling" long 32 32000 "" "${AFTER:-}" -- "$PROBE/scripts/job_ceiling.sh" ;;
+    t)       t_mb=30000
+             for label in ${T_INPUTS:-$TEXT_INPUT}; do t_mb=$(( t_mb + $(size_mb "$label") * 4 )); done
+             TIER=lustre sub "${P}_T_lustre" long 10 64000 "" "${AFTER:-}" -- "$PROBE/scripts/job_t.sh"
+             TIER=local sub "${P}_T_local" long 10 64000 "$t_mb" "ended(${P}_T_lustre)" \
+                 -- "$PROBE/scripts/job_t.sh" ;;
     write)   KIND=write TIER=lustre \
                  sub "${P}_write_lustre${WRITE_TAG:+_$WRITE_TAG}" long 32 48000 "" "${AFTER:-}" -- "$PROBE/scripts/job_engines.sh" ;;
 esac
