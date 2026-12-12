@@ -18,6 +18,7 @@ except Exception:  # pragma: no cover - optional dependency
 import numpy as np
 
 from adata.elements import spec
+from adata.storage import deflate
 from adata.util.path import is_zarr_path  # noqa: F401 - re-exported
 
 
@@ -1715,6 +1716,33 @@ def _is_string_src(src: Any) -> bool:
 #: million-row copy spends nearly all of its time waiting. 32 MiB sits
 #: comfortably above a typical 1 MiB Lustre stripe while bounding peak memory.
 TARGET_READ_BYTES = 32 * 1024 * 1024
+SPARSE_READ_BYTES = TARGET_READ_BYTES
+
+
+def entry_read_size(entries: int, *, entry_bytes: int, minimum_bytes: Optional[int] = None) -> int:
+    """A sparse input read's entry count, with a byte-aware filesystem floor.
+
+    `entries` is the command's requested block, never reduced here.
+    `entry_bytes` is what an entry holds at the peak of the reads: every
+    array still held, plus both copies of one being converted
+    (`widened_bytes`). This sizes source reads only: sorting buckets and
+    their workspace retain their own limits, even when reads are made larger.
+    """
+    floor = SPARSE_READ_BYTES if minimum_bytes is None else minimum_bytes
+    return max(1, int(entries), int(floor) // max(1, int(entry_bytes)))
+
+
+def widened_bytes(source: Any, target: Any) -> int:
+    """Bytes an element holds while an array read as `source` becomes `target`.
+
+    Both copies are live until the conversion ends: int32 indices read and
+    widened to int64 hold 12 bytes an entry, not 8, which made a read sized
+    for 8 peak at 1.5 times its floor. One copy when the dtypes match, since
+    `np.asarray(..., dtype=)` and `astype(copy=False)` then make none.
+    """
+    source, target = np.dtype(source), np.dtype(target)
+    return target.itemsize if source == target else source.itemsize + target.itemsize
+
 
 #: Fallback width of a variable-length string element, used only when the
 #: real width cannot be sampled. h5py reports `itemsize` 8 for vlen strings
@@ -1958,7 +1986,9 @@ class RowWriter:
     rows (in those columns) come to more than `budget` -- one the backend
     chose, where `fit_chunks` cut none -- is not held: rows are written as
     they come, as they were before. Call `flush` after the last rows: what
-    is still buffered is written then, and nothing before.
+    is still buffered is written then, and nothing before. A writer that
+    starts part way into a unit (`start`) writes up to the next boundary
+    first, so its later units are the store's own.
     """
 
     def __init__(
@@ -1967,6 +1997,7 @@ class RowWriter:
     ) -> None:
         self.ds = ds
         self.grow = grow
+        self._deflate = deflate.plan_for(ds)
         self.cols = None if cols is None else slice(int(cols[0]), int(cols[1]))
         self.unit = max(1, write_unit_rows(ds))
         shape = tuple(ds.shape)
@@ -1998,11 +2029,17 @@ class RowWriter:
             self._put(values)
             return
         at = 0
-        if self.filled:
-            # Complete the unit already begun.
-            at = self._buffer(values[: self.unit - self.filled])
-            if self.filled == self.unit:
-                self._put(self.buffer)
+        lead = self.written % self.unit
+        if self.filled or lead:
+            # Complete the unit already begun, up to the store's next unit
+            # boundary: a writer started part way into a unit (a later
+            # input of `concat`) writes a short first unit, so that every
+            # later one is whole. Counted from its start instead, none
+            # was, and every write fell back to rewriting parts of two.
+            room = self.unit - lead
+            at = self._buffer(values[: room - self.filled])
+            if self.filled == room:
+                self._put(self.buffer[: room])
                 self.filled = 0
         whole = (values.shape[0] - at) // self.unit * self.unit
         if whole:
@@ -2036,6 +2073,10 @@ class RowWriter:
         end = self.written + values.shape[0]
         if self.grow and self.ds.shape[0] < end:
             self.ds.resize((end,) + tuple(self.ds.shape[1:]))
+        origin = (self.written,) + ((self.cols.start if self.cols is not None else 0,) if values.ndim == 2 else ())
+        if self._deflate is not None and self._deflate.write(self.ds, origin, values):
+            self.written = end
+            return
         if values.ndim == 1:
             self.ds[self.written:end] = values
         elif self.cols is not None:

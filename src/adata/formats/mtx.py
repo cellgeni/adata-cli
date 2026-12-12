@@ -22,6 +22,7 @@ as an output row, and can split the features among several outputs.
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -40,12 +41,15 @@ from adata.formats.textio import (
     MAX_LINE_BYTES,
     TEXT_BLOCK_BYTES,
     LineTooLong,
+    GzipMembers,
     format_rows,
+    gzip_member,
     is_gzip,
     iter_line_blocks,
     line_too_long,
     open_binary,
 )
+from adata.util import workers
 
 BANNER = "%%MatrixMarket"
 FIELDS = ("integer", "real", "pattern")
@@ -67,6 +71,13 @@ METADATA_BYTES = 1 << 16
 
 #: Entries read from a stored matrix per block, when writing one out.
 EXPORT_BLOCK_ENTRIES = 1 << 20
+
+# A command's shared worker allowance pays for text, temporary numpy
+# arrays, Python tokens on the overflow path, and completed results.
+PARSE_TASK_BYTES = 1 << 18
+PARSE_EXPANSION = 32
+FORMAT_TASK_ENTRIES = 1 << 13
+FORMAT_ENTRY_BYTES = 1024
 
 
 
@@ -287,6 +298,53 @@ def _parse(block: bytes, header: MtxHeader, first_line: int) -> np.ndarray:
     return flat.reshape(lines, header.columns)
 
 
+def _parse_entries(item) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    block, header, line = item
+    table = _parse(block, header, line)
+    n = table.shape[0]
+    if header.field == "real":
+        coords = table[:, :2]
+        if not np.array_equal(coords, np.trunc(coords)):
+            raise ValueError(f"{header.path.name}: a row or column index is not a whole number.")
+        rows = coords[:, 0].astype(np.int64) - 1
+        cols = coords[:, 1].astype(np.int64) - 1
+        values = table[:, 2]
+    else:
+        rows = table[:, 0] - 1
+        cols = table[:, 1] - 1
+        values = table[:, 2] if header.columns == 3 else np.ones(n, dtype=np.int64)
+    if n:
+        for axis, index, limit in (("row", rows, header.n_rows), ("column", cols, header.n_cols)):
+            if index.min() < 0 or index.max() >= limit:
+                raise ValueError(f"{header.path.name}: a {axis} index is outside 1..{limit:,}, the size its header gives.")
+    return rows, cols, values
+
+
+def _parse_spans(block: bytes) -> list:
+    """Split one bounded input block; unusually long lines run alone.
+
+    Plan offsets before submitting: a long line must not enter a queue
+    reserved for short tasks. It retains B9's original line limit.
+    """
+    spans, start = [], 0
+    while start < len(block):
+        end = min(start + PARSE_TASK_BYTES, len(block))
+        if end < len(block):
+            cut = block.rfind(b"\n", start, end)
+            if cut < 0:
+                return [(0, len(block))]
+            end = cut + 1
+        spans.append((start, end))
+        start = end
+    return spans
+
+
+def _parse_tasks(block: bytes, header: MtxHeader, line: int, spans: list) -> Iterator[tuple]:
+    for start, end in spans:
+        yield block[start:end], header, line
+        line += block.count(b"\n", start, end)
+
+
 def iter_entries(
     header: MtxHeader, *, block_bytes: int = TEXT_BLOCK_BYTES
 ) -> Iterator[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
@@ -295,8 +353,15 @@ def iter_entries(
     Values are int64 for `integer` and `pattern` (all ones) files and float64
     for `real` ones. Coordinates are checked against the size line, and the
     number of entries against the count it gives.
+
+    One triple per input block, at any thread count. The block is parsed in
+    spans (`_parse_spans`), on workers when there are any, and the spans'
+    entries are gathered back here in file order. Yielded span by span, a
+    file not grouped by output row took one bucket write per span instead of
+    one per block: 157 scratch writes where 4 had done (`BucketSorter.add`).
     """
     seen = 0
+    value_dtype = np.float64 if header.field == "real" else np.int64
     with open_binary(header.path) as fh:
         line = _skip_header(fh, header.path)[4] + 1
         blocks = iter_line_blocks(fh, block_bytes, MAX_LINE_BYTES)
@@ -307,35 +372,41 @@ def iter_entries(
                 raise line_too_long(header.path, line, MAX_LINE_BYTES) from None
             if block is None:
                 break
-            table = _parse(block, header, line)
-            n = table.shape[0]
-            line += block.count(b"\n")
-            if n == 0:
-                continue
-            if header.field == "real":
-                coords = table[:, :2]
-                if not np.array_equal(coords, np.trunc(coords)):
-                    raise ValueError(
-                        f"{header.path.name}: a row or column index is not a "
-                        "whole number."
-                    )
-                rows = coords[:, 0].astype(np.int64) - 1
-                cols = coords[:, 1].astype(np.int64) - 1
-                values = table[:, 2]
-            else:
-                rows = table[:, 0] - 1
-                cols = table[:, 1] - 1
-                values = table[:, 2] if header.columns == 3 else np.ones(n, dtype=np.int64)
-            for axis, index, limit in (("row", rows, header.n_rows), ("column", cols, header.n_cols)):
-                if index.min() < 0 or index.max() >= limit:
-                    raise ValueError(
-                        f"{header.path.name}: a {axis} index is outside 1..{limit:,}, "
-                        "the size its header gives."
-                    )
-            seen += n
+            newlines = block.count(b"\n")
+            spans = _parse_spans(block)
+            task_bytes = max((end - start for start, end in spans), default=0) * PARSE_EXPANSION + (1 << 16)
+            tasks = _parse_tasks(block, header, line, spans)
+            # Room for the block's entries; each span's arrays are let go
+            # once copied in. Every bound holds: an entry is a line of two
+            # fields and a space at least, so four bytes with its newline
+            # (three for a last line without one), and no more may arrive
+            # than the size line has left.
+            room = max(0, min(newlines + 1, (len(block) + 1) // 4, header.nnz - seen))
+            gathered = (
+                np.empty(room, dtype=np.int64),
+                np.empty(room, dtype=np.int64),
+                np.empty(room, dtype=value_dtype),
+            )
+            filled = 0
+            # Drain this input block before reading another. That keeps
+            # gzip inflation on the caller and preserves error order even
+            # if a later read fails while an earlier parse is still busy.
+            with closing(workers.ordered_map(_parse_entries, tasks, task_bytes=task_bytes)) as parsed:
+                for part in parsed:
+                    n = part[0].size
+                    seen += n
+                    if seen > header.nnz:
+                        break
+                    for into, piece in zip(gathered, part):
+                        into[filled:filled + n] = piece
+                    filled += n
+                    del part, piece
+            line += newlines
             if seen > header.nnz:
                 break
-            yield rows, cols, values
+            if filled:
+                yield tuple(array[:filled] for array in gathered)
+            del gathered
     if seen != header.nnz:
         raise ValueError(
             f"{header.path.name} has {'more than ' if seen > header.nnz else ''}"
@@ -606,6 +677,24 @@ def count_entries(matrix: Matrix, *, chunk_rows: int = 1024) -> int:
     return total
 
 
+def _format_entries(item) -> Tuple[int, bytes]:
+    rows, cols, values, pattern, integer_floats, level = item
+    text = format_rows([rows + 1, cols + 1], None if pattern else values,
+                       integer_floats=integer_floats)
+    return rows.size, text if level is None else gzip_member(text, level)
+
+
+def _integer_floats(values: np.ndarray) -> bool:
+    if values.dtype.kind != "f":
+        return True
+    for lo in range(0, values.size, FORMAT_TASK_ENTRIES):
+        part = values[lo:lo + FORMAT_TASK_ENTRIES]
+        if not (np.isfinite(part).all() and (np.abs(part) < 2**53).all()
+                and np.array_equal(part, np.trunc(part))):
+            return False
+    return True
+
+
 def write_entries(
     fh: BinaryIO,
     entries: Iterator[Tuple[np.ndarray, np.ndarray, np.ndarray]],
@@ -621,6 +710,24 @@ def write_entries(
             if room <= 0:
                 break
             rows, cols, values = rows[:room], cols[:room], values[:room]
-        fh.write(format_rows([rows + 1, cols + 1], None if pattern else values))
-        written += rows.size
+        if workers.count() == 1:
+            fh.write(format_rows([rows + 1, cols + 1], None if pattern else values))
+            written += rows.size
+            continue
+        # Choose the original block's formatting before splitting it. A
+        # fractional block can contain whole floats printed in scientific
+        # notation; a task containing only those must not switch to ints.
+        whole = pattern or _integer_floats(values)
+        level = fh.level if isinstance(fh, GzipMembers) else None
+        tasks = ((rows[lo:lo + FORMAT_TASK_ENTRIES], cols[lo:lo + FORMAT_TASK_ENTRIES],
+                  values[lo:lo + FORMAT_TASK_ENTRIES], pattern, whole, level)
+                 for lo in range(0, rows.size, FORMAT_TASK_ENTRIES))
+        with closing(workers.ordered_map(_format_entries, tasks,
+                                        task_bytes=FORMAT_TASK_ENTRIES * FORMAT_ENTRY_BYTES + (1 << 16))) as formatted:
+            for n, payload in formatted:
+                if level is None:
+                    fh.write(payload)
+                else:
+                    fh.write_member(payload)
+                written += n
     return written

@@ -49,7 +49,7 @@ no extension.
 | A Parse Biosciences split-pipe run | `adata convert run -o out.h5ad` | [Parse](../reference/formats/parse.md) |
 | A velocyto, loompy or SCope (pySCENIC) loom | `adata convert in.loom -o out.h5ad` | [loom](../reference/formats/loom.md) |
 | A count table from GEO, R or pandas | `adata convert in.csv.gz -o out.h5ad` | [Text tables](../reference/formats/text.md) |
-| A matrix in a plain HDF5 file | `adata convert in.hdf5 -o out.h5ad --key path` | [HDF5 matrices](../reference/formats/hdf5.md) |
+| A matrix in a plain HDF5 file | `adata convert in.hdf5 -o out.h5ad --dataset-key path` | [HDF5 matrices](../reference/formats/hdf5.md) |
 | A pycisTopic `cistopic_obj.pkl` | `adata convert in.pkl -o out.h5ad` | [pycisTopic](../reference/formats/cistopic.md) |
 | A muon or SCENIC+ `.h5mu` | `adata convert in.h5mu -o out.h5ad` | [MuData](../reference/formats/mudata.md) |
 

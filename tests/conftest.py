@@ -1864,3 +1864,13 @@ def write_visium_hd_outs(
         )
     segmented = write_segmented_outputs(outs, seed=seed) if cells else None
     return VisiumHDTruth(outs=outs, bins=bins, cells=segmented)
+
+
+@pytest.fixture(params=[1, 4], ids=["one-worker", "four-workers"])
+def mtx_workers(request, monkeypatch):
+    from adata.util import workers
+
+    monkeypatch.setenv("ADATA_THREADS", str(request.param))
+    monkeypatch.setattr(workers, "available_cpus", lambda: 8)
+    with workers.configure(request.param):
+        yield

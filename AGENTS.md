@@ -108,6 +108,10 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
   - choosing the output Zarr version;
   - staging outputs.
 - **`core/`**: the streaming algorithms:
+  - `frame.py` and `set_index.py` change dataframe indexes within a staged
+    store. An axis rename also updates its aligned dataframe indexes;
+    `keys.py` checks duplicates and makes names unique through bounded disk
+    sorting, never a set of the whole index;
   - `subset.py` holds a fan-out writer shared by `subset` and `split`, which
     reads each matrix once for every output;
   - `concat.py` concatenates on disk;
@@ -118,6 +122,18 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     that reads entries out of order;
   - `scatter.py` writes rows read in one order (a table beside a matrix) in
     another, through the same kind of scratch buckets;
+  - `keys.py` sorts keys and row mappings on disk; `merge.py` spools typed
+    column blocks and writes them in source row order with typed join gaps.
+    Idle column spools keep their scratch files but hold no open files or
+    buffers. A merge sorts its mapping once for every column
+    (`join_order`) and runs each column's `check` before it opens the
+    output. `join.py` plans dataframe left merges and reads lexical source
+    keys; `formats/merge.py` spools table keys during the common CSV
+    scanner's first pass, then feeds typed column spools in its second.
+    `commands/merge.py` owns the staging lock, scratch space checks and
+    copy. Text gaps make a categorical with code -1 (anndata 0.8 on reads
+    it), and a merged categorical drops categories only unused table rows
+    have. Inner joins wait for B11's subset writer;
   - `query.py` and `select.py` hold the expression language behind
     `--obs-query`.
 - **`elements/`**: the AnnData on-disk spec.
@@ -145,7 +161,14 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     every 10x-style format shares (var names, feature-type splits, var to
     id/name/type on export) is in `features.py`; reuse it;
   - add Cell Ranger-style h5py fixtures in `tests/conftest.py`;
-  - add a scanpy comparison in `tests/test_external_readers.py`.
+  - add a scanpy comparison in `tests/test_external_readers.py`;
+  - declare `obs_schemas(plan)` on an importer writing AnnData: one schema
+    per output, the obs columns it will write. `--key`, `--index-unique`,
+    `--label` and `--keep-obs-names` (`conversion/sample.py`) check their
+    columns against it before any output exists, then `core/frame.py`
+    changes obs, and the indexes of obsm's dataframes, inside the staged
+    write, never visiting a matrix. An index keeps its encoding, chunks and
+    codecs (`--compression` applies), and is written a unit at a time.
 
   Content sniffing runs before extensions, because extensions lie (`.h5`).
   A format with no extension, such as an MTX folder (`10x-mtx`), is chosen as
@@ -280,6 +303,36 @@ These are easy to break without any test noticing straight away:
   A converter creates an array it fills a block at a time with
   `formats/table.create_rows` (zarr's own chunks, cut to what `RowWriter`
   holds), and gives it text in the array's own dtype (`as_stored`).
+- **Keep an inner merge inside one staged transaction.** `core/subset`
+  exposes `plan_subset` and `write_subset` for already-open roots. Inner
+  joins supply `core/inner.FrameSubset` to stream frame values and keep
+  selected positions in named scratch; never call the staged subset command
+  inside another writer or gather a selected dataframe column whole.
+  `check_frames` measures every frame's widest text value before the output
+  exists, refusing one over `TEXT_BYTES`; text blocks are cut to that width.
+
+- **CPU work goes through `util/workers`.** Configure one run per command
+  (`@_with_workers` with `_threads_option()`, never in an option callback);
+  workers never read or write HDF5. `ordered_map` requires a conservative
+  `task_bytes` bound for input, workspace and result. Reservations share one
+  command budget and remain held while results wait or are being consumed.
+  Close the iterator on early exit, and do not retain yielded blocks.
+  Matrix Market parsing drains each bounded input block before reading
+  another, so read errors cannot overtake earlier parse errors, and gathers
+  the block's spans back into one triple on the caller: the bucket scatter
+  writes once per bucket a triple reaches, at any thread count. Formatters
+  preserve the containing block's float format when splitting tasks. A
+  gzip text worker returns a complete member; only the caller writes it.
+
+- **Keep sparse read size separate from sorting workspace.**
+  `storage.entry_read_size` gives source reads a 32 MiB floor. Its
+  `entry_bytes` is an entry's peak across the reads: every array still
+  held, plus both copies of one being converted (`storage.widened_bytes`:
+  int32 indices widened to int64 hold 12 bytes, not 8). Do not pass that
+  larger size to transpose/CSC scatters, sorts, bucket planning, bucket
+  reads or the cast check's casts and masks, which work a `--chunk` at a
+  time. CSR concat keeps whole rows for canonical sorting and separately
+  bounds empty-row counts.
 
 ## Tests
 
@@ -391,3 +444,9 @@ an item to Released when its tag is out.
   privately (`SECURITY.md`).
 - `docs/reference/benchmarks.md` is generated. To change its wording, edit
   `benchmarks/page_template.md`.
+
+Raw HDF5 compression is confined to `storage/deflate.py`. Streaming writes
+use `RowWriter`, or `deflate.put_block` for an aligned rectangular block.
+Only complete eligible chunks use raw writes; preserve the h5py fallback
+for partial writes and unsupported filters or datatypes. Keep raw writes
+visible to `tests/perf_counters.py` through `deflate.write_chunk`.

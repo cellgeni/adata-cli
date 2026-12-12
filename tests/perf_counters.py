@@ -57,6 +57,10 @@ These reach the file without passing through any hook below:
 
 ``zarr.Array.oindex[...]`` is counted: `core/subset.py` uses it.
 
+Raw HDF5 gzip writes are counted through `storage.deflate.write_chunk`,
+the sole call site for `write_direct_chunk`. Each call owns one physical
+chunk, so the counter charges its uncompressed size once.
+
 None of the others are used in `src/adata/` today. If you add one, the
 counters will silently report less work than actually happened -- which is why every guard also
 asserts a *lower* bound, and why `test_performance.py` keeps a canary test with
@@ -66,6 +70,7 @@ a known absolute count.
 from __future__ import annotations
 
 import itertools
+import math
 import sys
 import tracemalloc
 from contextlib import contextmanager
@@ -406,12 +411,14 @@ def count_io() -> Iterator[IOCounts]:
     """
     import h5py
     import zarr
+    from adata.storage import deflate
     from zarr.core.indexing import OIndex
     from zarr.storage import LocalStore
 
     counts = IOCounts()
     cache = _ChunkCache()
 
+    raw_write = deflate.write_chunk
     h5_get = h5py.Dataset.__getitem__
     h5_set = h5py.Dataset.__setitem__
     h5_create = h5py.Group.create_dataset
@@ -520,7 +527,23 @@ def count_io() -> Iterator[IOCounts]:
         counts.store_delete += 1
         return await store_delete(self, *args, **kwargs)
 
+    def raw_write_wrapper(ds: Any, offset: tuple, payload: bytes) -> None:
+        valid = math.prod(min(c, n - a) for c, n, a in zip(ds.chunks, ds.shape, offset))
+        given = valid * ds.dtype.itemsize
+        encoded = math.prod(ds.chunks) * ds.dtype.itemsize
+        counts.h5_write_calls += 1
+        counts.h5_written_elements += valid
+        counts.written_bytes += given
+        counts.largest_write = max(counts.largest_write, given)
+        counts.encoded_bytes += encoded
+        counts.written_by_name[ds.name] = counts.written_by_name.get(ds.name, 0) + given
+        counts.encoded_by_name[ds.name] = counts.encoded_by_name.get(ds.name, 0) + encoded
+        held = cache.held.get((str(ds.file.filename), ds.name), {})
+        held.pop(tuple(a // c for a, c in zip(offset, ds.chunks)), None)
+        return raw_write(ds, offset, payload)
+
     patched = [
+        (deflate, "write_chunk", raw_write, raw_write_wrapper),
         (h5py.Dataset, "__getitem__", h5_get, h5_wrapper),
         (h5py.Dataset, "__setitem__", h5_set, h5_set_wrapper),
         (h5py.Group, "create_dataset", h5_create, h5_create_wrapper),

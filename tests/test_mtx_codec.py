@@ -43,6 +43,7 @@ ad = pytest.importorskip("anndata")
 
 console = Console(stderr=True, quiet=True)
 runner = CliRunner()
+pytestmark = pytest.mark.usefixtures("mtx_workers")
 _ANSI = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
 

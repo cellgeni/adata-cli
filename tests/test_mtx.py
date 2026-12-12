@@ -25,6 +25,7 @@ sparse = pytest.importorskip("scipy.sparse")
 mmread = pytest.importorskip("scipy.io").mmread
 
 runner = CliRunner()
+pytestmark = pytest.mark.usefixtures("mtx_workers")
 _ANSI = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
 N_CELLS = 30

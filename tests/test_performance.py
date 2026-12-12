@@ -544,10 +544,11 @@ def test_concat_unions_categories_without_quadratic_comparisons(
 # across interpreters and platforms without a hand-tuned byte budget.
 
 
-def _obs_column_cost(tmp_path, kind: str, n_obs: int) -> tuple:
-    files = _inputs(tmp_path, f"k{kind}{n_obs}", n_obs=n_obs, n_var=2, obs_kind=kind)
+def _obs_column_cost(tmp_path, kind: str, n_obs: int, run: int = 0) -> tuple:
+    tag = f"{kind}{n_obs}r{run}"
+    files = _inputs(tmp_path, f"k{tag}", n_obs=n_obs, n_var=2, obs_kind=kind)
     with count_lines(SOURCE_PREFIX) as lines, count_allocations() as peak:
-        concat_on_disk(files, tmp_path / f"ok{kind}{n_obs}.h5ad", QUIET)
+        concat_on_disk(files, tmp_path / f"ok{tag}.h5ad", QUIET)
     return lines[0], peak[0]
 
 
@@ -596,11 +597,24 @@ def test_obs_column_allocation_grows_linearly(tmp_path, kind):
     allocation is O(n_obs) and not O(chunk). The streaming guarantee that the
     README makes holds for X, not for obs annotation. `benchmarks/` reports
     the real curve; this only stops it getting worse than linear.
+
+    Each size is measured twice and the smaller peak kept, as the memory
+    grid is. The column costs about 250 bytes a row, so the increments
+    compared are a few hundred kilobytes, while the interpreter's one-off
+    costs are megabytes: the first concat in a process imports and caches
+    (8.5 MB when this test runs alone), and CPython's rebuild of its table
+    of interned strings (3,844,800 bytes at 2**18 slots) lands in whichever
+    block is running when the table passes its size, which depends on every
+    test before (`count_allocations`). Alone, the first numeric size carried
+    the imports and the increments went negative. On #185's py3.12 job,
+    which only added tests that run earlier, the 4096-row peak was 3,843,394
+    bytes above its usual value, a ratio of 23.8 against 6.0. A one-off
+    lands in only one of the two runs; a real super-linear cost shows in
+    both.
     """
 
     def measure(n: int) -> int:
-        _, peak = _obs_column_cost(tmp_path, kind, n)
-        return peak
+        return min(_obs_column_cost(tmp_path, kind, n, run)[1] for run in (0, 1))
 
     assert_grows_linearly(
         measure,
@@ -821,6 +835,7 @@ def test_csr_concat_keeps_row_pointers_in_numpy_arrays(tmp_path, monkeypatch):
     objects, 36 to 40 bytes a row against numpy's 8, before being written:
     about 400 MB for 10M cells, beside the obs names. What the matrix step
     holds per row is its int64 pointers and one input's, and no more."""
+    _no_sparse_floor(monkeypatch)
     peaks = _matrix_step_allocation(monkeypatch)
 
     def measure(n: int) -> int:
@@ -2328,13 +2343,15 @@ def test_recast_layout_reads_grow_linearly(tmp_path, layout):
 
 
 @pytest.mark.slow
-def test_the_streaming_transpose_does_not_hold_the_matrix(tmp_path):
+def test_the_streaming_transpose_does_not_hold_the_matrix(tmp_path, monkeypatch):
     """Peak allocation must not track nnz. This is the whole point of it.
 
     Measured against the in-memory path in the same run, which does hold the
     matrix and therefore does grow -- so the comparison shows the difference
     is real rather than an artefact of how the fixture is built.
     """
+
+    _no_sparse_floor(monkeypatch)
 
     def peak(n: int, in_memory: bool) -> int:
         source = _sparse_store(tmp_path / f"tp{in_memory}{n}.h5ad", n, n_var=64)
@@ -2477,11 +2494,14 @@ GRID_COMMANDS = {
 }
 
 def _no_sparse_floor(monkeypatch) -> None:
-    """Take away the floor under a sparse block (`SPARSE_BLOCK_BYTES`), for a
-    guard of what --chunk sets on a matrix smaller than the floor."""
+    """Take away sparse read floors for a guard of what --chunk sets on a
+    matrix smaller than the floor. test_sparse_read_size.py checks the floor
+    separately, including its byte bound and independence from bucket size."""
     import adata.core.subset as subset
+    import adata.storage as storage
 
     monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", 1)
+    monkeypatch.setattr(storage, "SPARSE_READ_BYTES", 1)
 
 
 #: Known gaps, each owned by another batch, and whether the fix must flip it.
@@ -2604,13 +2624,14 @@ def test_a_dense_cast_check_reads_a_block_of_rows_not_the_matrix(tmp_path, fmt):
 # the dense-cast and skewed guards' to check. On Zarr this took 38 s of CI.
 @pytest.mark.parametrize("fmt", ["h5ad"])
 @pytest.mark.parametrize("layout,source", [("dense", "csc"), ("csc", "dense")])
-def test_csc_densify_and_sparsify_read_blocks_set_by_the_chunk(tmp_path, fmt, layout, source):
+def test_csc_densify_and_sparsify_read_blocks_set_by_the_chunk(tmp_path, monkeypatch, fmt, layout, source):
     """F030: densifying a CSC matrix allocated n_rows x --chunk per block,
     and sparsifying to CSC read --chunk columns of every row, so memory
     followed n_obs: 8 GB a block at 2M cells and the default --chunk. Both go
     through a CSR in scratch now, in --chunk rows and chunk-sized reads."""
     from tests.perf_fixtures import matrix_store
 
+    _no_sparse_floor(monkeypatch)
     rows = 256  # --chunk
     entries = 4096  # below nnz at either size, so the blocks are full at both
 
@@ -2647,7 +2668,7 @@ def test_csc_densify_and_sparsify_read_blocks_set_by_the_chunk(tmp_path, fmt, la
 @pytest.mark.parametrize(
     "fmt,source", [("h5ad", "csc"), ("zarr3", "csc"), ("h5ad", "csr")]
 )
-def test_a_transpose_reads_about_a_chunk_on_a_skewed_matrix(tmp_path, fmt, source):
+def test_a_transpose_reads_about_a_chunk_on_a_skewed_matrix(tmp_path, monkeypatch, fmt, source):
     """F077: pass 2 of the streaming transpose stepped by the average nnz per
     major. Eight adjacent genes in every cell made one step many times the
     chunk -- 7.7x at 200k cells, growing with them. It steps by entries
@@ -2655,6 +2676,7 @@ def test_a_transpose_reads_about_a_chunk_on_a_skewed_matrix(tmp_path, fmt, sourc
     from adata.core.csr_build import MIN_BUCKET_ENTRIES
     from tests.perf_fixtures import matrix_store, skewed_matrix
 
+    _no_sparse_floor(monkeypatch)
     chunk = 4096
     # A read of the source holds a chunk of entries; a bucket of several
     # majors, read whole, up to one bucket plus one major that fits in one.

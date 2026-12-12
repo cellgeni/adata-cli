@@ -35,6 +35,7 @@ import h5py
 import numpy as np
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.dense import sparse_dtype
 from adata.conversion.features import (
@@ -51,6 +52,7 @@ from adata.conversion.features import (
     write_obs_index,
     write_var,
 )
+from adata.storage import RowWriter
 from adata.core.recast import describe, sparsify, transpose_sparse_streaming
 from adata.core.subset import fan_out_sparse_matrix
 from adata.elements import spec
@@ -524,6 +526,10 @@ class TenxImport(Converter):
             },
         )
 
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        columns = ["filtered_barcodes"] if plan.detail["filtered_barcodes"] else []
+        return [FrameSchema(columns=columns) for _ in plan.outputs]
+
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console
     ) -> None:
@@ -797,8 +803,10 @@ def _copy_cast(src: Any, parent: h5py.Group, name: str, dtype: np.dtype, step: i
     """`src` as `dtype`, a block at a time."""
     n = src.shape[0]
     dataset = _create(parent, name, n, dtype)
+    writer = RowWriter(dataset)
     for lo in range(0, n, step):
-        dataset[lo : lo + step] = np.asarray(src[lo : lo + step]).astype(dtype)
+        writer.write(np.asarray(src[lo : lo + step]).astype(dtype))
+    writer.flush()
 
 
 def _ascii_warning(n: int, what: str, example: str) -> str:

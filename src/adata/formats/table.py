@@ -285,6 +285,9 @@ def scan_table(
     select: Optional[Tuple[str, str]] = None,
     names: Optional[Sequence[str]] = None,
     on_index: Optional[Callable[[List[str]], None]] = None,
+    on_rows: Optional[Callable[[List[str], List[List[str]]], None]] = None,
+    exclude: Sequence[str] = (),
+    on_header: Optional[Callable[[List[str]], Tuple[str, Sequence[str]]]] = None,
     distinct: bool = True,
     block_bytes: int = TABLE_BLOCK_BYTES,
 ) -> TableScan:
@@ -299,6 +302,12 @@ def scan_table(
     no column's distinct values, which only categories need, for a table
     whose columns must all be numbers: they are up to `CATEGORY_CAP`
     strings a column, some 60 MB for a PCA's ten.
+    `on_rows` receives the header and each validated block's original text,
+    for composite keys without numeric or missing-token inference. `exclude`
+    omits additional key columns from value typing, but not from that callback.
+    `on_header`, given the header, returns the index and the columns to
+    exclude in place of `index` and `exclude`, for a caller that resolves
+    names against the header itself.
     """
     path = Path(path)
     header: Optional[List[str]] = None
@@ -322,11 +331,13 @@ def scan_table(
             if len(set(header)) != len(header):
                 repeated = sorted({h for h in header if header.count(h) > 1})
                 raise ValueError(f"{path.name} repeats the column {', '.join(map(repr, repeated))}.")
+            if on_header is not None:
+                index, exclude = on_header(list(header))
             index = header[0] if index is None else index
             if index not in header:
                 raise ValueError(f"{path.name} has no {index!r} column; it has: {', '.join(header)}.")
             at = header.index(index)
-            positions = [i for i, name in enumerate(header) if name != index]
+            positions = [i for i, name in enumerate(header) if name != index and name not in exclude]
             columns = [Column(header[i], seen=set() if distinct else None) for i in positions]
             if select is not None:
                 if select[0] not in header:
@@ -342,6 +353,8 @@ def scan_table(
         index_chars += sum(map(len, by_field[at]))
         if on_index is not None:
             on_index(list(by_field[at]))
+        if on_rows is not None:
+            on_rows(header, rows)
         if pick >= 0:
             hits = np.flatnonzero(np.asarray(by_field[pick], dtype=object) == select[1])
             selected.append(hits + n_rows)
@@ -350,8 +363,10 @@ def scan_table(
         raise ValueError(f"{path.name} is empty: it has no header line.")
     if not columns:
         # A file of no rows: its header (or the names given) still stands.
+        if on_header is not None:
+            index, exclude = on_header(list(header))
         index = header[0] if index is None else index
-        columns = [Column(name, seen=set() if distinct else None) for name in header if name != index]
+        columns = [Column(name, seen=set() if distinct else None) for name in header if name != index and name not in exclude]
     return TableScan(
         path=path,
         delimiter=delimiter,

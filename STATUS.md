@@ -33,6 +33,80 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### 0.18 (integration branch `codex/0.18`)
+
+The plan of record is `plans/0.18-release.md`. The ten feature PRs are merged
+into `codex/0.18` in dependency order, on the 0.17.13 baseline (`0d8c736`):
+#173, #175, #176, #177, #178, #174, #179, #184, #180 and #185 (`06078e7`).
+Each had an independent review against pandas/anndata oracles and the AGENTS
+rules. Its fixes landed on the lowest branch that owned the code and were
+merged upward, with CI green on every head. The merged tree passed 6,269 unit
+tests and all 342 cost guards locally. Nothing is released and there is no
+version bump.
+
+- [x] Worker foundation (#173): `--threads` / `ADATA_THREADS`, command-scoped
+  workers with affinity and scheduler caps. Review fixes: a run no longer leaks
+  after a failed parse; blank `ADATA_THREADS` means unset, with one parser.
+- [x] Parallel HDF5 gzip (#174): complete eligible chunks are compressed on
+  workers and written on the caller, byte for byte as HDF5 does. Review fixes:
+  chunk offsets are planned lazily; `RowWriter` realigns after a mid-chunk
+  start (concat's later inputs). `commands.md` lists the commands that can
+  benefit. Dense imports write one chunk per slab and gain nothing.
+- [x] Matrix Market workers (#179): ordered multi-member gzip and span
+  parsing. Review fixes: one triple per input block again (a by-gene import
+  had made 40–64× more scratch writes). Errors are reported per 256 KiB span,
+  the same at any `--threads`, and this is documented.
+- [x] Sparse read sizing (#184): source reads coalesce toward 32 MiB, with
+  sort and bucket batches unchanged. Review fixes: widened copies count
+  against the budget, and the cast check holds its read, not its casts
+  (8.75× → 1.02× the floor).
+- [x] Sample identity (#168, #176): `convert --key`, `--index-unique`,
+  `--label`, `--keep-obs-names` and `--dataset-key`. Legacy HDF5 `--key
+  DATASET` warns until 1.0.0. Review fixes: Zarr index renames encode each
+  unit once (25 s → 2.1 s at 1.6M cells); a categorical index stays
+  categorical (linear decode); ASCII indexes are rebuilt; layout and
+  `--compression` are kept.
+- [x] Bounded keys (#175) and set-index (#177). Review fixes: unbuffered key
+  probes (Lustre); a Zarr case alias between an aligned frame's index and the
+  new column is refused (it had dropped the index and exited 0); shards are
+  encoded once; float names match anndata's setter; plan first, then a
+  free-space check sized to the work.
+- [x] Dataframe merge (#169): column writer (#178), left (#180) and inner
+  (#185) joins. Review fixes:
+  - text gaps are a categorical with code -1, which anndata 0.8–0.10 read;
+  - long values keep the template's chunks;
+  - the join is sorted once for all columns (200k rows × 16 columns:
+    93 s → 18 s), and the space estimate is 1.5–1.7× use (was ~13×);
+  - categories only unused table rows had are dropped;
+  - text blocks are cut by width;
+  - refusals come before the output exists, and `subset`'s behaviour is
+    unchanged.
+- [x] The agreed CLI checked end to end on a trial build of all ten:
+  sample conversion → concat → left and inner joins against anndata/pandas.
+  Recheck on the final candidate.
+- [x] Job R (736301) done: the direct reader is deferred from 0.18. Its
+  Lustre O_DIRECT default matched h5py on raw reads of anndata-written stores,
+  so `subset` gained nothing and `subset_var` used 2.8× the memory. Reads are
+  about a quarter of `subset`'s time, so even instant reads can't reach 1.5×.
+  Details: `plans/0.18-storage-review.md`.
+- [x] Job T competitors written (#181): DuckDB CSV and fractional-MTX
+  exporters, byte-identical to adata, plus `job_t.sh`. #182's DuckDB join is
+  updated for the reviewed merge. Both stay open as benchmark-only probes.
+- [x] Job S script written (`codex/0.18-job-s`, not yet pushed): 0.17.13
+  against the candidate at 1/4/8 workers, Lustre and `/tmp`, three rounds,
+  outputs checked against the baseline.
+- [ ] Full CI on the combined candidate, then Jobs S and T on the farm. Keep
+  each optimisation only if it clears ≥1.5× speed or ≤½ peak memory on both
+  tiers with equal output. Watch `import sparse` at 4 workers: one small local
+  run took 5.9 s against the baseline's 2.3 s.
+- [ ] Release gates in the plan: floors, fresh install, pinned readers, docs,
+  workflow lint, container; then `release/0.18.0`.
+- [ ] Possible follow-up: sub-slab tiling for dense imports, so `convert
+  --dense` can compress on workers.
+- [ ] With `--no-auto-categorical`, a merged text column with gaps stays a
+  `nullable-string-array`, which needs anndata 0.11 or later. This is
+  documented; confirm the choice before release.
+
 The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings
 (F165-F250) in 16 batches, #133-#148. Wave 0 is done: B0 (#133), Zarr
 codecs that ran code, in 0.17.9 with advisory GHSA-q5v7-469m-2xj2; and B0b
@@ -71,6 +145,17 @@ batches) finished with 0.17.6. The batch names B1 to B10 in the follow-ups
 below are October's.
 
 ## Follow-ups noticed
+
+- Found on the 0.17 line during the 0.18 review (all reproduced on 0.17.13
+  unless noted; each needs a 0.17.x fix):
+  - `export dataframe -o x.csv.gz` writes plain text under the `.gz` name.
+  - `export dataframe` of a column shorter than its index silently drops the
+    extra rows and exits 0; a 2-D column is flattened and cut short.
+  - `subset` crashes on a scalar `uns` `<col>_colors` in Zarr v2 and v3
+    (`prune_colors` forwards the 0-d source's `chunks=()`).
+  - `import dataframe` reads a TSV as comma-separated.
+  - `subset.sparse_block_entries` probably undercounts int32 indices widened
+    to int64, as #184's reads did (not yet measured).
 
 - From wave 3 of the December audit fixes (0.17.13):
   - Beside a Zarr output the transpose's buckets are now an uncompressed
@@ -135,6 +220,13 @@ below are October's.
   - 0.17.12's Linux benchmark showed the transpose peaking 17 MB higher.
     numpy 2.4.1 and 2.5.5 peak alike on macOS, so it is not reproduced
     there; 0.17.13's benchmark will show whether it persists (#172).
+
+- From the #180 review: `import dataframe` reads every table as
+  comma-separated, so a TSV is one column. Without `--merge` its whole
+  header becomes the index's name and the frame gets no columns; with
+  `--merge` it is refused as having no value columns. This predates the
+  merge; a delimiter from the extension (`.tsv`, `.tab`) or a `--delimiter`
+  option would fix both modes.
 - From wave 2 of the December audit fixes (0.17.12):
   - `concat --join outer` leaves out a layer, or an obsm entry, that only
     some inputs have; `anndata.concat` keeps it, padded as it pads X. This

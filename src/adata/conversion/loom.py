@@ -56,6 +56,7 @@ import numpy as np
 from rich.console import Console
 
 from adata.conversion import scope
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.dense import slab_size, sparse_dtype, write_dense_matrix
 from adata.conversion.features import (
@@ -70,6 +71,7 @@ from adata.conversion.features import (
 from adata.core.csr_build import CsrAppender, count_keys, scratch_group, write_runs
 from adata.core.recast import Matrix, describe, transpose_sparse_streaming
 from adata.elements import spec
+from adata.storage.deflate import put_block
 from adata.elements.read import (
     check_chunks,
     check_held_whole,
@@ -480,6 +482,11 @@ class LoomImport(Converter):
             warnings=warnings,
             detail=detail,
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        detail = plan.detail
+        columns = detail.obs.columns + ([c.column for c in detail.scope.clusterings] if detail.scope else [])
+        return [FrameSchema(columns=columns)]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console
@@ -1379,7 +1386,7 @@ def _export_matrix(obj: Any, parent: h5py.Group, name: str) -> None:
 
     if not matrix.sparse:
         for lo in range(0, n_cells, slab):
-            target[:, lo : lo + slab] = np.asarray(matrix.obj[lo : lo + slab]).astype(dtype, copy=False).T
+            put_block(target, (0, lo), np.asarray(matrix.obj[lo : lo + slab]).astype(dtype, copy=False).T)
         return
     if matrix.kind == spec.CSC_MATRIX:
         # Cells are the minor axis: sort them to the major one on disk first,
@@ -1406,4 +1413,4 @@ def _dense_from_csr(matrix: Matrix, target: h5py.Dataset, slab: int, dtype: np.d
             cells = np.repeat(np.arange(hi - lo, dtype=np.int64), np.diff(indptr[lo : hi + 1]))
             # Repeated coordinates mean their sum, as scipy's toarray gives.
             np.add.at(block, (genes, cells), np.asarray(data[start:end]).astype(dtype, copy=False))
-        target[:, lo:hi] = block
+        put_block(target, (0, lo), block)

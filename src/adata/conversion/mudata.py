@@ -35,6 +35,7 @@ import h5py
 import numpy as np
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import type_counts, write_index_frame
 from adata.core.csr_build import CsrAppender, count_keys, write_runs
@@ -441,6 +442,17 @@ class MudataImport(Converter):
             warnings=warnings,
             detail=_Import(planned, zarr_format, options.compression),
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        from adata.conversion.sample import require_obs
+
+        schemas = []
+        with open_store(plan.source, "r", require_anndata=False) as source:
+            for mod in plan.detail.mods:
+                schema = FrameSchema.read(require_obs(source.root["mod"][mod.name], f"Modality {mod.name!r}"))
+                columns = [*schema.columns, *(name for _, name in mod.axes[0].columns)]
+                schemas.append(FrameSchema(schema.index, columns))
+        return schemas
 
     def write(self, plan: ConversionPlan, staged: Sequence[Path], console: Console) -> None:
         detail: _Import = plan.detail
