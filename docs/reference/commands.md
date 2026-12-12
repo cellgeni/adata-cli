@@ -562,8 +562,13 @@ alike. An export whose reader stops early (`| head`) ends quietly, with exit
 code 0, as every command does.
 
 `export dataframe` checks `--columns` before it writes anything, and ends
-each line in `\n` alone. On `export dataframe` and `export sparse`,
-`--head 0` writes the header and nothing else; a negative `--head` is refused.
+each line in `\n` alone. It writes what pandas' `to_csv` writes for the
+frame anndata reads, with two differences: the index column is headed with
+the name the store gives the index (`_index` where anndata recorded none,
+for which pandas leaves the cell empty), and a float NaN is written `nan`,
+where pandas writes an empty field. pandas reads both as it reads its own.
+On `export dataframe` and `export sparse`, `--head 0` writes the header and
+nothing else; a negative `--head` is refused.
 
 `export array` writes a nullable integer or boolean array that has missing
 values as float64, with NaN where they are missing, since a `.npy` has no

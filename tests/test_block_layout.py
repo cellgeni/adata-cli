@@ -53,21 +53,59 @@ def _names(tmp_path: Path, stem: str, prefix: str, picked) -> Path:
 # anndata as the oracle, at blocks smaller than every unit
 
 
+def _blocks_set_by_the_chunk(monkeypatch) -> None:
+    """Take away the floors under a block, so that --chunk alone sizes it.
+
+    Since 0.17.8 a sparse block holds at least `SPARSE_BLOCK_BYTES` (32 MiB)
+    of entries and a dense one is read in bands of at least
+    `TARGET_READ_BYTES`, which on Lustre cut a subset's time by two thirds.
+    At these tests' size that made every matrix one block, so the paths
+    that read a major in parts and fill a unit over many blocks ran here no
+    more (F234)."""
+    import adata.storage as storage
+    from adata.core import subset
+
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", 1)
+    monkeypatch.setattr(subset, "TARGET_READ_BYTES", 64)
+    monkeypatch.setattr(storage, "TARGET_READ_BYTES", 64)
+
+
+def _a_column_was_read_in_parts(io: Any, csc: Any, kept: Any = None) -> None:
+    """Some column of the CSC layer `csc` that the run kept holds more
+    entries than the most any read of its `data` returned: it was read in
+    parts, the counters show (F032's path)."""
+    lengths = np.diff(csc.indptr)
+    longest = int((lengths if kept is None else lengths[np.asarray(kept)]).max())
+    largest = max(
+        n for name, n in io.largest_elements_by_name.items()
+        if name.strip("/") == "layers/csc/data"
+    )
+    assert 0 < largest < longest, (largest, longest)
+
+
 @pytest.mark.parametrize("layout", ["csr", "csc", "dense"])
 @pytest.mark.parametrize("fmt", FORMATS)
-def test_a_subset_in_tiny_blocks_matches_anndata(tmp_path, fmt, layout):
-    """At --chunk 2 a sparse block holds two rows' worth of entries, fewer
-    than a column of a CSC layer, which is read in parts (F032); every
-    output unit is filled over many blocks before it is written (F031)."""
+def test_a_subset_in_tiny_blocks_matches_anndata(tmp_path, monkeypatch, fmt, layout):
+    """F234: at --chunk 2 a sparse block holds two rows' worth of entries,
+    fewer than a column of a CSC layer, which is read in parts (F032), and
+    every output unit is filled over many blocks before it is written
+    (F031). From 0.17.8 a block was never less than the read budget, 32 MiB,
+    so this matrix was one block and the parts path, a major read across
+    blocks and fanned out to the outputs, ran under no test with an oracle.
+    With the floors taken away, the counters show a column read in parts,
+    and anndata reads back what its own slicing gives."""
     chunk = 2
+    _blocks_set_by_the_chunk(monkeypatch)
     source = rich_anndata(layout, seed=3)
     src = write_store(source, tmp_path, fmt)
     obs = [0, 1, 2, 5, 9, 10, 11, 17, 23, 28, 29]
     var = [0, 3, 4, 8]
     out = backend_path(tmp_path, "h5ad" if fmt == "h5ad" else "zarr3", "out")
 
-    ok("subset", src, "-o", out, "--obs", _names(tmp_path, "c", "c", obs),
-       "--var", _names(tmp_path, "g", "v", var), "-C", chunk)
+    with count_io() as io:
+        ok("subset", src, "-o", out, "--obs", _names(tmp_path, "c", "c", obs),
+           "--var", _names(tmp_path, "g", "v", var), "-C", chunk)
+    _a_column_was_read_in_parts(io, source.layers["csc"], var)
     assert_matches_anndata(read_anndata(out), source, obs, var)
 
 
@@ -80,15 +118,20 @@ def test_split_in_tiny_blocks_and_a_tiny_write_budget_matches_anndata(
 ):
     """Each output's units are cut to its share of the pass's write budget
     (F079); here the budget is a few hundred bytes, so units are a row or
-    two, and every output still equals anndata's slice."""
+    two, and every output still equals anndata's slice. F234: the blocks
+    are the chunk's again, not the read budget's, so a column is read in
+    parts and shared out among the outputs."""
     import adata.storage as storage
 
     monkeypatch.setattr(storage, "WRITE_BUFFER_BYTES", 512)
+    _blocks_set_by_the_chunk(monkeypatch)
     source = rich_anndata(layout, seed=4)
     src = write_store(source, tmp_path, fmt)
     parts = tmp_path / "parts"
 
-    ok("split", src, "--by", "group", "-o", parts, "--no-manifest", "-C", 2)
+    with count_io() as io:
+        ok("split", src, "--by", "group", "-o", parts, "--no-manifest", "-C", 2)
+    _a_column_was_read_in_parts(io, source.layers["csc"])
     labels = source.obs["group"].astype(str).to_numpy()
     for label in set(labels):
         got = read_anndata(parts / f"{label}{src.suffix}")

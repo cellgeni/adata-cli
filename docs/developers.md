@@ -240,12 +240,18 @@ ADATA_REQUIRE_VERSION_FIXTURES=1 uv run pytest tests/test_anndata_versions.py -m
 ```
 
 `integration` tests need the network on their first run, to build their
-environments. CI runs the unit suite on Python 3.12 and 3.13 and again at
-each dependency's floor, the cost guards, the anndata-release and
-external-reader tests as jobs of their own, a lint of the workflows and a build and smoke test of the
-image. It also installs the package alone from a fresh resolution, without
-the lock, imports every module and runs `convert`, so a module-level import
-of something undeclared fails there. Don't import click, which typer 0.26
+environments. CI runs the unit suite and the cost guards on Python 3.12,
+3.13 and 3.14, and the unit suite again at each dependency's floor (with
+every other package at the version `uv.lock` pins), and sends the unit
+suite's coverage to Codecov. It runs the tests that depend on the
+filesystem on macOS, where it folds case, and the anndata-release and
+external-reader tests as jobs of their own; those jobs and the macOS one
+fail if a case skips that they do not allow by name, and every file with
+`integration` tests belongs to one of them. It lints the workflows, and
+reads the Node.js each pinned action runs on, and builds and smoke-tests
+the image. It also installs the package alone from a fresh resolution,
+without the lock, imports every module and runs `convert`, so a
+module-level import of something undeclared fails there. Don't import click, which typer 0.26
 and later no longer install. House style: test names read as sentences, a regression test's
 docstring says what used to go wrong, and comments say why. No linter or
 formatter runs on the code (CI lints only the workflows); match the code

@@ -21,19 +21,25 @@ the names GitHub shows:
 
 | Job | What it runs |
 |---|---|
-| `tests (py3.12)`, `tests (py3.13)` | The unit suite, `-m "not integration and not perf"`, with a **90% coverage floor** |
-| `cost guards (py3.12)`, `cost guards (py3.13)` | The cost guards, `-m perf`, in parallel with the unit suite: what each operation reads, writes and holds, counted (see below) |
+| `tests (py3.12)`, `tests (py3.13)`, `tests (py3.14)` | The unit suite, `-m "not integration and not perf"`, with a **90% coverage floor** |
+| `coverage upload` | The unit suite's coverage, sent to [Codecov](https://codecov.io) with the run's OIDC token, so no secret is kept; an upload that fails fails the run. It runs for pushes to a branch and for pull requests, never inside a release, and is skipped for pull requests from Dependabot or a fork, which GitHub gives no such token |
+| `cost guards (py3.12)`, `cost guards (py3.13)`, `cost guards (py3.14)` | The cost guards, `-m perf`, in parallel with the unit suite: what each operation reads, writes and holds, counted (see below) |
+| `write safety on macOS` | `test_write_safety.py`, `test_staging.py`, `test_zarr_safety.py` and `test_split_names.py` on macOS, whose filesystem folds case as Linux's does not, so the tests of an output that is its input in another case run there. Any case that skips fails it |
 | `fresh install, no lock` | The package alone from a fresh resolution, without `uv.lock`, as `pip install pyadata-cli` would install it: every module imported on the base dependencies, `adata convert` with and without click beside typer, and the docs-accuracy suite with no click installed |
-| `tests at the dependency floors (py3.12)`, `(py3.13)` | The unit suite and the cost guards once more, with each direct dependency at the lowest version `pyproject.toml` allows, after checking that each one is at its floor and imports |
-| `anndata 0.8-0.13 compatibility` | `test_anndata_versions.py`: every anndata release from 0.7.8 to 0.13 (see below) |
-| `10x h5 against scanpy and PyTables` | `test_external_readers.py`: every converter checked by the reader people use for that format, not only 10x's (see the table below) |
-| `workflow lint` | [actionlint](https://github.com/rhysd/actionlint) and [zizmor](https://docs.zizmor.sh) over the workflows |
+| `tests at the dependency floors (py3.12)`, `tests at the dependency floors (py3.13)` | The unit suite and the cost guards once more, with each direct dependency at the lowest version `pyproject.toml` allows, after checking that each one is at its floor and imports. Every other package is held at the version `uv.lock` pins (one the lock lacks, as it was when `uv.lock` last changed), so only a change to the lock moves them |
+| `anndata 0.7.8-0.13 compatibility` | `test_anndata_versions.py` and `test_concat_versions.py`: every anndata release from 0.7.8 to 0.13 (see below). A case that skips fails it, but for anndata 0.7, which only has its stores read |
+| `converters against external readers` | `test_external_readers.py`, and `test_loom.py`'s check of the looms with loompy's validator: every converter checked by the reader people use for that format (see the table below). Any case that skips fails it |
+| `workflow lint` | [actionlint](https://github.com/rhysd/actionlint) and [zizmor](https://docs.zizmor.sh) over the workflows and Dependabot's config, and each pinned action's own `action.yml`, read from GitHub, for a retired Node.js |
 | `container image` | Builds the Docker image and runs `.github/scripts/smoke-image.sh` against it |
 
-The compatibility and external-reader jobs' names are older than what they
-check, and renaming a job renames the check a branch rule requires, so they
-stay. `test_concat_versions.py`
-is an `integration` test that no job runs; run it locally.
+The integration jobs check pytest's results with
+`.github/scripts/check_ran.py`, since a case that skips passes as surely as
+one that passes: each names the cases it needs and the skips it allows.
+Every file with `integration` tests is run by one of them.
+
+The 3.14 legs run the unit suite and the cost guards on the lock; the
+floors job runs on 3.12 and 3.13 only, as three of the floors (scipy 1.15,
+pyarrow 18 and shapely 2.0.6) predate Python 3.14 and have no wheels for it.
 
 The fresh-install job exists because the locked suite cannot see a
 dependency the lock brings in by accident: 0.7.0 to 0.17.2 imported click,
@@ -107,12 +113,13 @@ before PyPI has it.
 | `test_external_readers.py` | Every converter checked by the reader people use, each in its own uv environment pinned in `reference_stores.ORACLES` (`integration`): 10x HDF5 and MTX and CellBender by scanpy (a quoted MTX folder by scanpy 1.12.4, the last to read with pandas' quoting), and our 10x export by PyTables; Parse runs by Parse's own scanpy recipe; looms by anndata with loompy (the pySCENIC tutorial's recipe for SCope looms); anndata's `read_csv`, `read_text` and `read_hdf`; a pandas 1.5 pycisTopic pickle read back there; mudata (a file it writes read as it reads it; ours read by it); Visium by squidpy, Visium HD by scanpy with pandas and pyarrow, its segmented cells by 10x's geopandas recipe, Xenium by 10x's scanpy recipe; scanpy's `rank_genes_groups` through h5ad to Zarr v2 and v3, Zarr to h5ad and a recompressed h5ad |
 | `test_performance.py` | Complexity guards -- what an operation costs, not how long it takes (see below); its fixtures are in `perf_fixtures.py` |
 | `test_benchmark_harness.py` | That the benchmark's measurement is trustworthy, and that each run compares with the release before it |
-| `test_release_pipeline.py` | The workflows and the Dockerfile: which jobs publish in each kind of run, and in which environment; a release tag on `main`, one release at a time, a timeout on every job; release notes that read as the changelog does, and Latest only for the newest release; the benchmark started after a release and its results on a branch; which jobs hold a write token and what they run, pinned actions and base image, no untrusted value pasted into a script, each Python leg on its own Python; Dependabot's config and `SECURITY.md` |
+| `test_release_pipeline.py` | The workflows and the Dockerfile: which jobs publish in each kind of run, and in which environment; a release tag on `main`, one release at a time, a timeout on every job; release notes that read as the changelog does, and Latest only for the newest release; the benchmark started after a release and its results on a branch; which jobs hold a write token and what they run, pinned actions and base image, no untrusted value pasted into a script, each Python leg on its own Python; Dependabot's config and `SECURITY.md`. What CI runs: a leg on 3.14 and on every Python the classifiers name, the case-insensitive tests on macOS, every file of `integration` tests in a job, the cases each must run (`.github/scripts/check_ran.py`, checked against pytest's own results), coverage sent with an OIDC token, the floors job's other packages held at `uv.lock`'s versions, the Node.js each action runs on, and job names that match the table above |
 | `test_docs_are_accurate.py` | The docs against the code: every `adata ...` line in the README, the site and the `--help` examples uses real commands and options; each command has a section in the reference; links resolve; every page has its front matter; every test file is in this table |
 | `test_subset_oracle.py` | `subset` and `split` against anndata's `adata[obs, var]`, element by element: X, every layer layout, obsm and varm of any rank and as dataframes, obsp, varp, raw; on HDF5, Zarr v2 and Zarr v3 |
-| `test_block_layout.py` | Outputs keep their source's chunks and shards and are written a whole unit at a time, and still equal anndata's own subsetting, on HDF5, Zarr v2, Zarr v3 and anndata 0.13's sharded layout under zarr 3.1, at blocks small enough to cross every boundary |
+| `test_block_layout.py` | Outputs keep their source's chunks and shards and are written a whole unit at a time, and still equal anndata's own subsetting, on HDF5, Zarr v2, Zarr v3 and anndata 0.13's sharded layout under zarr 3.1, at blocks small enough to cross every boundary: the read budget's floors are taken away, and the counters show a column read in parts |
 | `test_subset_selection.py`, `test_select.py`, `test_split_names.py` | Name lists that repeat a name or start with a byte-order mark, queries on every column layout and of thousands of terms against pandas, missing labels apart from empty ones, and output names that never share a file, in every script and cut to fit |
-| `test_subset.py`, `test_export.py`, `test_import.py`, `test_info_read.py`, `test_zarr.py`, `test_query.py` | Per-feature unit tests |
+| `test_subset.py`, `test_export.py`, `test_zarr.py` | `subset`'s pieces, `export` and Zarr stores v2 and v3, each output read back by anndata (`read_elem`, `read_h5ad`, `read_zarr`), scipy (`mmread`) or numpy, and compared with anndata's, pandas' or scipy's own slicing and writing: a CSV with pandas' `to_csv`, but for the two differences `export dataframe` documents |
+| `test_import.py`, `test_info_read.py`, `test_query.py` | Per-feature unit tests |
 
 ## Writing a test
 
@@ -605,4 +612,5 @@ uv run pytest -m "not integration and not perf" --cov=adata --cov-report=term-mi
 ```
 
 The floor is 90%. What remains uncovered is mostly defensive `except` branches
-around backend calls that do not fail in practice.
+around backend calls that do not fail in practice. CI's `coverage upload` job
+sends each Python leg's report to Codecov, which keeps the history.
