@@ -337,7 +337,10 @@ deprecated and stay until 1.0.0.
 ## CPU workers
 
 `util/workers.configure` owns a command's lazy pool, restored and closed
-when the command ends. CPU transforms use `ordered_map` with a conservative
+when the command ends. In the CLI, `_threads_option()` only parses the
+count; `@_with_workers`, under the command's decorator, enters the run
+around the command body, so an option that fails to parse leaves no run
+behind. CPU transforms use `ordered_map` with a conservative
 byte allowance per task (input, workspace and result); every active map
 shares the command's budget. Keep HDF5 reads and writes on the caller,
 consume each block before the next, and close the iterator on early exit.
