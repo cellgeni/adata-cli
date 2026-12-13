@@ -21,7 +21,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from adata.elements import spec
-from adata.storage import is_dataset, is_group, is_hdf5_dataset, refuse_outside_data
+from adata.storage import (
+    decode_chunks,
+    is_dataset,
+    is_group,
+    is_hdf5_dataset,
+    is_zarr_array,
+    refuse_outside_data,
+)
 
 #: Bytes of text a read of a store's array holds at once: the one budget
 #: every such read is sized by. Text stored at a fixed width costs that
@@ -54,6 +61,37 @@ STORED_RATIO = 64
 #: variable-length text, as Python objects or numpy's StringDType ("T"),
 #: which zarr-python 3 reports for VariableLengthUTF8 (v3) and VLenUTF8 (v2).
 TEXT_KINDS = "SUOT"
+
+#: Bytes a categorical's labels may take once read, `VALUE_BYTES` a label
+#: included, to be held whole between blocks of the column. A larger
+#: dictionary is read a window of rows at a time, only the labels those
+#: rows' codes use (`_Dictionary`): held whole, a column of 4,268,662 cell
+#: ids took 0.74 GB to export to CSV, whatever --chunk was.
+CATEGORY_CACHE_BYTES = 8 << 20
+
+#: Labels of variable-length text read to judge what the whole dictionary
+#: would take: the first this many. A dictionary no longer than this is that
+#: read, and kept.
+CATEGORY_SAMPLE = 1024
+
+#: Rows of a column whose labels are read together, when its dictionary is
+#: too large to hold: the block asked for, or this many from its first row
+#: when the block is shorter. Each block of --chunk rows reading its own
+#: labels decoded, on Zarr, every chunk of the dictionary its codes touch,
+#: all of them when the codes are scattered: 200 blocks of 10,000 rows took
+#: 34 s against 6 s for the dictionary held whole.
+LABEL_WINDOW_ROWS = 1 << 16
+
+#: A window's labels are read as the one slice they span when it holds at
+#: most this many labels for each one the window uses. Further apart, they
+#: are read by index: a slice costs each label it spans, while a read by
+#: index costs a microsecond or so a label on HDF5, and on Zarr the chunks
+#: it touches.
+SPAN_RATIO = 8
+
+#: Labels one read of a dictionary takes at most, slice or index alike, and
+#: fewer of fixed-width text that `TEXT_BYTES` holds fewer of.
+GATHER_LABELS = 1 << 16
 
 
 def _object_array(values: List[str], shape: Tuple[int, ...]) -> np.ndarray:
@@ -433,26 +471,150 @@ def is_ordered(col: Any, parent_group: Any | None = None) -> bool:
     return False
 
 
+class _Dictionary:
+    """A categorical's labels, too many to hold whole: read for a window of
+    rows at a time, only those the window's codes use.
+
+    It keeps the window's codes, and the labels they use beside the codes
+    of those labels (sorted, unique), so the blocks a caller reads in turn
+    find theirs here until one runs past the window.
+    """
+
+    __slots__ = ("labels", "size", "start", "codes", "used", "found")
+
+    def __init__(self, labels: Any, size: int) -> None:
+        self.labels = labels
+        self.size = size
+        self.start = 0
+        self.codes = np.empty(0, dtype=np.int64)
+        self.used = np.empty(0, dtype=np.int64)
+        self.found = np.empty(0, dtype=object)
+
+    def codes_for(self, codes: Any, start: int, end: int) -> np.ndarray:
+        """Codes of rows [start, end), read with the next
+        `LABEL_WINDOW_ROWS` rows' and their labels unless the window held
+        already covers them."""
+        end = max(start, min(end, int(codes.shape[0])))
+        if not self.start <= start <= end <= self.start + self.codes.size:
+            stop = min(int(codes.shape[0]), max(end, start + LABEL_WINDOW_ROWS))
+            window = np.asarray(codes[start:stop], dtype=np.int64)
+            self.used = np.unique(window[(window >= 0) & (window < self.size)])
+            self.found = _gather_labels(self.labels, self.used)
+            self.start, self.codes = start, window
+        return self.codes[start - self.start : end - self.start]
+
+
+def _labels_between(labels: Any, lo: int, hi: int) -> np.ndarray:
+    """Labels [lo, hi) as str, numbers as numpy writes them."""
+    return decode_str_array(read_block(labels, lo, hi)).reshape(-1)
+
+
+def _dictionary(col: Any, parent_group: Any | None = None) -> Any:
+    """A categorical's labels as an object array of str, if they take at
+    most `CATEGORY_CACHE_BYTES` once read; otherwise a `_Dictionary` to read
+    them from a window of rows at a time.
+
+    What fixed-width text and numbers take is told by their dtype. What
+    variable-length text takes is judged from its first `CATEGORY_SAMPLE`
+    labels, which are the whole dictionary when it has no more: an estimate,
+    which a sorted dictionary whose later labels are far longer exceeds.
+    """
+    labels = categories_dataset(col, parent_group)
+    size = int(labels.shape[0])
+    kind = np.dtype(labels.dtype).kind
+    sample = np.empty(0, dtype=object)
+    if kind in "OT":
+        sample = _labels_between(labels, 0, min(size, CATEGORY_SAMPLE))
+        if size <= CATEGORY_SAMPLE:
+            return sample
+        each = sum(map(len, sample.tolist())) / len(sample)
+    elif kind in "SU":
+        each = text_width(labels)
+    else:
+        each = 32  # a number's text is never longer
+    if size * (each + VALUE_BYTES) <= CATEGORY_CACHE_BYTES:
+        rest = _labels_between(labels, sample.size, size)
+        return np.concatenate([sample, rest]) if sample.size else rest
+    return _Dictionary(labels, size)
+
+
+def _gather_labels(labels: Any, wanted: np.ndarray) -> np.ndarray:
+    """The labels at `wanted`, which is sorted and unique, as str.
+
+    As the one slice they span when that is at most `SPAN_RATIO` labels for
+    each one wanted, read `GATHER_LABELS` at a time; otherwise by index, as
+    many at once, a read on Zarr touching no more chunks than they fill.
+    Either way a read holds a bounded number of labels, however many the
+    dictionary has.
+    """
+    out = np.empty(wanted.size, dtype=object)
+    if not wanted.size:
+        return out
+    step = text_rows(labels, GATHER_LABELS)
+    first, last = int(wanted[0]), int(wanted[-1]) + 1
+    if last - first <= SPAN_RATIO * wanted.size:
+        for lo in range(first, last, step):
+            hi = min(lo + step, last)
+            a, b = np.searchsorted(wanted, [lo, hi])
+            if b > a:
+                out[a:b] = _labels_between(labels, lo, hi)[wanted[a:b] - lo]
+        return out
+    # Both backends take an index only sorted, which `wanted` is. Zarr
+    # decodes every chunk one read touches at once, so a read by index
+    # across all of them held the whole dictionary, decoded, for a moment:
+    # there a read touches no more chunks than `step` labels fill, one at
+    # least. HDF5 decodes a read's chunks one at a time.
+    zarr = is_zarr_array(labels)
+    unit = (decode_chunks(labels) or (0,))[0] if zarr else 0
+    bounds = [0, wanted.size]
+    if unit:
+        ids = wanted // unit
+        firsts = np.flatnonzero(np.r_[True, ids[1:] != ids[:-1]])
+        bounds = firsts[:: max(1, step // unit)].tolist() + [wanted.size]
+    by_index = labels.oindex if zarr else labels
+    for lo, hi in zip(bounds, bounds[1:]):
+        for a in range(lo, hi, step):
+            b = min(a + step, hi)
+            out[a:b] = decode_str_array(np.asarray(by_index[wanted[a:b]])).reshape(-1)
+    return out
+
+
 def read_categorical_column(
     col: Any,
     start: int,
     end: int,
-    cache: Dict[str, np.ndarray],
+    cache: Dict[str, Any],
     parent_group: Any | None = None,
 ) -> List[str]:
     """Read rows [start, end) of a categorical column as strings.
 
     Codes outside the category range -- notably -1 -- render as empty, which is
     how the spec denotes a missing value.
+
+    `cache` keeps, between blocks of a column, its labels when they take at
+    most `CATEGORY_CACHE_BYTES`. A larger dictionary is read a window of
+    rows at a time, only the labels those rows' codes use (`_Dictionary`),
+    so memory follows the block, or `LABEL_WINDOW_ROWS`, and not the number
+    of categories.
     """
     key = _categorical_cache_key(col, parent_group)
     if key not in cache:
-        cache[key] = read_categories(col, parent_group)
+        cache[key] = _dictionary(col, parent_group)
     cats = cache[key]
 
     codes_ds = col["codes"] if is_group(col) else col
-    codes = np.asarray(codes_ds[start:end], dtype=np.int64)
-    return [cats[c] if 0 <= c < len(cats) else "" for c in codes]
+    if isinstance(cats, _Dictionary):
+        codes = cats.codes_for(codes_ds, start, end)
+    else:
+        codes = np.asarray(codes_ds[start:end], dtype=np.int64)
+    valid = (codes >= 0) & (codes < cats.size)
+    out = np.empty(codes.size, dtype=object)
+    out[:] = ""
+    if isinstance(cats, _Dictionary):
+        out[valid] = cats.found[np.searchsorted(cats.used, codes[valid])]
+    else:
+        out[valid] = cats[codes[valid]]
+    return out.tolist()
 
 
 def _format_values(values: np.ndarray) -> List[str]:
@@ -487,7 +649,7 @@ def read_str_chunk(
     obj: Any,
     start: int,
     end: int,
-    cache: Optional[Dict[str, np.ndarray]] = None,
+    cache: Optional[Dict[str, Any]] = None,
     parent_group: Any | None = None,
     na_repr: str = "",
 ) -> List[str]:
@@ -527,7 +689,7 @@ def read_str_chunk(
 def read_str_all(obj: Any, chunk_size: int = 200_000, **kwargs: Any) -> List[str]:
     """Read an entire column-like element as strings, in chunks."""
     n = element_len(obj)
-    cache: Dict[str, np.ndarray] = {}
+    cache: Dict[str, Any] = {}
     out: List[str] = []
     for start in range(0, n, chunk_size):
         out.extend(
@@ -541,7 +703,7 @@ def col_chunk_as_strings(
     col_name: str,
     start: int,
     end: int,
-    cat_cache: Dict[str, np.ndarray],
+    cat_cache: Dict[str, Any],
 ) -> List[str]:
     """Read rows [start, end) of a named column within a dataframe group."""
     if col_name not in group:

@@ -53,6 +53,7 @@ from adata.commands.info import show_info
 from adata.commands.ls import list_store
 from adata.core.concat import concat_on_disk
 from adata.core.subset import subset_h5ad
+from adata.elements.read import SPAN_RATIO
 
 from tests.perf_counters import (
     GROWTH_LIMIT,
@@ -1776,6 +1777,116 @@ def test_export_dataframe_reads_grow_linearly_in_column_count(tmp_path):
     assert_grows_linearly(measure, what="export dataframe", axis="n_obs_columns")
 
 
+# A categorical column's labels: held whole between blocks while they are
+# few (`CATEGORY_CACHE_BYTES`), otherwise read for a window of rows at a time
+# (`LABEL_WINDOW_ROWS`), only those the window's codes use. The budgets are
+# set small here so that dictionaries of thousands of labels take the path
+# one of millions takes.
+
+#: The window of rows whose labels are read together, while these run.
+LABEL_WINDOW = 1024
+
+
+def _small_label_budgets(monkeypatch) -> None:
+    from adata.elements import read as read_module
+
+    monkeypatch.setattr(read_module, "CATEGORY_CACHE_BYTES", 1 << 16)
+    monkeypatch.setattr(read_module, "LABEL_WINDOW_ROWS", LABEL_WINDOW)
+
+
+def _labelled_store(directory: Path, fmt: str, n: int, order: str) -> Path:
+    """obs/id: a categorical of `n` cell ids over `n` rows, each once, as
+    anndata writes it: its codes in the labels' order, or shuffled, as a
+    concat leaves ids that end in their sample's name."""
+    from tests.perf_fixtures import suffix, write_anndata
+
+    labels = np.array([f"cell-{i:09d}-ACGTACGTACGT" for i in range(n)], dtype=object)
+    codes = np.arange(n) if order == "sorted" else np.random.default_rng(0).permutation(n)
+    obs = pd.DataFrame(
+        {"id": pd.Categorical.from_codes(codes, categories=labels)},
+        index=[str(i) for i in range(n)],
+    )
+    path = directory / f"ids-{fmt}-{order}-{n}{suffix(fmt)}"
+    return write_anndata(ad.AnnData(obs=obs), path, fmt)
+
+
+@pytest.mark.parametrize("order", ["sorted", "shuffled"])
+def test_export_dataframe_memory_does_not_grow_with_the_categories(
+    tmp_path, monkeypatch, order
+):
+    """A categorical's whole dictionary was read on its first block and held
+    to the end: exporting obs with a column of 4,268,662 cell ids peaked at
+    0.74 GB at --chunk 10000, where readers of the same blocks took 0.15 to
+    0.25 GB, and 2,000,000 ids took 425 MB against 103 MB for the same
+    column stored as text. Holding a window of rows' labels, the export's
+    memory follows --chunk and the window, not the number of categories."""
+    _small_label_budgets(monkeypatch)
+
+    def measure(n: int) -> int:
+        source = _labelled_store(tmp_path, "h5ad", n, order)
+        with count_allocations() as peak:
+            export_table(source, "obs", None, tmp_path / f"ids{n}.csv", 256, None, QUIET)
+        return peak[0]
+
+    assert_independent_of(
+        measure, what=f"export dataframe peak allocation ({order} codes)",
+        axis="n_categories", sizes=(8_192, 65_536),
+    )
+
+
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
+def test_export_dataframe_reads_only_the_labels_its_rows_use(tmp_path, monkeypatch, fmt):
+    """The first block of a categorical read every label it has, however few
+    of them the rows exported use: `--head 100` of a column of 4,268,662
+    cell ids read all of them. Past `CATEGORY_CACHE_BYTES` a block reads
+    the labels of its window's codes, in reads of a bounded size."""
+    _small_label_budgets(monkeypatch)
+    name = ("/" if fmt == "h5ad" else "") + "obs/id/categories"
+    largest: List[int] = []
+
+    def measure(n: int) -> int:
+        source = _labelled_store(tmp_path, fmt, n, "shuffled")
+        with count_io() as io:
+            export_table(source, "obs", None, tmp_path / f"head{n}.csv", 256, 100, QUIET)
+        largest.append(io.largest_elements_by_name[name])
+        return io.by_name[name]
+
+    assert_independent_of(
+        measure, what=f"labels read by export --head ({fmt})", axis="n_categories",
+        sizes=(8_192, 65_536),
+    )
+    # A window's labels are read as the slice they span when it holds at
+    # most SPAN_RATIO labels for each one used, and by index otherwise.
+    assert max(largest) <= SPAN_RATIO * LABEL_WINDOW, (
+        f"{fmt}: one read took {max(largest)} labels, more than {SPAN_RATIO} "
+        f"for each row of the window of {LABEL_WINDOW}"
+    )
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_export_dataframe_reads_each_label_once_whatever_the_block(
+    tmp_path, monkeypatch, held
+):
+    """Labels are read once a column while they are held whole, and once a
+    window otherwise; never once a block. A caller that kept no cache, or a
+    window that was lost between blocks, re-read them for every block of
+    --chunk rows: the reads would grow with the blocks, not the rows."""
+    _small_label_budgets(monkeypatch)
+    n = 512 if held else 4 * LABEL_WINDOW
+    source = _labelled_store(tmp_path, "h5ad", n, "shuffled")
+
+    def measure(blocks: int) -> int:
+        with count_io() as io:
+            export_table(source, "obs", None, tmp_path / f"b{blocks}.csv", n // blocks, None,
+                         QUIET)
+        return io.by_name["/obs/id/categories"]
+
+    assert_independent_of(
+        measure, what=f"labels read by export dataframe (held whole: {held})",
+        axis="blocks", sizes=(4, 512),
+    )
+
+
 def test_export_array_reads_grow_linearly_in_element_count(tmp_path):
     def measure(n: int) -> int:
         source = _store(tmp_path / f"ea{n}.h5ad", name="e", n_obs=n, n_var=4)
@@ -2193,6 +2304,68 @@ def test_streaming_export_sparse_costs_far_less_than_loading_the_matrix(
         f"{loaded[0] // 1024} KiB for --in-memory, a factor of only "
         f"{loaded[0] / max(streamed[0], 1):.1f}. The default path is supposed "
         "to be the one you reach for when the matrix does not fit."
+    )
+
+
+# ---------------------------------------------------------------------------
+# a sparse subset holds its block, not int64 copies of it
+#
+# The block is read at the floor (`SPARSE_BLOCK_BYTES`) for Lustre's sake;
+# what is made of it must not be a multiple of it.
+
+
+@pytest.mark.parametrize("keep", ["neither", "obs", "var", "both"])
+def test_a_sparse_subset_holds_its_block_and_a_piece_not_int64_copies_of_the_block(
+    tmp_path, monkeypatch, keep
+):
+    """The block was sized at 8 bytes an entry, float32 data and int32
+    indices, as it is read, but `take` then made int64 copies of all of it
+    at once: positions, the indices widened to int64 through the remap,
+    each entry's row, and the entries kept. A block's peak was about twice
+    its bytes with an obs selection and four times with a var selection.
+    And the block before was still held while the next was read, half a
+    block more whatever the selection: 1.6 times with none. `take` now works a piece of the
+    block at a time, and the block is let go before the next is read: the
+    peak is the block, a piece, and the writers' units."""
+    import h5py
+
+    from adata.core import subset
+
+    floor, piece = 8 << 20, 1 << 14
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", floor)
+    monkeypatch.setattr(subset, "TAKE_PIECE_ENTRIES", piece)
+    n_obs, n_var = 4000, 2000
+    matrix = sparse.random(n_obs, n_var, density=0.5, format="csr", dtype=np.float32,
+                           random_state=np.random.default_rng(0))
+    assert matrix.indices.dtype == np.int32 and matrix.nnz * 8 > 3 * floor
+    source = tmp_path / "x.h5"
+    with h5py.File(source, "w") as f:
+        group = f.create_group("X")
+        group.attrs.update({"encoding-type": "csr_matrix", "encoding-version": "0.1.0",
+                            "shape": matrix.shape})
+        for name in ("data", "indices"):
+            group.create_dataset(name, data=getattr(matrix, name), chunks=(65536,))
+        group.create_dataset("indptr", data=matrix.indptr.astype(np.int64))
+    obs = np.arange(0, n_obs, 2) if keep in ("obs", "both") else None
+    var = np.arange(0, n_var, 3) if keep in ("var", "both") else None
+
+    with h5py.File(source, "r") as src, h5py.File(tmp_path / "out.h5", "w") as dst:
+        with count_allocations() as peak:
+            subset.subset_sparse_matrix_group(src["X"], dst, "X", obs, var, chunk_rows=16)
+        out = dst["X"]
+        got = sparse.csr_matrix(
+            (out["data"][...], out["indices"][...], out["indptr"][...]),
+            shape=tuple(out.attrs["shape"]),
+        )
+
+    expected = matrix[obs if obs is not None else slice(None)]
+    expected = expected[:, var] if var is not None else expected
+    assert (got != expected).nnz == 0 and got.nnz == expected.nnz
+    # A piece's copies are some 40 bytes an entry, and each of the
+    # outputs' `data` and `indices` holds a unit of 65,536 entries.
+    assert peak[0] <= floor + piece * 48 + (1 << 20), (
+        f"{keep}: a sparse subset peaked at {peak[0] / floor:.2f} times its "
+        f"{floor >> 20} MiB block"
     )
 
 

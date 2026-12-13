@@ -8,6 +8,73 @@ nav_order: 7
 Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 `v` prefix.
 
+## 0.17.14
+
+The fourth and last wave of fixes from the December 2026 audit
+([#149](https://github.com/cellgeni/adata-cli/issues/149)), on CI and
+packaging; `adata` itself does not change. The container image is built
+for linux/arm64 as well as linux/amd64, with an SBOM and provenance, and
+its Debian packages are pinned: every pull request builds and runs both,
+and a release copies to Quay the image that ran. CI runs the unit suite on
+Python 3.14 and the filesystem tests on macOS, runs every integration
+test, and fails when a case it does not allow by name skips. The package
+claims only what is tested: Python 3.12 to 3.14 on Linux and macOS, with
+no `py.typed`. Two changes may need attention: the image on Quay is now
+an index of two platforms with attestation manifests, which current
+Docker, Podman, Apptainer and SingularityCE pull by platform but an old
+Singularity may not; and a build from the sdist now uses uv_build 0.9.30
+to 0.13, where it used 0.8.
+
+### Added
+
+- **The container image is published for linux/arm64 as well as
+  linux/amd64, with an SBOM and provenance**
+  ([#147](https://github.com/cellgeni/adata-cli/issues/147)). Docker pulls
+  the one for your machine (Graviton, Ampere, Apple silicon), and the SBOM
+  that `docker buildx imagetools inspect` shows lists every Python and
+  Debian package in each (the Pipelines and containers guide shows how to
+  read it). Both platforms are built and run on every pull request, with
+  each extra converting real inputs, and a release copies to Quay exactly
+  the image that ran. Its Debian packages are pinned, as its base is.
+
+### Changed
+
+- **The package claims only what is tested**
+  ([#147](https://github.com/cellgeni/adata-cli/issues/147)). The wheel no
+  longer ships `py.typed` or the `Typing :: Typed` classifier, since
+  nothing type-checks the code, and its classifiers name Linux and macOS
+  in place of "OS Independent": staging's locks, signals and renames are
+  POSIX, and untested on Windows. They name Python 3.14 too, which CI now
+  tests.
+- **CI runs every test somewhere, and a test that skips can fail it**
+  ([#146](https://github.com/cellgeni/adata-cli/issues/146)). The unit
+  suite and the cost guards also run on Python 3.14, and the tests that
+  depend on the filesystem on macOS, where the tests of an output that is
+  its input in another case had never run in CI. `test_concat_versions.py`
+  and `test_loom.py`'s check with loompy's validator, which no job ran, run
+  with the integration jobs, and those jobs and the macOS one fail when a
+  case skips that they do not allow by name: the external-readers job used
+  to pass once 8 of its cases had run. Coverage reaches Codecov again,
+  with the run's OIDC token, where every upload had failed unnoticed; the
+  floors job holds every package but the direct dependencies at the
+  version `uv.lock` pins; and the lint job fails on an action that runs on
+  a retired Node.js. Two jobs are renamed to say what they run, `anndata
+  0.7.8-0.13 compatibility` and `converters against external readers`. The
+  tests of `subset`, `export` and Zarr stores check their outputs against
+  anndata, pandas and scipy, and the tiny-block tests read in parts again.
+
+### Fixed
+
+- **Building the package no longer fetches an old build backend**
+  ([#147](https://github.com/cellgeni/adata-cli/issues/147)).
+  `pyproject.toml` allowed only uv_build 0.8, so every build, the
+  release's and the image's included, fetched it from PyPI, outside the
+  lock. Each uv that builds the package now builds it with its own
+  backend.
+- **The developers' page covers what AGENTS.md does**
+  ([#147](https://github.com/cellgeni/adata-cli/issues/147)), and a test
+  keeps the two naming the same code.
+
 ## 0.17.13
 
 The third wave of fixes from the December 2026 audit

@@ -45,7 +45,8 @@ adata export dataframe data.h5ad obs --head 20
 
 The index comes first, as `_index`. Categoricals are written as their labels,
 and missing values of nullable columns as empty fields. Rows are read
-`--chunk` (10,000 by default) at a time.
+`--chunk` (10,000 by default) at a time. An output named `.gz`, such as
+`cells.csv.gz`, is gzipped.
 
 ## Matrices and arrays
 
@@ -99,7 +100,9 @@ adata subset data.h5ad -o cortex.h5ad --obs barcodes.txt
 ## Putting things back
 
 Each export has an `import` counterpart that writes the element into a store,
-checking its length against obs or var where the path implies one:
+checking its length against obs or var where the path implies one.
+`import dataframe` reads a tab-separated table as well as a CSV, gzipped
+or not:
 
 ```bash
 adata import dataframe data.h5ad obs cells.csv --index-column _index --inplace

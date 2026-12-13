@@ -2,8 +2,9 @@
 #
 # Report-only, by design. Wall time on a shared runner is too noisy to gate a
 # release on, and a benchmark that can block a publish stops being run. What
-# *does* gate merges is tests/test_performance.py, which counts operations
-# rather than seconds and lives in the ordinary test job.
+# *does* gate merges is the cost guards (tests/test_performance.py and the
+# `perf` tests beside the code), which count operations rather than seconds
+# and run in tests.yml's `cost guards` job, beside the unit suite.
 #
 # publish.yml starts it, by a dispatch from the tag, once a release is out:
 # PyPI has the version and the release page exists. Up to 0.17.10 every tag
