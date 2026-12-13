@@ -154,7 +154,8 @@ uses `elements/` (the spec, `strings`, and the readers and writers that
     `commands/merge.py` owns the staging lock, scratch space checks and
     copy. Text gaps make a categorical with code -1 (anndata 0.8 on reads
     it), and a merged categorical drops categories only unused table rows
-    have. Inner joins wait for B11's subset writer;
+    have, as `drop_unused` does for a subset. An inner join writes the
+    matched rows through subset's writer (see the staged-transaction rule);
   - `query.py` and `select.py` hold the expression language behind
     `--obs-query`.
 - **`elements/`**: the AnnData on-disk spec.
