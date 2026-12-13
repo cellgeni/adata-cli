@@ -99,10 +99,21 @@ version bump.
 - [x] Job S script written (`codex/0.18-job-s`, not yet pushed): 0.17.13
   against the candidate at 1/4/8 workers, Lustre and `/tmp`, three rounds,
   outputs checked against the baseline.
-- [ ] Full CI on the combined candidate, then Jobs S and T on the farm. Keep
-  each optimisation only if it clears ≥1.5× speed or ≤½ peak memory on both
-  tiers with equal output. Watch `import sparse` at 4 workers: one small local
-  run took 5.9 s against the baseline's 2.3 s.
+- [x] Full CI on the combined candidate (`45245e3`), then Jobs S and T on
+  the farm (13 December). The bar: ≥1.5× speed or ≤½ peak memory on both
+  tiers with equal output. The measurements are on the Performance on
+  cluster storage page (Worker threads). DuckDB's CSV memory advantage was
+  adata's own category cache, fixed for 0.17 in #196.
+  - Parallel HDF5 gzip (#174) ships: `convert --compression gzip` 1.8–3.1×
+    at 4–8 workers on both stores and tiers, `concat` of gzip inputs
+    1.7–2.1× on the larger store.
+  - Matrix Market (#179): the reader's workers are dropped (above). Export
+    workers stay at the maintainer's decision, below the bar: 1.2–1.7×,
+    identical output, memory unchanged.
+  - Sparse read sizing (#184) stays: no regression, lower memory.
+  - Not adopted: the process formatter (#181) and DuckDB (#181, #182). The
+    DuckDB join was not measured and stays a follow-on, with no new
+    dependency.
 - [ ] Release gates in the plan: floors, fresh install, pinned readers, docs,
   workflow lint, container; then `release/0.18.0`.
 - [ ] Possible follow-up: sub-slab tiling for dense imports, so `convert
