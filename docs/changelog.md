@@ -8,6 +8,57 @@ nav_order: 7
 Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 `v` prefix.
 
+## 0.17.15
+
+Six fixes to code already released, found while 0.18 was reviewed and
+measured. `export dataframe` gzips an output named `.gz`, refuses a column
+that does not hold one value a row instead of writing a short CSV, and
+reads a categorical with millions of categories in memory set by
+`--chunk`, not by the categories. `import dataframe` reads a `.tsv` as
+tab-separated. `subset` no longer fails on a Zarr store whose colours list
+holds one colour, and a sparse block no longer peaks at up to four times
+its bytes.
+
+### Fixed
+
+- **`export dataframe -o out.csv.gz` writes gzipped CSV**
+  ([#194](https://github.com/cellgeni/adata-cli/pull/194)). An output
+  ending in `.gz` was written as plain CSV under the gzip name; it is now
+  gzipped, as `export sparse` gzips one.
+- **`export dataframe` refuses a column that is not one value a row**
+  ([#194](https://github.com/cellgeni/adata-cli/pull/194)). A column
+  shorter than the index cut the CSV short, with exit 0, and a 2-D one was
+  flattened. Every column (a categorical's codes, a nullable column's
+  values and mask) must now be 1-D and as long as the index, or the export
+  is refused before the output exists, naming the column. anndata refuses
+  to read such a store too.
+- **A categorical with many categories is read a window at a time**
+  ([#196](https://github.com/cellgeni/adata-cli/pull/196)). Reading a
+  categorical as text kept its whole dictionary of labels for the run, so
+  exporting a column of 4.27 million cell ids peaked at 0.74 GB with
+  `--chunk 10000`. A dictionary over 8 MiB is now read for a window of
+  rows at a time, and only the labels the window uses: 2 million unique
+  labels export in 126 to 191 MB, where they took 503 to 628 MB, with the
+  same CSV. `export dataframe`, `subset`'s name lookup and the 10x, MTX,
+  loom and SCope exporters all read categoricals this way.
+- **`import dataframe` reads a `.tsv` as tab-separated**
+  ([#194](https://github.com/cellgeni/adata-cli/pull/194)). It was read as
+  CSV, giving an index of whole lines and no columns. The header line picks
+  a tab or a comma when it holds one and not the other; otherwise the name
+  does (`.tsv` and `.tab`, gzipped or not, mean tabs). A file is still read
+  in two passes.
+- **`subset` keeps a one-colour `uns["<column>_colors"]` in a Zarr store**
+  ([#194](https://github.com/cellgeni/adata-cli/pull/194)). It failed with
+  "chunks has 0 dimensions but shape has 1 dimensions"; the colours are now
+  written as a list anndata reads, in h5ad and in Zarr v2 and v3.
+- **A sparse `subset` or `split` block holds its bytes, not four times
+  them** ([#194](https://github.com/cellgeni/adata-cli/pull/194)). Taking a
+  block's rows and columns made int64 copies of the whole block at once:
+  1.65 times the block with no selection, 2.15 with an obs selection and
+  4.28 with a var selection. They are now taken 65,536 entries at a
+  time, and the peak is the block plus 0.6 to 3 MiB, with no change in
+  time.
+
 ## 0.17.14
 
 The fourth and last wave of fixes from the December 2026 audit
