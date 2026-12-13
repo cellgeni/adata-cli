@@ -53,6 +53,7 @@ from adata.commands.info import show_info
 from adata.commands.ls import list_store
 from adata.core.concat import concat_on_disk
 from adata.core.subset import subset_h5ad
+from adata.elements.read import SPAN_RATIO
 
 from tests.perf_counters import (
     GROWTH_LIMIT,
@@ -1760,6 +1761,116 @@ def test_export_dataframe_reads_grow_linearly_in_column_count(tmp_path):
         return io.reads
 
     assert_grows_linearly(measure, what="export dataframe", axis="n_obs_columns")
+
+
+# A categorical column's labels: held whole between blocks while they are
+# few (`CATEGORY_CACHE_BYTES`), otherwise read for a window of rows at a time
+# (`LABEL_WINDOW_ROWS`), only those the window's codes use. The budgets are
+# set small here so that dictionaries of thousands of labels take the path
+# one of millions takes.
+
+#: The window of rows whose labels are read together, while these run.
+LABEL_WINDOW = 1024
+
+
+def _small_label_budgets(monkeypatch) -> None:
+    from adata.elements import read as read_module
+
+    monkeypatch.setattr(read_module, "CATEGORY_CACHE_BYTES", 1 << 16)
+    monkeypatch.setattr(read_module, "LABEL_WINDOW_ROWS", LABEL_WINDOW)
+
+
+def _labelled_store(directory: Path, fmt: str, n: int, order: str) -> Path:
+    """obs/id: a categorical of `n` cell ids over `n` rows, each once, as
+    anndata writes it: its codes in the labels' order, or shuffled, as a
+    concat leaves ids that end in their sample's name."""
+    from tests.perf_fixtures import suffix, write_anndata
+
+    labels = np.array([f"cell-{i:09d}-ACGTACGTACGT" for i in range(n)], dtype=object)
+    codes = np.arange(n) if order == "sorted" else np.random.default_rng(0).permutation(n)
+    obs = pd.DataFrame(
+        {"id": pd.Categorical.from_codes(codes, categories=labels)},
+        index=[str(i) for i in range(n)],
+    )
+    path = directory / f"ids-{fmt}-{order}-{n}{suffix(fmt)}"
+    return write_anndata(ad.AnnData(obs=obs), path, fmt)
+
+
+@pytest.mark.parametrize("order", ["sorted", "shuffled"])
+def test_export_dataframe_memory_does_not_grow_with_the_categories(
+    tmp_path, monkeypatch, order
+):
+    """A categorical's whole dictionary was read on its first block and held
+    to the end: exporting obs with a column of 4,268,662 cell ids peaked at
+    0.74 GB at --chunk 10000, where readers of the same blocks took 0.15 to
+    0.25 GB, and 2,000,000 ids took 425 MB against 103 MB for the same
+    column stored as text. Holding a window of rows' labels, the export's
+    memory follows --chunk and the window, not the number of categories."""
+    _small_label_budgets(monkeypatch)
+
+    def measure(n: int) -> int:
+        source = _labelled_store(tmp_path, "h5ad", n, order)
+        with count_allocations() as peak:
+            export_table(source, "obs", None, tmp_path / f"ids{n}.csv", 256, None, QUIET)
+        return peak[0]
+
+    assert_independent_of(
+        measure, what=f"export dataframe peak allocation ({order} codes)",
+        axis="n_categories", sizes=(8_192, 65_536),
+    )
+
+
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
+def test_export_dataframe_reads_only_the_labels_its_rows_use(tmp_path, monkeypatch, fmt):
+    """The first block of a categorical read every label it has, however few
+    of them the rows exported use: `--head 100` of a column of 4,268,662
+    cell ids read all of them. Past `CATEGORY_CACHE_BYTES` a block reads
+    the labels of its window's codes, in reads of a bounded size."""
+    _small_label_budgets(monkeypatch)
+    name = ("/" if fmt == "h5ad" else "") + "obs/id/categories"
+    largest: List[int] = []
+
+    def measure(n: int) -> int:
+        source = _labelled_store(tmp_path, fmt, n, "shuffled")
+        with count_io() as io:
+            export_table(source, "obs", None, tmp_path / f"head{n}.csv", 256, 100, QUIET)
+        largest.append(io.largest_elements_by_name[name])
+        return io.by_name[name]
+
+    assert_independent_of(
+        measure, what=f"labels read by export --head ({fmt})", axis="n_categories",
+        sizes=(8_192, 65_536),
+    )
+    # A window's labels are read as the slice they span when it holds at
+    # most SPAN_RATIO labels for each one used, and by index otherwise.
+    assert max(largest) <= SPAN_RATIO * LABEL_WINDOW, (
+        f"{fmt}: one read took {max(largest)} labels, more than {SPAN_RATIO} "
+        f"for each row of the window of {LABEL_WINDOW}"
+    )
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_export_dataframe_reads_each_label_once_whatever_the_block(
+    tmp_path, monkeypatch, held
+):
+    """Labels are read once a column while they are held whole, and once a
+    window otherwise; never once a block. A caller that kept no cache, or a
+    window that was lost between blocks, re-read them for every block of
+    --chunk rows: the reads would grow with the blocks, not the rows."""
+    _small_label_budgets(monkeypatch)
+    n = 512 if held else 4 * LABEL_WINDOW
+    source = _labelled_store(tmp_path, "h5ad", n, "shuffled")
+
+    def measure(blocks: int) -> int:
+        with count_io() as io:
+            export_table(source, "obs", None, tmp_path / f"b{blocks}.csv", n // blocks, None,
+                         QUIET)
+        return io.by_name["/obs/id/categories"]
+
+    assert_independent_of(
+        measure, what=f"labels read by export dataframe (held whole: {held})",
+        axis="blocks", sizes=(4, 512),
+    )
 
 
 def test_export_array_reads_grow_linearly_in_element_count(tmp_path):

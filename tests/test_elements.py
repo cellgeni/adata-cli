@@ -32,7 +32,7 @@ from adata.elements.strings import (
     string_dtype_for,
     target_dtype,
 )
-from adata.storage import is_dataset, is_group
+from adata.storage import create_dataset, is_dataset, is_group
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +144,158 @@ def test_categorical_round_trips_with_order(new_store, ordered):
         assert list(read_categories(col)) == ["x", "y", "z"]
         # -1 denotes missing and must render empty, not index from the end.
         assert read_str_chunk(col, 0, 4) == ["x", "z", "", "y"]
+
+
+def _stream_every_dictionary(monkeypatch, *, window: int = 16, gather: int = 8) -> None:
+    """Budgets small enough that a fixture of a few hundred labels takes the
+    path a dictionary of millions does: none held whole, labels read for
+    windows of `window` rows, `gather` at a time."""
+    from adata.elements import read as read_module
+
+    monkeypatch.setattr(read_module, "CATEGORY_CACHE_BYTES", 0)
+    monkeypatch.setattr(read_module, "CATEGORY_SAMPLE", 4)
+    monkeypatch.setattr(read_module, "LABEL_WINDOW_ROWS", window)
+    monkeypatch.setattr(read_module, "GATHER_LABELS", gather)
+
+
+def _codes_in(order: str, n_rows: int, n_labels: int) -> np.ndarray:
+    """Codes as a column might hold them: in the labels' order, scattered
+    over all of them, or in runs; each way with missing (-1) and out of
+    range codes, which read as empty."""
+    rng = np.random.default_rng(7)
+    if order == "in order":
+        codes = np.arange(n_rows) * n_labels // n_rows
+    elif order == "scattered":
+        codes = rng.integers(0, n_labels, n_rows)
+    else:
+        codes = np.concatenate(
+            [np.arange(s, s + 20) for s in rng.integers(0, n_labels - 20, n_rows // 20)]
+        )
+    codes[::11] = -1
+    codes[5::37] = n_labels
+    codes[9::53] = -7
+    codes[100:140] = -1  # a window that names no label at all
+    return codes
+
+
+@pytest.mark.parametrize("order", ["in order", "scattered", "in runs"])
+def test_a_dictionary_too_large_to_hold_reads_the_labels_its_codes_name(
+    new_store, monkeypatch, order
+):
+    """A categorical's labels were held whole between blocks, so exporting a
+    column of 4,268,662 cell ids took 0.74 GB whatever --chunk was. Past
+    `CATEGORY_CACHE_BYTES` they are read a window of rows at a time, only
+    those the codes use; each row must still read its own label, and a
+    missing or out of range code nothing."""
+    _stream_every_dictionary(monkeypatch)
+    n_labels, n_rows = 300, 500
+    labels = [f"cell-{i:04d}-β" for i in range(n_labels)]
+    codes = _codes_in(order, n_rows, n_labels)
+    expected = [labels[c] if 0 <= c < n_labels else "" for c in codes]
+    path, opener = new_store()
+    with opener("a") as root:
+        group = ew.write_categorical(root["obs"], "id", codes, labels)
+        # Chunks of five labels, so a read by index on Zarr spans several.
+        del group["categories"]
+        spec.set_encoding(
+            create_dataset(group, "categories", data=np.asarray(labels, dtype=object),
+                           chunks=(5,)),
+            spec.STRING_ARRAY,
+        )
+    with opener("r") as root:
+        col, cache = root["obs"]["id"], {}
+        blocks = [read_str_chunk(col, lo, lo + 7, cache, root["obs"]) for lo in range(0, n_rows, 7)]
+        assert [v for block in blocks for v in block] == expected
+        # In one read, as a caller with a larger block makes it, and
+        # backwards, so each block falls outside the window held.
+        assert read_str_chunk(col, 0, n_rows, {}, root["obs"]) == expected
+        cache = {}
+        for lo in reversed(range(0, n_rows, 50)):
+            assert read_str_chunk(col, lo, lo + 50, cache, root["obs"]) == expected[lo : lo + 50]
+        assert read_str_chunk(col, n_rows - 3, n_rows + 10, cache, root["obs"]) == expected[-3:]
+        assert read_str_chunk(col, 60, 40, cache, root["obs"]) == []
+        assert read_str_chunk(col, n_rows + 5, n_rows + 9, cache, root["obs"]) == []
+
+
+def test_a_dictionary_held_whole_past_its_sample_reads_each_label_once(new_store, monkeypatch):
+    """The labels read to judge a dictionary's size were read again with the
+    rest when it was small enough to hold: its first `CATEGORY_SAMPLE` labels
+    twice, and on Zarr its first chunk decoded twice."""
+    from adata.elements import read as read_module
+    from tests.perf_counters import count_io
+
+    monkeypatch.setattr(read_module, "CATEGORY_SAMPLE", 4)
+    labels = [f"t{i}" for i in range(30)]
+    codes = _codes_in("scattered", 90, len(labels))
+    path, opener = new_store()
+    with opener("a") as root:
+        ew.write_categorical(root["obs"], "c", codes, labels)
+    with opener("r") as root:
+        with count_io() as io:
+            got = read_str_chunk(root["obs"]["c"], 0, codes.size, {}, root["obs"])
+    assert got == [labels[c] if 0 <= c < len(labels) else "" for c in codes]
+    read = {name: n for name, n in io.by_name.items() if name.endswith("categories")}
+    assert list(read.values()) == [len(labels)], read
+
+
+@pytest.mark.parametrize("dtype", ["int64", "float32", "bool"])
+def test_a_dictionary_of_numbers_too_large_to_hold_reads_as_it_did_whole(
+    new_store, monkeypatch, dtype
+):
+    """Numbers as numpy writes each, a float32 0.1 as "0.1", whether the
+    labels are read whole or only those a window's codes use."""
+    categories = (np.arange(40) / 10).astype(dtype) if dtype != "bool" else np.array([False, True])
+    codes = _codes_in("scattered", 120, categories.size)
+    path, opener = new_store()
+    with opener("a") as root:
+        ew.write_categorical(root["obs"], "x", codes, categories)
+    with opener("r") as root:
+        col = root["obs"]["x"]
+        whole = read_str_chunk(col, 0, codes.size)
+        _stream_every_dictionary(monkeypatch, window=8, gather=4)
+        cache: dict = {}
+        streamed = [v for lo in range(0, codes.size, 5) for v in read_str_chunk(col, lo, lo + 5, cache)]
+    labels = decode_str_array(categories).tolist()
+    assert whole == streamed == [labels[c] if 0 <= c < categories.size else "" for c in codes]
+
+
+def test_a_fixed_width_dictionary_too_large_to_hold_reads_as_it_did_whole(tmp_path, monkeypatch):
+    """Labels stored at a fixed width, as tools other than anndata write
+    them, judged by that width and read a window at a time."""
+    import h5py
+
+    labels = np.array([f"g{i:03d}-ü".encode() for i in range(200)], dtype="S12")
+    codes = _codes_in("in runs", 300, labels.size)
+    with h5py.File(tmp_path / "fixed.h5", "w") as f:
+        group = ew.write_categorical(f, "x", codes, ["placeholder"] * labels.size)
+        del group["categories"]
+        group.create_dataset("categories", data=labels, chunks=(16,))
+    with h5py.File(tmp_path / "fixed.h5", "r") as f:
+        whole = read_str_chunk(f["x"], 0, codes.size)
+        _stream_every_dictionary(monkeypatch)
+        cache: dict = {}
+        streamed = [v for lo in range(0, codes.size, 9) for v in read_str_chunk(f["x"], lo, lo + 9, cache)]
+    text = [v.decode() for v in labels.tolist()]
+    assert whole == streamed == [text[c] if 0 <= c < labels.size else "" for c in codes]
+
+
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
+def test_a_legacy_dictionary_too_large_to_hold_is_found_and_read(tmp_path, monkeypatch, fmt):
+    """anndata 0.7 kept a column's labels apart from its codes, in
+    `__categories`; reading them a window at a time must find them there."""
+    from adata.storage import open_store
+    from tests.reference_stores import legacy_store
+
+    src = legacy_store(fmt, tmp_path)
+    with open_store(src, "r") as store:
+        obs = store.root["obs"]
+        col = obs["cell_type"]
+        whole = read_str_chunk(col, 0, element_len(col), {}, obs)
+        _stream_every_dictionary(monkeypatch, window=2, gather=1)
+        monkeypatch.setattr("adata.elements.read.CATEGORY_SAMPLE", 1)
+        cache: dict = {}
+        streamed = [v for lo in range(element_len(col)) for v in read_str_chunk(col, lo, lo + 1, cache, obs)]
+    assert streamed == whole and set(whole) <= {"A", "B", "C", ""} and whole
 
 
 def test_categorical_codes_are_tagged_as_arrays(new_store):

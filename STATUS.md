@@ -103,6 +103,52 @@ below are October's.
   - 0.18's #184 counts widened indices against recast's and concat's read
     floor. On 0.17 those read `--chunk` entries with no byte floor, so
     there is nothing for the widening to undercount against.
+- From 0.18's text-export comparison (Job T, run 12130108), fixed on the
+  0.17 line (`fix/0.17-category-labels`, PR_LINK), for 0.17.15:
+  - For the changelog, under Fixed: **Text from a categorical with many
+    categories no longer holds its whole dictionary** (PR_LINK). `export
+    dataframe`, and every reader of a column as text (`subset`'s names, the
+    10x, MTX, loom and SCope exporters), read a categorical's labels whole
+    on its first block and held them to the end, so memory grew with the
+    number of categories, not with `--chunk`: exporting obs with a column
+    of 4,268,662 cell ids peaked at 0.74 GB. A dictionary that would take
+    more than 8 MiB once read is now read for 65,536 rows at a time, only
+    the labels their codes use. 2,000,000 cell ids export in 126 to 191 MB,
+    where they took 503 to 628 MB, and the CSV is unchanged.
+  - Measured with 2,000,000 rows, each with its own label, at `--chunk
+    10000` (macOS, wall time and peak RSS). Codes shuffled over the labels,
+    as a concat leaves ids that end in their sample's name, cost time: each
+    window reads its labels by index.
+
+    | store, codes | before | after |
+    |---|---|---|
+    | h5ad, in order | 3.4 s, 520 MB | 3.3 s, 126 MB |
+    | h5ad, shuffled | 3.8 s, 520 MB | 5.1 s, 131 MB |
+    | Zarr v2, in order | 5.9 s, 505 MB | 6.3 s, 191 MB |
+    | Zarr v2, shuffled | 6.4 s, 503 MB | 10.6 s, 152 MB |
+    | Zarr v3, in order | 6.3 s, 618 MB | 6.7 s, 163 MB |
+    | Zarr v3, shuffled | 6.8 s, 628 MB | 11.3 s, 155 MB |
+
+    The same column as plain text exports in 3.0 s and 103 MB from h5ad,
+    and in 8.9 s and 133 MB from Zarr v2. Read a block of 10,000 rows at a
+    time, without the window, shuffled codes took 34 s on Zarr: each block
+    decoded every chunk of the dictionary.
+  - The per-block re-read of the dictionary that callers without a cache
+    were suspected of does not happen on 0.17: every caller that streams a
+    categorical through `read_str_chunk` keeps a cache across its blocks,
+    and concat's calls without one see only numbers, masked columns and
+    plain text.
+  - `core/select.py`'s `_categories`, behind `--obs-query` and `split --by`,
+    holds each categorical's labels whole too, as stored and as text: the
+    same defect by another path, not fixed here. A query naming a column
+    of millions of ids holds them all.
+  - concat's obs categoricals build the union of every input's
+    categories, which the output's dictionary needs, and concat holds obs
+    columns whole on 0.17 in any case.
+  - On `codex/0.18`, `core/frame.py`'s `_strings` gathers a categorical's
+    labels itself, a block at a time (`labels[valid]`): by index on HDF5,
+    and on Zarr decoding every chunk the block touches at once. Calling
+    `read_categorical_column` with a cache would give it the window.
 - From wave 4 of the December audit fixes (0.17.14):
   - The image's Debian packages come from snapshot.debian.org as it stood
     at `DEBIAN_SNAPSHOT`, and take Debian's fixes only when the snapshot
