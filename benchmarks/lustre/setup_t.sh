@@ -26,7 +26,7 @@ venv=${T_VENV:-$PROBE/venv-jobt}
 # one from a failed run is removed first.
 rm -rf "$venv"
 cd "$build/src"
-UV_PROJECT_ENVIRONMENT=$venv uv sync --frozen --no-editable --python "${S_PYTHON:-3.12}"
+UV_PROJECT_ENVIRONMENT=$venv uv sync --frozen --no-editable --no-dev --python "${S_PYTHON:-3.12}"
 uv pip install --python "$venv/bin/python" "duckdb==${T_DUCKDB:-1.5.3}" "pyarrow==${T_PYARROW:-26.0.1}"
 "$venv/bin/python" -c 'import adata, duckdb, pyarrow; print("adata", adata.__version__, "duckdb", duckdb.__version__, "pyarrow", pyarrow.__version__)'
 uv pip freeze --python "$venv/bin/python" > "$venv/freeze.txt"
