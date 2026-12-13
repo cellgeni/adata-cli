@@ -747,7 +747,9 @@ jobs:
   # the newest; without this one a floor is a number nobody has installed.
   floors:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 0.18's suite at the floors takes about 25 minutes on py3.12 (it had
+    # reached 80% when 20 ran out), slower than the lock's newer releases.
+    timeout-minutes: 35
 
     permissions:
       contents: read
