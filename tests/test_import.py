@@ -630,11 +630,11 @@ def _import(kind, store, entry, source, *extra):
     return result, out
 
 
-def _pandas_frame(csv: Path, index: str, text=()):
+def _pandas_frame(csv: Path, index: str, text=(), sep=","):
     """What anndata writes for `pd.read_csv`'s frame: text that repeats a
     value becomes a categorical. Columns in `text` are read as strings
     (`dtype=str`), as `--categorical` reads them."""
-    frame = pd.read_csv(csv, dtype={name: str for name in text}).set_index(index)
+    frame = pd.read_csv(csv, dtype={name: str for name in text}, sep=sep).set_index(index)
     frame.index.name = None
     frame.index = frame.index.astype(str)
     obj = ad.AnnData(obs=frame)
@@ -745,6 +745,64 @@ def test_the_export_of_a_dataframe_imports_back_as_pandas_reads_it(temp_dir, bac
     _same_frame(got, _pandas_frame(csv, "_index"))
     assert str(got["whole"].dtype) == "float64" and got["whole"].isna().tolist() == [False, True, False, False]
     assert got["kind"].isna().tolist() == [False, True, False, False]
+
+
+@pytest.mark.parametrize("name", ["cells.tsv", "cells.tab", "cells.tsv.gz", "cells.txt", "cells.csv"])
+def test_a_tab_separated_file_imports_as_pandas_reads_it_with_a_tab(written, temp_dir, name):
+    """Every file was read as comma-separated, so a `.tsv` became an index
+    of whole lines and no columns, with exit 0. The header line's tabs, or
+    the extension, now say it is tab-separated: even a `.csv` whose header
+    holds tabs and no comma would otherwise be one column."""
+    import gzip
+
+    table = temp_dir / name
+    text = CELLS.replace(",", "\t")
+    if name.endswith(".gz"):
+        with gzip.open(table, "wt", encoding="utf-8") as fh:
+            fh.write(text)
+    else:
+        table.write_text(text, encoding="utf-8")
+
+    result, out = _import("dataframe", written, "obs", table, "-i", "cell")
+
+    assert result.exit_code == 0, _out(result)
+    expected = _pandas_frame(table, "cell", sep="\t")
+    assert len(expected.columns) == 8
+    _same_frame(_read(out).obs, expected)
+
+
+def test_a_tsv_whose_header_holds_only_commas_is_read_as_csv(written, temp_dir):
+    """`export dataframe -o obs.tsv` writes CSV whatever the name: its
+    header holds commas and no tab, so the header, not the extension, says
+    how to read it, and such a file still imports as it did."""
+    table = temp_dir / "cells.tsv"
+    table.write_text(CELLS, encoding="utf-8")
+
+    result, out = _import("dataframe", written, "obs", table, "-i", "cell")
+
+    assert result.exit_code == 0, _out(result)
+    _same_frame(_read(out).obs, _pandas_frame(table, "cell"))
+
+
+@pytest.mark.parametrize(
+    "name, header, sep",
+    [
+        ("one.tsv", "cell\n", "\t"),
+        ("one.csv", "cell\n", ","),
+        ("both.tsv", 'cell\t"a,b"\n', "\t"),
+        ("both.txt", '"a\tb",cell\n', ","),
+    ],
+)
+def test_a_header_of_both_delimiters_or_neither_goes_by_the_extension(temp_dir, name, header, sep):
+    """A header of one column holds neither delimiter, and a quoted name
+    may hold the other one; the extension then decides, `.tsv` and `.tab`
+    a tab and anything else a comma."""
+    from adata.formats.table import scan_table
+
+    table = temp_dir / name
+    row = sep.join(["c0"] + ["1"] * header.count(sep))
+    table.write_text("\n" + header + row + "\n")
+    assert scan_table(table, delimiter=None).delimiter == sep
 
 
 def test_categorical_overrides_still_apply(written, temp_dir):

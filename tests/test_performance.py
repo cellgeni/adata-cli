@@ -2183,6 +2183,68 @@ def test_streaming_export_sparse_costs_far_less_than_loading_the_matrix(
 
 
 # ---------------------------------------------------------------------------
+# a sparse subset holds its block, not int64 copies of it
+#
+# The block is read at the floor (`SPARSE_BLOCK_BYTES`) for Lustre's sake;
+# what is made of it must not be a multiple of it.
+
+
+@pytest.mark.parametrize("keep", ["neither", "obs", "var", "both"])
+def test_a_sparse_subset_holds_its_block_and_a_piece_not_int64_copies_of_the_block(
+    tmp_path, monkeypatch, keep
+):
+    """The block was sized at 8 bytes an entry, float32 data and int32
+    indices, as it is read, but `take` then made int64 copies of all of it
+    at once: positions, the indices widened to int64 through the remap,
+    each entry's row, and the entries kept. A block's peak was about twice
+    its bytes with an obs selection and four times with a var selection.
+    And the block before was still held while the next was read, half a
+    block more whatever the selection: 1.6 times with none. `take` now works a piece of the
+    block at a time, and the block is let go before the next is read: the
+    peak is the block, a piece, and the writers' units."""
+    import h5py
+
+    from adata.core import subset
+
+    floor, piece = 8 << 20, 1 << 14
+    monkeypatch.setattr(subset, "SPARSE_BLOCK_BYTES", floor)
+    monkeypatch.setattr(subset, "TAKE_PIECE_ENTRIES", piece)
+    n_obs, n_var = 4000, 2000
+    matrix = sparse.random(n_obs, n_var, density=0.5, format="csr", dtype=np.float32,
+                           random_state=np.random.default_rng(0))
+    assert matrix.indices.dtype == np.int32 and matrix.nnz * 8 > 3 * floor
+    source = tmp_path / "x.h5"
+    with h5py.File(source, "w") as f:
+        group = f.create_group("X")
+        group.attrs.update({"encoding-type": "csr_matrix", "encoding-version": "0.1.0",
+                            "shape": matrix.shape})
+        for name in ("data", "indices"):
+            group.create_dataset(name, data=getattr(matrix, name), chunks=(65536,))
+        group.create_dataset("indptr", data=matrix.indptr.astype(np.int64))
+    obs = np.arange(0, n_obs, 2) if keep in ("obs", "both") else None
+    var = np.arange(0, n_var, 3) if keep in ("var", "both") else None
+
+    with h5py.File(source, "r") as src, h5py.File(tmp_path / "out.h5", "w") as dst:
+        with count_allocations() as peak:
+            subset.subset_sparse_matrix_group(src["X"], dst, "X", obs, var, chunk_rows=16)
+        out = dst["X"]
+        got = sparse.csr_matrix(
+            (out["data"][...], out["indices"][...], out["indptr"][...]),
+            shape=tuple(out.attrs["shape"]),
+        )
+
+    expected = matrix[obs if obs is not None else slice(None)]
+    expected = expected[:, var] if var is not None else expected
+    assert (got != expected).nnz == 0 and got.nnz == expected.nnz
+    # A piece's copies are some 40 bytes an entry, and each of the
+    # outputs' `data` and `indices` holds a unit of 65,536 entries.
+    assert peak[0] <= floor + piece * 48 + (1 << 20), (
+        f"{keep}: a sparse subset peaked at {peak[0] / floor:.2f} times its "
+        f"{floor >> 20} MiB block"
+    )
+
+
+# ---------------------------------------------------------------------------
 # copying a store must stay inside its read budget
 #
 # `copy_dataset` sizes each read to TARGET_READ_BYTES. For variable-length

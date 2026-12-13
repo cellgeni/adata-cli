@@ -9,8 +9,10 @@ the source: `.npy` by numpy, Matrix Market by scipy, CSV against pandas'
 """
 
 import csv
+import gzip
 import io
 import json
+import re
 from pathlib import Path
 
 import h5py
@@ -284,6 +286,92 @@ class TestExportDataframe:
             pd.read_csv(io.StringIO(got), index_col=0),
             pd.read_csv(io.StringIO(back.to_csv(index_label="_index")), index_col=0),
         )
+
+
+    @pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
+    def test_an_output_ending_in_gz_is_gzipped_csv_that_pandas_reads(self, temp_dir, fmt):
+        """`-o obs.csv.gz` wrote plain CSV text under the gzip name, which
+        `gzip -d` refused and pandas, taking the compression from the name,
+        could not read. It is now gzipped, as `export sparse` gzips an
+        output ending in .gz, and holds what the plain export holds."""
+        obs = pd.DataFrame(
+            {
+                "cat": pd.Categorical(["a", "b", None, "a"]),
+                "f64": [0.5, np.nan, 2.5, 1e20],
+                "text": np.array(["x", "y,z", "é", ""], dtype=object),
+            },
+            index=[f"cell_{i}" for i in range(4)],
+        )
+        path = temp_dir / f"src.{fmt}"
+        source = ad.AnnData(obs=obs)
+        source.write_h5ad(path) if fmt == "h5ad" else source.write_zarr(path)
+        packed, plain = temp_dir / "obs.csv.gz", temp_dir / "obs.csv"
+
+        for out in (packed, plain):
+            result = runner.invoke(app, ["export", "dataframe", str(path), "obs", "-o", str(out)])
+            assert result.exit_code == 0, result.output
+
+        assert packed.read_bytes()[:2] == b"\x1f\x8b"
+        back = (ad.read_h5ad if fmt == "h5ad" else ad.read_zarr)(path).obs
+        text = gzip.decompress(packed.read_bytes()).decode("utf-8")
+        assert text == plain.read_text(encoding="utf-8") == _as_pandas_writes_it(back, "_index")
+        pd.testing.assert_frame_equal(
+            pd.read_csv(packed, index_col=0),
+            pd.read_csv(io.StringIO(back.to_csv(index_label="_index")), index_col=0),
+        )
+
+    @pytest.mark.parametrize("fmt", ["h5ad", "zarr"])
+    @pytest.mark.parametrize(
+        "column, member, values, message",
+        [
+            ("x", None, np.arange(3.0), "'obs/x' has 3 values, but the index of 'obs' has 5"),
+            ("x", None, np.arange(7.0), "'obs/x' has 7 values, but the index of 'obs' has 5"),
+            ("x", None, np.arange(10.0).reshape(5, 2), "'obs/x' has shape (5, 2)"),
+            ("pct[mt]", None, np.arange(3.0), "'obs/pct[mt]' has 3 values"),
+            ("cat", "codes", np.zeros(3, dtype=np.int8), "'obs/cat' has 3 values"),
+            ("whole", "mask", np.zeros(4, dtype=bool), "'obs/whole' has 4 values"),
+        ],
+        ids=["short", "long", "2-D", "bracketed-name", "categorical", "nullable"],
+    )
+    def test_a_column_that_is_not_one_value_a_row_is_refused_before_writing(
+        self, temp_dir, fmt, column, member, values, message
+    ):
+        """A column shorter than the index ended the CSV at its own length,
+        with exit 0; a 2-D one was flattened and cut to the index's length,
+        a row's second value written as the next row's. Each is refused,
+        naming the column, before the output exists. anndata, the oracle,
+        refuses to read either store."""
+        from adata.storage import create_dataset, open_store
+
+        obs = pd.DataFrame(
+            {
+                "x": np.arange(5.0),
+                "pct[mt]": np.arange(5.0),
+                "cat": pd.Categorical(list("aabbc")),
+                "whole": pd.array([1, None, 3, 4, 5], dtype="Int64"),
+            },
+            index=[f"c{i}" for i in range(5)],
+        )
+        path = temp_dir / f"src.{fmt}"
+        source = ad.AnnData(obs=obs)
+        source.write_h5ad(path) if fmt == "h5ad" else source.write_zarr(path)
+        with open_store(path, "r+") as store:
+            parent = store.root["obs"] if member is None else store.root["obs"][column]
+            name = column if member is None else member
+            attrs = dict(parent[name].attrs)
+            del parent[name]
+            replaced = create_dataset(parent, name, data=values)
+            replaced.attrs.update(attrs)
+        with pytest.raises(ValueError):
+            (ad.read_h5ad if fmt == "h5ad" else ad.read_zarr)(path)
+        out = temp_dir / "obs.csv"
+
+        result = runner.invoke(app, ["export", "dataframe", str(path), "obs", "-o", str(out)])
+
+        assert result.exit_code == 1
+        assert message in " ".join(re.sub(r"\x1b\[[0-9;]*m", "", result.output).split())
+        assert not out.exists()
+        assert sorted(p.name for p in temp_dir.iterdir()) == [path.name]
 
 
 class TestExportValidation:

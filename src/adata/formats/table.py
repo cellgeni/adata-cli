@@ -183,13 +183,26 @@ class TableScan:
 
 
 def _rows(
-    path: Path, delimiter: str, block_bytes: int
+    path: Path,
+    delimiter: Optional[str],
+    block_bytes: int,
+    *,
+    sniffed: Optional[List[str]] = None,
 ) -> Iterator[Tuple[int, List[List[str]]]]:
-    """Blocks of parsed rows, each with the file line number of its first."""
+    """Blocks of parsed rows, each with the file line number of its first.
+
+    A `delimiter` of None is taken from the first block (`delimiter_of`),
+    and appended to `sniffed`: the file is read for it no more than it is
+    read anyway.
+    """
     line = 1
     first = True
     with open_binary(path) as fh:
         for block in iter_line_blocks(fh, block_bytes):
+            if delimiter is None:
+                delimiter = delimiter_of(path, block)
+                if sniffed is not None:
+                    sniffed.append(delimiter)
             # A byte order mark, as Excel saves CSV, is not part of the first field.
             text = block.decode("utf-8-sig" if first else "utf-8")
             first = False
@@ -277,11 +290,38 @@ def _kind(column: Column) -> str:
     return "uint" if column.wide else "int"
 
 
+#: Extensions of a tab-separated table, `.gz` aside.
+TAB_EXTENSIONS = (".tsv", ".tab")
+
+
+def delimiter_of(path: Path, head: bytes) -> str:
+    """The delimiter of the table at `path`, a comma or a tab, from `head`,
+    its first lines (inflated, if it is gzipped).
+
+    The header line decides when it holds one and not the other, since
+    extensions lie: `export dataframe` writes CSV whatever the output is
+    called, so a `.tsv` it wrote holds commas. Holding both or neither (a
+    table of one column), the name does: a tab for `.tsv` and `.tab`,
+    gzipped or not, and a comma for anything else.
+
+    `import dataframe` read every file as comma-separated, so a `.tsv`
+    became one column of whole lines.
+    """
+    name = Path(path).name.lower()
+    if name.endswith(".gz"):
+        name = name[:-3]
+    header = head.lstrip(b"\r\n").split(b"\n", 1)[0]
+    tabs, commas = b"\t" in header, b"," in header
+    if tabs != commas:
+        return "\t" if tabs else ","
+    return "\t" if name.endswith(TAB_EXTENSIONS) else ","
+
+
 def scan_table(
     path: Path,
     *,
     index: Optional[str] = None,
-    delimiter: str = ",",
+    delimiter: Optional[str] = ",",
     select: Optional[Tuple[str, str]] = None,
     names: Optional[Sequence[str]] = None,
     on_index: Optional[Callable[[List[str]], None]] = None,
@@ -291,7 +331,8 @@ def scan_table(
     """Pass 1: the header, the row count and each column's type.
 
     `index` names the column that becomes the row names (the first, if not
-    given). `select=(column, value)` also records the rows where that column
+    given). A `delimiter` of None is a comma or a tab, as the file's first
+    lines say (`delimiter_of`). `select=(column, value)` also records the rows where that column
     holds that value. `names` are the columns of a file with no header line,
     such as Space Ranger 1's `tissue_positions_list.csv`. `on_index` is
     given each block's index values, in file order, so a caller can match
@@ -311,7 +352,8 @@ def scan_table(
     n_rows = 0
     index_chars = 0
     at = -1
-    for start, rows in _rows(path, delimiter, block_bytes):
+    sniffed: List[str] = []
+    for start, rows in _rows(path, delimiter, block_bytes, sniffed=sniffed):
         if not columns:
             if header is None:
                 rows = [row for row in rows if row]
@@ -354,7 +396,10 @@ def scan_table(
         columns = [Column(name, seen=set() if distinct else None) for name in header if name != index]
     return TableScan(
         path=path,
-        delimiter=delimiter,
+        # A file of no lines, its names given, says nothing: its name does.
+        delimiter=delimiter if delimiter is not None else (
+            sniffed[0] if sniffed else delimiter_of(path, b"")
+        ),
         header=header,
         index=index,
         n_rows=n_rows,
