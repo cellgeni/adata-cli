@@ -56,7 +56,10 @@ version bump.
 - [x] Matrix Market workers (#179): ordered multi-member gzip and span
   parsing. Review fixes: one triple per input block again (a by-gene import
   had made 40–64× more scratch writes). Errors are reported per 256 KiB span,
-  the same at any `--threads`, and this is documented.
+  the same at any `--threads`, and this is documented. Job S then measured
+  span parsing on workers 4–7× slower than one thread for `import sparse` on
+  a busy farm node, mostly in the kernel, so the reader parses on the caller
+  again; formatting an export keeps its workers.
 - [x] Sparse read sizing (#184): source reads coalesce toward 32 MiB, with
   sort and bucket batches unchanged. Review fixes: widened copies count
   against the budget, and the cast check holds its read, not its casts

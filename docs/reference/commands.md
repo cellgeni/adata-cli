@@ -947,10 +947,12 @@ text, Zarr outputs and partial chunk overwrites use the ordinary writer, as
 does every dataset with one worker. Copying compressed chunks without
 re-encoding them (HDF5's object-copy path) does not need workers.
 
-Matrix Market imports parse bounded pieces of each text block on the
-workers; gzip input still inflates on the caller, and each block's entries
-are gathered back on the caller, so the two input passes and their scratch
-writes are the same at any `--threads`. The entry lines are checked 256 KiB
+Matrix Market imports (`import sparse`, and `convert` from `10x-mtx` and
+`parse`) read, inflate and parse their text on the calling thread at any
+`--threads`, so the two input passes and their scratch writes are the same
+at any count. Parsing on workers was tried and dropped: on a busy farm node,
+4 and 8 workers made `import sparse` 4 to 7 times slower than one, most of
+the time spent in the kernel. The entry lines are checked 256 KiB
 of whole lines at a time, in file order (a 16 MiB input block holding a
 longer line is checked whole), and the first piece with a problem is the
 one reported. Within a piece, the fields on each line are counted first,

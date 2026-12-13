@@ -72,8 +72,10 @@ METADATA_BYTES = 1 << 16
 #: Entries read from a stored matrix per block, when writing one out.
 EXPORT_BLOCK_ENTRIES = 1 << 20
 
-# A command's shared worker allowance pays for text, temporary numpy
-# arrays, Python tokens on the overflow path, and completed results.
+# Entry lines are checked a span at a time, in file order. A span's parse
+# needs at most PARSE_EXPANSION times its bytes: the text, temporary numpy
+# arrays, Python tokens on the overflow path, and its result. Formatting
+# tasks are paid for from a command's shared worker allowance.
 PARSE_TASK_BYTES = 1 << 18
 PARSE_EXPANSION = 32
 FORMAT_TASK_ENTRIES = 1 << 13
@@ -321,10 +323,10 @@ def _parse_entries(item) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _parse_spans(block: bytes) -> list:
-    """Split one bounded input block; unusually long lines run alone.
+    """Split one bounded input block into spans of whole lines.
 
-    Plan offsets before submitting: a long line must not enter a queue
-    reserved for short tasks. It retains B9's original line limit.
+    A block holding a line longer than a span is one span, checked whole.
+    It retains B9's original line limit.
     """
     spans, start = [], 0
     while start < len(block):
@@ -355,10 +357,15 @@ def iter_entries(
     number of entries against the count it gives.
 
     One triple per input block, at any thread count. The block is parsed in
-    spans (`_parse_spans`), on workers when there are any, and the spans'
-    entries are gathered back here in file order. Yielded span by span, a
-    file not grouped by output row took one bucket write per span instead of
-    one per block: 157 scratch writes where 4 had done (`BucketSorter.add`).
+    spans (`_parse_spans`), on the caller, and the spans' entries are
+    gathered in file order. Yielded span by span, a file not grouped by
+    output row took one bucket write per span instead of one per block: 157
+    scratch writes where 4 had done (`BucketSorter.add`).
+
+    Spans are not parsed on workers. Each allocates and frees its arrays,
+    and on 4 to 8 threads at once a shared farm node spent more time in the
+    kernel than in Python. Nine of twelve runs of `import sparse` on a 1 GB
+    `.mtx.gz` took 2,600 to 4,700 s, against 440 to 610 s on one thread.
     """
     seen = 0
     value_dtype = np.float64 if header.field == "real" else np.int64
@@ -373,9 +380,7 @@ def iter_entries(
             if block is None:
                 break
             newlines = block.count(b"\n")
-            spans = _parse_spans(block)
-            task_bytes = max((end - start for start, end in spans), default=0) * PARSE_EXPANSION + (1 << 16)
-            tasks = _parse_tasks(block, header, line, spans)
+            tasks = _parse_tasks(block, header, line, _parse_spans(block))
             # Room for the block's entries; each span's arrays are let go
             # once copied in. Every bound holds: an entry is a line of two
             # fields and a space at least, so four bytes with its newline
@@ -388,19 +393,15 @@ def iter_entries(
                 np.empty(room, dtype=value_dtype),
             )
             filled = 0
-            # Drain this input block before reading another. That keeps
-            # gzip inflation on the caller and preserves error order even
-            # if a later read fails while an earlier parse is still busy.
-            with closing(workers.ordered_map(_parse_entries, tasks, task_bytes=task_bytes)) as parsed:
-                for part in parsed:
-                    n = part[0].size
-                    seen += n
-                    if seen > header.nnz:
-                        break
-                    for into, piece in zip(gathered, part):
-                        into[filled:filled + n] = piece
-                    filled += n
-                    del part, piece
+            for part in map(_parse_entries, tasks):
+                n = part[0].size
+                seen += n
+                if seen > header.nnz:
+                    break
+                for into, piece in zip(gathered, part):
+                    into[filled:filled + n] = piece
+                filled += n
+                del part, piece
             line += newlines
             if seen > header.nnz:
                 break

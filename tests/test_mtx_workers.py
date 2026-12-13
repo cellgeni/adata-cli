@@ -100,7 +100,7 @@ def test_an_empty_member_stream_is_a_complete_gzip_file(tmp_path, level):
 @pytest.mark.parametrize("threads", [1, 4])
 @pytest.mark.parametrize("field", ["integer", "real", "pattern"])
 @pytest.mark.parametrize("gzipped", [False, True])
-def test_parallel_parsing_matches_scipy_across_task_and_input_blocks(tmp_path, threads, field, gzipped):
+def test_parsing_matches_scipy_across_spans_and_input_blocks_at_any_thread_count(tmp_path, threads, field, gzipped):
     path = tmp_path / "counts.mtx"
     lines = [f"%%MatrixMarket matrix coordinate {field} general", "% comment", "", "4 3 37"]
     for i in range(37):
@@ -131,26 +131,7 @@ def test_the_same_first_error_reaches_one_and_four_workers(tmp_path, bad):
     assert errors[0] == errors[1]
 
 
-def test_a_later_faster_parse_error_cannot_hide_an_earlier_error(tmp_path, monkeypatch):
-    path = tmp_path / "bad.mtx"
-    path.write_text("%%MatrixMarket matrix coordinate integer general\n2 2 4\n1 1 1\n1 1\n2 2 2\n2 2 2 2\n")
-    monkeypatch.setattr(mtx, "PARSE_TASK_BYTES", 11)
-    original, later = mtx._parse_entries, threading.Event()
-
-    def parse(item):
-        if item[2] == 3:
-            assert later.wait(5)
-        else:
-            later.set()
-        return original(item)
-
-    monkeypatch.setattr(mtx, "_parse_entries", parse)
-    with workers.configure(4) as run, pytest.raises(ValueError, match="line 4 does not hold 3 fields"):
-        list(mtx.iter_entries(mtx.read_header(path)))
-    assert run.reserved == 0
-
-
-def test_a_long_line_keeps_the_audited_limit_and_runs_inline_when_it_cannot_fit(tmp_path):
+def test_a_long_line_keeps_the_audited_limit_and_is_parsed_whole(tmp_path):
     path = tmp_path / "long.mtx"
     path.write_text("%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 " + " " * 200 + "1 7\n")
     with workers.configure(4, byte_budget=1000) as run:
@@ -159,7 +140,13 @@ def test_a_long_line_keeps_the_audited_limit_and_runs_inline_when_it_cannot_fit(
     assert parts[0][2].tolist() == [7]
 
 
-def test_reading_and_writing_stays_on_the_caller_while_cpu_tasks_use_workers(tmp_path, monkeypatch):
+def test_parsing_reading_and_writing_stay_on_the_caller_while_formatting_uses_workers(tmp_path, monkeypatch):
+    """0.18's candidate parsed each span of the input on the workers. Each
+    span allocates and frees its arrays, and on 4 and 8 threads a busy farm
+    node spent more time in the kernel than in Python: `import sparse` of a
+    1 GB `.mtx.gz` ran 4 to 7 times slower than on one thread. Parsing now
+    stays on the caller at any `--threads`; formatting an export still uses
+    the workers."""
     path = tmp_path / "in.mtx"
     path.write_text("%%MatrixMarket matrix coordinate integer general\n1 1 30\n" + "1 1 7\n" * 30)
     caller, parsing, formatting = threading.get_ident(), set(), set()
@@ -188,7 +175,8 @@ def test_reading_and_writing_stays_on_the_caller_while_cpu_tasks_use_workers(tmp
     with workers.configure(4) as run:
         mtx.write_entries(Output(), mtx.iter_entries(mtx.read_header(path)))
         assert run.reserved == 0
-    assert parsing and formatting and caller not in parsing | formatting
+    assert parsing == {caller}
+    assert formatting and caller not in formatting
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
