@@ -468,11 +468,12 @@ byte allowance per task (input, workspace and result); every active map
 shares the command's budget. Keep HDF5 reads and writes on the caller,
 consume each block before the next, and close the iterator on early exit.
 
-Matrix Market parsing drains each bounded input block before reading
-another, so read errors cannot overtake earlier parse errors. The block's
-spans are gathered back into one triple on the caller, so the bucket
-scatter, which writes once per bucket a triple reaches, sees the same
-blocks at any thread count. Formatters
+Matrix Market parsing stays on the caller at any thread count. On
+workers, each span's arrays were allocated and freed on several threads at
+once, and on a busy farm node `import sparse` ran 4 to 7 times slower than
+on one thread, most of it in the kernel. A block's spans are gathered into
+one triple, since the bucket scatter writes once per bucket a triple
+reaches. Formatters
 preserve the containing block's float format when splitting tasks. Gzip
 text workers return complete deterministic members; the caller writes them
 in order. One worker keeps the ordinary gzip stream. Input inflation and

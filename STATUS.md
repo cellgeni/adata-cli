@@ -87,7 +87,9 @@ version bump.
     unchanged.
 - [x] The agreed CLI checked end to end on a trial build of all ten:
   sample conversion → concat → left and inner joins against anndata/pandas.
-  Recheck on the final candidate.
+  Rechecked on the final candidate (`91538a2`), with gzip outputs at 4
+  workers, a composite key, `set-index --keep-old` and a Matrix Market
+  round trip.
 - [x] Job R (736301) done: the direct reader is deferred from 0.18. Its
   Lustre O_DIRECT default matched h5py on raw reads of anndata-written stores,
   so `subset` gained nothing and `subset_var` used 2.8× the memory. Reads are
@@ -96,9 +98,9 @@ version bump.
 - [x] Job T competitors written (#181): DuckDB CSV and fractional-MTX
   exporters, byte-identical to adata, plus `job_t.sh`. #182's DuckDB join is
   updated for the reviewed merge. Both stay open as benchmark-only probes.
-- [x] Job S script written (`codex/0.18-job-s`, not yet pushed): 0.17.13
-  against the candidate at 1/4/8 workers, Lustre and `/tmp`, three rounds,
-  outputs checked against the baseline.
+- [x] Job S script written (#193, benchmark-only): 0.17.14 against the
+  candidate at 1/4/8 workers, Lustre and `/tmp`, three rounds, outputs
+  checked against the baseline.
 - [x] Full CI on the combined candidate (`45245e3`), then Jobs S and T on
   the farm (13 December). The bar: ≥1.5× speed or ≤½ peak memory on both
   tiers with equal output. The measurements are on the Performance on
@@ -118,6 +120,10 @@ version bump.
   workflow lint, container; then `release/0.18.0`.
 - [ ] Possible follow-up: sub-slab tiling for dense imports, so `convert
   --dense` can compress on workers.
+- [ ] Possible follow-up: Matrix Market parsing on workers, only once the
+  kernel time is explained (most likely each span's arrays allocated and
+  freed on several threads at once). Job S `spatial_mtx` (110898) has the
+  runs: 3,100–7,600 s of system time at 4–8 workers, 22–40 s at one.
 - [ ] With `--no-auto-categorical`, a merged text column with gaps stays a
   `nullable-string-array`, which needs anndata 0.11 or later. This is
   documented; confirm the choice before release.

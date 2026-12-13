@@ -342,10 +342,11 @@ These are easy to break without any test noticing straight away:
   `task_bytes` bound for input, workspace and result. Reservations share one
   command budget and remain held while results wait or are being consumed.
   Close the iterator on early exit, and do not retain yielded blocks.
-  Matrix Market parsing drains each bounded input block before reading
-  another, so read errors cannot overtake earlier parse errors, and gathers
-  the block's spans back into one triple on the caller: the bucket scatter
-  writes once per bucket a triple reaches, at any thread count. Formatters
+  Matrix Market parsing stays on the caller: on workers, each span's
+  arrays allocated and freed on several threads at once made `import
+  sparse` 4 to 7 times slower on a busy farm node. A block's spans are
+  gathered into one triple, since the bucket scatter writes once per
+  bucket a triple reaches. Formatters
   preserve the containing block's float format when splitting tasks. A
   gzip text worker returns a complete member; only the caller writes it.
 
