@@ -78,6 +78,31 @@ below are October's.
 
 ## Follow-ups noticed
 
+- From the 0.18 integration review's defects, fixed on the 0.17 line
+  (`fix/0.17-review-defects`):
+  - `export dataframe -o x.tsv` still writes commas, CSV whatever the
+    name. `import dataframe` now reads such a file by its header, so the
+    round trip holds; writing tabs to a `.tsv` or `.tab` output is a change
+    of behaviour, for 0.18.
+  - `import dataframe` decides a table's delimiter by its header line, and
+    by its name when the header holds tabs and commas both: so a
+    tab-separated `.txt` whose column names hold commas (`age, years`) is
+    read as CSV. Comparing the fields the header and the first row give
+    under each delimiter would settle it.
+  - `codex/0.18`'s `subset.prune_colors` sets the encoding of a single
+    colour made a list, but still forwards the 0-d source's `()` chunks
+    and shards, so a Zarr subset there fails as 0.17.14's did. Merging
+    `main` into 0.18 brings this fix; `inner.py` creates the array without
+    them already.
+  - `_SparseOutput.take` now works 65,536 entries at a time, and the block
+    is let go before the next is read: a subset's peak is its block and
+    about 2.5 MB, where it was up to four blocks. Within a piece the int64
+    copies remain (positions, the remap's widened indices, each entry's
+    row); the remap in the indices' own dtype and row counts by
+    `np.add.reduceat` would take most of them away.
+  - 0.18's #184 counts widened indices against recast's and concat's read
+    floor. On 0.17 those read `--chunk` entries with no byte floor, so
+    there is nothing for the widening to undercount against.
 - From wave 4 of the December audit fixes (0.17.14):
   - The image's Debian packages come from snapshot.debian.org as it stood
     at `DEBIAN_SNAPSHOT`, and take Debian's fixes only when the snapshot

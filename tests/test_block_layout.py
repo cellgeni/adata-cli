@@ -109,6 +109,47 @@ def test_a_subset_in_tiny_blocks_matches_anndata(tmp_path, monkeypatch, fmt, lay
     assert_matches_anndata(read_anndata(out), source, obs, var)
 
 
+@pytest.mark.parametrize("layout", ["csr", "csc"])
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr3"])
+def test_a_block_taken_a_few_entries_at_a_time_matches_anndata(tmp_path, monkeypatch, fmt, layout):
+    """`take` made int64 copies of a whole block at once, several times the
+    block's bytes; it now works a piece of `TAKE_PIECE_ENTRIES` at a time.
+    With pieces of three entries a major is cut across pieces and a piece
+    spans several majors, and subset and split still give what anndata's
+    own slicing gives."""
+    from adata.core import subset
+
+    monkeypatch.setattr(subset, "TAKE_PIECE_ENTRIES", 3)
+    pieces = []
+    cut = subset._take_pieces
+
+    def recorded(*args):
+        for piece in cut(*args):
+            pieces.append(piece)
+            yield piece
+
+    monkeypatch.setattr(subset, "_take_pieces", recorded)
+    source = rich_anndata(layout, seed=5)
+    src = write_store(source, tmp_path, fmt)
+    obs = [0, 1, 2, 5, 9, 10, 11, 17, 23, 28, 29]
+    var = [0, 3, 4, 8]
+    out = backend_path(tmp_path, fmt, "out")
+
+    ok("subset", src, "-o", out, "--obs", _names(tmp_path, "c", "c", obs),
+       "--var", _names(tmp_path, "g", "v", var))
+    assert_matches_anndata(read_anndata(out), source, obs, var)
+    starts = [i for i, j, _, _ in pieces]
+    assert any(j - i > 1 for i, j, _, _ in pieces), "no piece spans majors"
+    assert len(starts) > len(set(starts)), "no major is cut across pieces"
+
+    parts = tmp_path / "parts"
+    ok("split", src, "--by", "group", "-o", parts, "--no-manifest")
+    labels = source.obs["group"].astype(str).to_numpy()
+    for label in set(labels):
+        got = read_anndata(parts / f"{label}{src.suffix}")
+        assert_matches_anndata(got, source, obs=np.flatnonzero(labels == label))
+
+
 # h5ad's chunks and anndata 0.13's shards: the other formats' units are
 # cut by the same code, and `test_subset_oracle` splits them.
 @pytest.mark.parametrize("layout", ["csr", "csc", "dense"])
