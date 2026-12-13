@@ -7,6 +7,7 @@ moves; the plan of record for the current item is in the section below.
 
 | Version | What | Issues |
 |---|---|---|
+| 0.17.15 | Fixes found in the 0.18 review: `export dataframe` gzips a `.gz` output, refuses a column that is not one value a row, and reads a categorical with millions of categories a window at a time (4.27M cell ids had taken 0.74 GB); `import dataframe` reads a `.tsv` as tab-separated; `subset` keeps a one-colour palette in Zarr; a sparse `subset` block no longer peaks at up to four times its bytes | #187, #194, #196 |
 | 0.17.14 | December audit fixes, wave 4 (CI and packaging): the image for linux/arm64 as well as amd64, with an SBOM, provenance and pinned Debian packages, and Quay given the image that ran; CI on Python 3.14 and macOS, every integration test run, a skip it does not allow fails it, coverage to Codecov by OIDC; the package claims only what is tested (Linux and macOS, 3.12-3.14, no `py.typed`) and builds with its own uv_build | #146, #147 |
 | 0.17.13 | December audit fixes, wave 3 (streaming): reads bounded by bytes, not by what a file claims (text decoded value by value; fixed-width text, MTX lines and the names a converter holds whole within set limits, crafted claims refused); converters write each Zarr chunk once, MuData reads sparse blocks bounded in bytes, text copied from Zarr to h5ad compressed; the streaming transpose no longer slows with the square of its nonzeros, `split` into many groups no longer holds every cell per group, a numeric `in` list in one pass | #143, #144, #145 |
 | 0.17.12 | December audit fixes, wave 2 (fidelity): `concat` pads an outer join as anndata does (NaN in dense matrices, var columns before `--merge`, a text column's missing value); queries of thousands of terms; names files with a byte-order mark; `split` names in every script, long labels cut; float16 sparse matrices widened, `--make-unique` names kept for export, Flex target sets, quoted MTX names, loom graphs checked first; the image on typer 0.29, rich 15 and numpy 2.5 | #141, #142, #159 |
@@ -172,8 +173,7 @@ below are October's.
 
 ## Follow-ups noticed
 
-- From the 0.18 integration review's defects, fixed on the 0.17 line
-  (`fix/0.17-review-defects`):
+- From the 0.18 integration review's defects, fixed in 0.17.15 (#194):
   - `export dataframe -o x.tsv` still writes commas, CSV whatever the
     name. `import dataframe` now reads such a file by its header, so the
     round trip holds; writing tabs to a `.tsv` or `.tab` output is a change
@@ -197,18 +197,8 @@ below are October's.
   - 0.18's #184 counts widened indices against recast's and concat's read
     floor. On 0.17 those read `--chunk` entries with no byte floor, so
     there is nothing for the widening to undercount against.
-- From 0.18's text-export comparison (Job T, run 12130108), fixed on the
-  0.17 line (`fix/0.17-category-labels`, PR_LINK), for 0.17.15:
-  - For the changelog, under Fixed: **Text from a categorical with many
-    categories no longer holds its whole dictionary** (PR_LINK). `export
-    dataframe`, and every reader of a column as text (`subset`'s names, the
-    10x, MTX, loom and SCope exporters), read a categorical's labels whole
-    on its first block and held them to the end, so memory grew with the
-    number of categories, not with `--chunk`: exporting obs with a column
-    of 4,268,662 cell ids peaked at 0.74 GB. A dictionary that would take
-    more than 8 MiB once read is now read for 65,536 rows at a time, only
-    the labels their codes use. 2,000,000 cell ids export in 126 to 191 MB,
-    where they took 503 to 628 MB, and the CSV is unchanged.
+- From 0.18's text-export comparison (Job T, run 12130108), fixed in
+  0.17.15 (#196):
   - Measured with 2,000,000 rows, each with its own label, at `--chunk
     10000` (macOS, wall time and peak RSS). Codes shuffled over the labels,
     as a concat leaves ids that end in their sample's name, cost time: each
