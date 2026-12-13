@@ -718,6 +718,14 @@ jobs:
       - name: Install dependencies (frozen)
         run: uv sync --extra dev --frozen
 
+      # R's Matrix::readMM, the way Seurat users read Matrix Market, reads
+      # the multi-member gzip that 0.18's Matrix Market workers write. Its
+      # case skips without Rscript, and the check below refuses a skip.
+      - name: Install R and its Matrix package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core r-cran-matrix
+
       - name: Run external reader tests
         env:
           # An environment that will not build must fail the job, not skip.
