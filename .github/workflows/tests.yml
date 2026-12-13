@@ -31,7 +31,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        # Every Python the classifiers name, and 3.14 since 0.17.14: the
+        # pickle reader overrides pure-Python pickle._Unpickler's opcodes and
+        # reads its private stacks, which a new Python may change (F233).
+        python-version: ["3.12", "3.13", "3.14"]
 
     name: tests (py${{ matrix.python-version }})
 
@@ -77,7 +80,7 @@ jobs:
             exit 1
           fi
 
-      # The cost guards (`perf`) run in the job below, at the same time.
+      # The cost guards (`perf`) run in a job of their own, at the same time.
       - name: Run tests with coverage
         run: |
           uv run pytest -v -W default tests/ -m "not integration and not perf" \
@@ -95,6 +98,7 @@ jobs:
           files: pytest-results-py${{ matrix.python-version }}.xml
           check_name: Test Results (py${{ matrix.python-version }})
 
+      # The `coverage` job below sends these to Codecov.
       - name: Upload coverage artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -106,12 +110,56 @@ jobs:
             pytest-results-py${{ matrix.python-version }}.xml
           retention-days: 30
 
+  # Coverage to Codecov, from the unit suite's legs. Up to 0.17.13 each leg
+  # uploaded without a token, which Codecov refuses for this repository
+  # ("Token required"), and `fail_ci_if_error: false` hid that on every run
+  # (F238). Codecov takes the run's OIDC token instead, so there is no
+  # secret to keep, and an upload that fails now fails the run. This job
+  # alone may ask GitHub for that token; the tests above run without it.
+  #
+  # It runs for a push to a branch and for a pull request, and so in no
+  # run publish.yml starts (a tag pushed, or a dispatch from any ref): a
+  # release needs no upload. GitHub gives no OIDC token to a pull request
+  # from a fork or from Dependabot, whose runs have a read-only token, so
+  # those skip it too; the coverage floor above still holds them.
+  coverage:
+    needs: [tests]
+    if: >-
+      ${{ (github.event_name == 'pull_request'
+           || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')))
+      && github.actor != 'dependabot[bot]'
+      && !github.event.pull_request.head.repo.fork }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    name: coverage upload
+
+    permissions:
+      contents: read
+      id-token: write   # Codecov's OIDC upload
+
+    steps:
+      # Codecov reads the commit and the files' paths from the checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-py*
+          path: coverage
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        if: always()
         with:
-          files: coverage.xml
-          fail_ci_if_error: false
+          use_oidc: true
+          fail_ci_if_error: true
+          # The action downloads Codecov's CLI, and checks its signature;
+          # left to itself it takes the newest, which could then fail this
+          # job with nothing changed here. Dependabot does not read this
+          # pin: move it by hand.
+          version: v11.3.2
+          directory: coverage
+          disable_search: false
 
   # The cost guards: what an operation reads, writes and holds, counted
   # rather than timed (tests/test_performance.py, and the few `perf` tests
@@ -128,7 +176,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13"]
+        # The unit suite's Pythons: a new one can change what an operation
+        # holds (3.14's I/O buffers are 16 times 3.13's).
+        python-version: ["3.12", "3.13", "3.14"]
 
     name: cost guards (py${{ matrix.python-version }})
 
@@ -173,6 +223,52 @@ jobs:
           name: perf-py${{ matrix.python-version }}
           path: perf-results-py${{ matrix.python-version }}.xml
           retention-days: 30
+
+  # The tests whose outcome depends on the filesystem, on macOS. F082's
+  # tests of an output that is its input in another case skip unless the
+  # filesystem folds case, as macOS's does and Linux's does not, so up to
+  # 0.17.13, with Ubuntu alone, they never ran anywhere (F236). Here they
+  # must: the job fails if any case skips. With them run staging's renames
+  # and locks, the Zarr guard's case-folded metadata names, and split's
+  # output names. Not the whole suite: the Ubuntu jobs run that.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    name: write safety on macOS
+
+    permissions:
+      contents: read
+
+    env:
+      UV_PYTHON: "3.13"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "0.13.1"
+          enable-cache: false
+
+      - name: Install dependencies (frozen)
+        run: uv sync --extra dev --frozen
+
+      - name: Run the write-safety tests
+        run: |
+          uv run --frozen pytest -v -W default -m "not integration and not perf" \
+            tests/test_write_safety.py tests/test_staging.py \
+            tests/test_zarr_safety.py tests/test_split_names.py \
+            --junitxml=macos-results.xml
+
+      - name: Confirm every case ran, the case-insensitive ones among them
+        if: always()
+        run: |
+          python3 .github/scripts/check_ran.py macos-results.xml --at-least 351 \
+            --must-pass test_a_case_only_alias_of_the_input_is_refused \
+            --must-pass test_split_will_not_write_a_group_over_its_input_in_another_case
 
   # What `pip install pyadata-cli` gets today, not what uv.lock pins. 0.7.0
   # to 0.17.2 imported click, which typer had stopped installing in 0.26, so
@@ -246,10 +342,11 @@ jobs:
 
   # publish.yml, quay-on-tag.yml and benchmark.yml run only on a tag, so no
   # pull request runs them. actionlint parses every workflow as GitHub will
-  # and shellchecks its scripts; zizmor audits them for injection, unpinned
-  # actions and excess permissions. Both are pinned, but zizmor's online
-  # audits still ask GitHub, and a new advisory against a pinned action
-  # fails this job.
+  # and shellchecks its scripts; zizmor audits them, and Dependabot's
+  # config, for injection, unpinned actions and excess permissions; and
+  # each action's own action.yml is read for the Node.js it runs on. All
+  # are pinned, but zizmor's online audits and the runtime check still ask
+  # GitHub, and a new advisory against a pinned action fails this job.
   #
   # Not on a tag: there this workflow runs inside publish.yml, and the
   # release PR has already been linted. A new advisory, or GitHub's API
@@ -281,46 +378,280 @@ jobs:
           # Read-only. The online audits ask GitHub whether each pinned commit
           # belongs to its action and whether that version has an advisory.
           GH_TOKEN: ${{ github.token }}
-        run: uvx zizmor==1.31.1 --format github .github/workflows
+        run: uvx zizmor==1.31.1 --format github .github
 
-  # The Docker image, built and run as quay-on-tag.yml will push it, but not
-  # pushed. On a tag this workflow runs inside publish.yml, so an image that
-  # does not build or run stops the release before PyPI has it.
+      # GitHub retires old Node.js runtimes, and an action still on one
+      # stops every job that uses it, publish.yml's included. Up to 0.17.11
+      # every Node-based action here was on node20 (F232).
+      - name: No action runs on a retired Node.js
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --no-project --with pyyaml==6.0.3 python .github/scripts/check_action_runtimes.py
+
+  # The Docker image, built and checked as quay-on-tag.yml will push it,
+  # but not pushed. On a tag this workflow runs inside publish.yml, so an
+  # image that does not build or run stops the release before PyPI has it.
+  #
+  # Every step quay-on-tag.yml runs before Quay's login is here too, word
+  # for word and in order (tests/test_packaging.py checks it), among this
+  # job's own, so a pull request runs everything a release does but the
+  # login and the copy to Quay, which it rehearses with --dry-run. One
+  # build makes both platforms, arm64 under QEMU, with an SBOM and
+  # provenance, and pushes them to a registry of the job's own: the runner's
+  # Docker holds one platform at a time and drops attestations. Each
+  # platform is then run from there. Up to 0.17.13 the image was amd64
+  # alone, with no SBOM, and neither extra was run.
   image:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     name: container image
 
     permissions:
       contents: read
+
+    services:
+      registry:
+        image: registry:3.1.4@sha256:638d463b27fba27db23aede408d3460dbf887a5062d5035d05cfeea5505df1e7
+        ports:
+          - 5000:5000
+
+    env:
+      PLATFORMS: linux/amd64,linux/arm64
+      CANDIDATE: localhost:5000/adata-cli:candidate
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # A release is given its version, already checked against
+      # pyproject.toml; here it is read from there.
+      - name: The version this builds
+        run: echo "VERSION=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
 
+      # QEMU runs arm64's build steps, and its image, on this amd64 runner.
+      # Its binaries come from the image named here, pinned as the base is;
+      # no cache, which a release job must not restore.
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+          cache-image: false
+
+      # network=host: the builder runs in a container of its own, and
+      # reaches the registry service only through the runner's network.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+
+      # Docker's own reading of .dockerignore: the context, copied whole
+      # into an empty image and written out here.
+      - name: The build context holds only what the image needs
+        run: |
+          printf 'FROM scratch\nCOPY . /\n' > "$RUNNER_TEMP/context.Dockerfile"
+          docker buildx build --file "$RUNNER_TEMP/context.Dockerfile" \
+            --output "type=local,dest=$RUNNER_TEMP/context" .
+          du -sh "$RUNNER_TEMP/context"
+          found=$(cd "$RUNNER_TEMP/context" && find . -mindepth 1 -maxdepth 1 \
+            | sed 's#^\./##' | LC_ALL=C sort | tr '\n' ' ')
+          expected=".python-version LICENSE README.md pyproject.toml src uv.lock "
+          if [ "$found" != "$expected" ]; then
+            echo "::error::the build context holds $found; expected $expected"
+            exit 1
+          fi
+          if find "$RUNNER_TEMP/context" -name __pycache__ | grep -q .; then
+            echo "::error::the build context holds compiled Python"
+            exit 1
+          fi
+
+      # :latest is the newest final release. Up to 0.17.4 it moved for any
+      # tag without a hyphen, which takes in 1.0.0rc1 and a backport tagged
+      # after a later release. Those keep their own tag and leave :latest be.
+      - name: Is this the newest release?
+        id: latest
+        # GitHub runs a bare `run:` without pipefail, which would let a failed
+        # ls-remote pass for "no newer release" and leave :latest behind.
+        run: |
+          set -o pipefail
+          newest=$(git ls-remote --tags --refs origin \
+            | sed 's#.*refs/tags/##' \
+            | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+            | sort -V | tail -n 1)
+          echo "newest release: ${newest:-none}; this one: $VERSION"
+          if [ "$VERSION" = "$newest" ]; then
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The labels the image carries (version, revision, source and so on),
+      # and the tags a release copies it to.
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: quay.io/cellgeni/adata-cli
+          tags: |
+            type=raw,value=${{ env.VERSION }}
+            type=raw,value=latest,enable=${{ steps.latest.outputs.latest == 'true' }}
+
+      # No cache from earlier runs, and no secret or token: the context is a
+      # path, so the action passes the build no GitHub token, and nothing has
+      # logged in to Quay yet.
       - name: Build
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: Dockerfile
-          load: true
-          tags: adata-cli:candidate
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: ${{ env.CANDIDATE }}
+          labels: ${{ steps.meta.outputs.labels }}
+          sbom: generator=docker/buildkit-syft-scanner:1.13.0@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+          provenance: mode=max
 
-      - name: The image runs, as its own user and as the caller's
+      # The check the release makes of each Quay tag after its copy, made
+      # here of the job's registry, so a pull request tries it first: the
+      # raw manifest a name gives back hashes to the digest that was built.
+      - name: The registry gives back the digest that was built
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          version=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)
-          bash .github/scripts/smoke-image.sh adata-cli:candidate "$version"
+          for tag in "$CANDIDATE" "$CANDIDATE@$DIGEST"; do
+            pushed="sha256:$(docker buildx imagetools inspect --raw "$tag" | sha256sum | cut -d' ' -f1)"
+            if [ "$pushed" != "$DIGEST" ]; then
+              echo "::error::$tag names $pushed, not $DIGEST, which was built"
+              exit 1
+            fi
+          done
 
-  # Builds a store with each pinned anndata release and checks the CLI against
-  # it. Split out because it assembles six environments with uv, which needs
-  # the network and is far slower than the unit suite.
+      # The SBOM is syft's reading of each platform's image, so it also
+      # says what is installed: the package at this version, both extras,
+      # and each Debian package at the version the Dockerfile pins.
+      - name: Each platform's SBOM lists the package, the extras and the pinned Debian packages
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "$CANDIDATE@$DIGEST" \
+            --format '{{ json .SBOM }}' > "$RUNNER_TEMP/sbom.json"
+          python3 - <<'PY'
+          import json, os, sys
+          sboms = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "sbom.json")))
+          # The versions apt installs pin, read a word at a time: comment lines
+          # dropped and continued lines joined, as Docker does, then split into
+          # commands, an apt command's options anywhere and `-o` taking the next
+          # word, as apt does. (A pattern for that is ambiguous, and can backtrack
+          # exponentially.) tests/test_packaging.py runs this step.
+          dockerfile = "".join(line for line in open("Dockerfile") if not line.lstrip().startswith("#"))
+          commands = dockerfile.replace("\\\n", " ")
+          for separator in ("&&", ";", "|"):
+              commands = commands.replace(separator, "\n")
+          pinned = {}
+          for command in commands.splitlines():
+              words = command.split()
+              if words[:1] == ["RUN"]:
+                  words = words[1:]
+              if words[:1] in (["apt"], ["apt-get"]):
+                  plain, rest = [], iter(words[1:])
+                  for word in rest:
+                      if word == "-o":
+                          next(rest, None)
+                      elif not word.startswith("-"):
+                          plain.append(word)
+                  if plain[:1] == ["install"]:
+                      pinned.update(word.split("=", 1) for word in plain[1:] if "=" in word)
+          wanted = {"pyadata-cli": os.environ["VERSION"], "pandas": None, "scipy": None, "pyarrow": None, **pinned}
+          built = set(os.environ["PLATFORMS"].split(","))
+          if set(sboms) != built:
+              sys.exit(f"SBOMs for {sorted(sboms)}, but built {sorted(built)}")
+          for platform, sbom in sorted(sboms.items()):
+              found = {}
+              for package in sbom["SPDX"]["packages"]:
+                  found.setdefault(package["name"], set()).add(package.get("versionInfo"))
+              for name, want in wanted.items():
+                  if name not in found or (want and want not in found[name]):
+                      sys.exit(f"{platform}: the SBOM has {name} {sorted(found.get(name, []))}, not {want or 'any version'}")
+              print(f"{platform}: {len(sbom['SPDX']['packages'])} packages, all of {sorted(wanted)} as pinned")
+          PY
+
+      - name: The image runs on each platform, as its own user and as the caller's
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          for platform in ${PLATFORMS//,/ }; do
+            echo "::group::$platform"
+            bash .github/scripts/smoke-image.sh "$CANDIDATE@$DIGEST" "$VERSION" "$platform"
+            echo "::endgroup::"
+          done
+
+      # The pull request's own steps from here. First the copy a release
+      # makes, as quay-on-tag.yml's last step makes it, but with --dry-run:
+      # it finds the index that ran and shows what Quay would be given,
+      # without credentials.
+      - name: The copy a release makes, without pushing
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          args=()
+          while read -r tag; do
+            if [ -n "$tag" ]; then args+=(--tag "$tag"); fi
+          done <<< "$TAGS"
+          docker buildx imagetools create --dry-run "${args[@]}" "$CANDIDATE@$DIGEST" \
+            > "$RUNNER_TEMP/index.json"
+          python3 - <<'PY'
+          import json, os, sys
+          index = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "index.json")))
+          platforms = {
+              f"{m['platform']['os']}/{m['platform']['architecture']}"
+              for m in index["manifests"] if m.get("platform", {}).get("os") != "unknown"
+          }
+          attestations = [m for m in index["manifests"] if m.get("platform", {}).get("os") == "unknown"]
+          built = set(os.environ["PLATFORMS"].split(","))
+          if platforms != built or len(attestations) != len(built):
+              sys.exit(f"Quay would get {sorted(platforms)} and {len(attestations)} attestations")
+          print(f"Quay would get {sorted(platforms)}, each with its attestations")
+          PY
+
+      # Each extra converting in the image, on each platform, with the
+      # suite's fixtures as input and anndata reading back the output. Not
+      # in the release job, which installs nothing.
+      - name: Set up uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: "0.13.1"
+          enable-cache: false
+
+      - name: Install dependencies (frozen)
+        run: uv sync --extra dev --frozen
+
+      - name: Each extra converts in the image on each platform
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          ADATA_IMAGE="$CANDIDATE@$DIGEST" \
+            uv run pytest -v -W default tests/test_image.py -m integration \
+            --junitxml=image-results.xml
+
+      # Both extras on both platforms. A case skips when no image is named,
+      # and a skip passes as surely as a pass, so none may skip.
+      - name: Confirm every case ran
+        if: always()
+        run: python3 .github/scripts/check_ran.py image-results.xml --at-least 4
+
+  # Builds a store with each anndata release that tests/reference_stores.py
+  # pins, 0.7.8 to 0.13, and checks the CLI against it:
+  # test_anndata_versions.py reads each one, and from 0.8 has the release
+  # read back what subset, convert, split and concat write;
+  # test_concat_versions.py has it read back concat's joins. Up to 0.17.13
+  # the latter ran in no job (F241). A job of its own because it assembles
+  # an environment per release with uv, which needs the network and is far
+  # slower than the unit suite.
   compatibility:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    name: anndata 0.8-0.13 compatibility
+    name: anndata 0.7.8-0.13 compatibility
 
     permissions:
       contents: read
@@ -344,32 +675,32 @@ jobs:
           # otherwise a broken pin leaves it green having checked nothing.
           ADATA_REQUIRE_VERSION_FIXTURES: "1"
         run: |
-          uv run pytest -v -W default tests/test_anndata_versions.py \
-            -m integration --junitxml=compat-results.xml
+          uv run pytest -v -W default -m integration \
+            tests/test_anndata_versions.py tests/test_concat_versions.py \
+            --junitxml=compat-results.xml
 
-      - name: Confirm the compatibility cases actually ran
+      # A marker typo or a collection mistake would make the step above pass
+      # while running nothing, and a skip passes as surely as a pass. The
+      # only skips allowed are anndata 0.7's, which predates what adata
+      # writes and so only has its stores read, and that of the one test
+      # about nullable columns, for the releases that wrote none.
+      - name: Confirm the compatibility cases ran
         if: always()
         run: |
-          # Belt and braces: a marker typo or a collection mistake would make
-          # the step above pass while executing nothing at all.
-          python - <<'EOF'
-          import sys, xml.etree.ElementTree as ET
-          root = ET.parse("compat-results.xml").getroot()
-          suite = root.find("testsuite") if root.tag == "testsuites" else root
-          total = int(suite.get("tests", 0))
-          skipped = int(suite.get("skipped", 0))
-          ran = total - skipped
-          print(f"{ran} compatibility cases ran ({skipped} skipped of {total})")
-          if ran < 150:
-              sys.exit(f"expected at least 150 cases to run, got {ran}")
-          EOF
+          python3 .github/scripts/check_ran.py compat-results.xml --at-least 304 \
+            --skip-allowed "anndata 0\.7 cannot read the current encoding" \
+            --skip-allowed "this release did not write a nullable column"
 
-  # scanpy and PyTables read the 10x files `convert` writes, and scanpy is
-  # the reference for what it reads. Each runs in its own uv environment.
+  # Each converter checked by the reader people use for its format, each
+  # reader in its own uv environment: scanpy for 10x and MTX, PyTables for
+  # Cell Ranger's HDF5, loompy's validator and anndata for looms, squidpy
+  # and 10x's own recipes for Visium and Xenium, and so on
+  # (test_external_readers.py, and test_loom.py's check of the looms the
+  # audit fixes write, which up to 0.17.13 ran in no job: F241).
   external-readers:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    name: 10x h5 against scanpy and PyTables
+    name: converters against external readers
 
     permissions:
       contents: read
@@ -392,21 +723,16 @@ jobs:
           # An environment that will not build must fail the job, not skip.
           ADATA_REQUIRE_VERSION_FIXTURES: "1"
         run: |
-          uv run pytest -v -W default tests/test_external_readers.py \
-            -m integration --junitxml=external-results.xml
+          uv run pytest -v -W default -m integration \
+            tests/test_external_readers.py tests/test_loom.py \
+            --junitxml=external-results.xml
 
-      - name: Confirm the cases actually ran
+      # Up to 0.17.13 this passed once 8 cases had run, while a case whose
+      # oracle failed to import skipped, so most of the job could skip and
+      # stay green (F239). Every case must run now.
+      - name: Confirm every case ran
         if: always()
-        run: |
-          python - <<'PY'
-          import sys, xml.etree.ElementTree as ET
-          root = ET.parse("external-results.xml").getroot()
-          suite = root.find("testsuite") if root.tag == "testsuites" else root
-          ran = int(suite.get("tests", 0)) - int(suite.get("skipped", 0))
-          print(f"{ran} external reader cases ran")
-          if ran < 8:
-              sys.exit(f"expected at least 8 cases to run, got {ran}")
-          PY
+        run: python3 .github/scripts/check_ran.py external-results.xml --at-least 52
 
   # The unit suite once more, on the lowest version of each direct dependency
   # that pyproject.toml allows. The jobs above install the lock, which holds
@@ -421,8 +747,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every Python the classifiers name: an old release may have wheels
-        # for one and not the next.
+        # Not 3.14: three floors predate it and have no wheels for it
+        # (scipy 1.15, pyarrow 18 and shapely 2.0.6; the first with them are
+        # 1.16.1, 22 and 2.1.2), so on 3.14 no installer picks them.
         python-version: ["3.12", "3.13"]
 
     name: tests at the dependency floors (py${{ matrix.python-version }})
@@ -431,22 +758,50 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # uv.lock's history, for when it last changed (below).
+          fetch-depth: 0
 
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           version: "0.13.1"
           enable-cache: true
 
-      # Resolved apart from uv.lock, so that each direct dependency is at its
-      # floor and the rest at their newest, as a pip install would give.
-      - name: Install the lowest versions pyproject.toml allows
+      # Each direct dependency at its floor, and everything else held still.
+      # Up to 0.17.13 the rest was resolved afresh, at the newest version on
+      # the day, so a release of any package this project does not name could
+      # turn this job red with no change here (F240). Now every package
+      # uv.lock pins is at the lock's version, as in the other jobs, and one
+      # the lock lacks (click, which only typer's floor needs) as it was when
+      # uv.lock last changed. They move when the lock does, in a pull request.
+      # Should the lock come to pin a package that needs a newer release of a
+      # direct dependency than its floor, the resolution below fails, on
+      # that pull request: raise the floor, with its reason, or hold the
+      # package back in the lock.
+      - name: When uv.lock last changed
+        id: locked
         run: |
-          uv venv --python ${{ matrix.python-version }}
+          at=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd -- uv.lock)
+          if [ -z "$at" ]; then
+            echo "::error::uv.lock has no history in this checkout"
+            exit 1
+          fi
+          echo "uv.lock last changed at $at"
+          echo "at=$at" >> "$GITHUB_OUTPUT"
+
+      - name: Install the lowest versions pyproject.toml allows
+        env:
+          LOCKED_AT: ${{ steps.locked.outputs.at }}
+          PYTHON_VERSION: ${{ matrix.python-version }}
+        run: |
+          uv venv --python "$PYTHON_VERSION"
+          uv export --frozen --all-extras --no-hashes --no-emit-project -o locked.txt
+          python3 .github/scripts/floor_pins.py locked.txt > constraints.txt
           uv pip compile pyproject.toml --all-extras --resolution lowest-direct \
-            --python-version ${{ matrix.python-version }} -o floors.txt
+            --constraint constraints.txt --exclude-newer "$LOCKED_AT" \
+            --python-version "$PYTHON_VERSION" -o floors.txt
           uv pip sync floors.txt
           uv pip install --no-deps -e .
-          .venv/bin/python .github/scripts/check_floors.py
+          .venv/bin/python .github/scripts/check_floors.py --locked locked.txt
 
       # The pickle extra allows pandas 2.2.3, below the dev extra's 3.0, so
       # this runs pandas 3.0; tests/test_external_readers.py converts under

@@ -33,6 +33,18 @@ The image runs under any user id and on a read-only root filesystem: a
 Singularity or Apptainer bind of your home directory cannot shadow its
 packages, and Python's caches go to `/tmp`.
 
+From 0.17.14 each release is built for `linux/amd64` and `linux/arm64`
+(Graviton, Ampere, Apple silicon), and Docker pulls the one for your
+machine. Each carries an SBOM, listing every Python and Debian package in
+it, and the provenance of its build:
+
+{% raw %}
+```bash
+docker buildx imagetools inspect quay.io/cellgeni/adata-cli:<version> \
+    --format '{{ json .SBOM }}'
+```
+{% endraw %}
+
 From 0.17.5 it runs as an unprivileged user (uid 10001, working directory
 `/home/adata`) rather than root when nothing says otherwise. Singularity and
 Apptainer always run it as you. With Docker, the user it runs as has to be

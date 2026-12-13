@@ -128,18 +128,21 @@ def sample_sparse_csc_h5ad(temp_dir):
         var_names = ["gene_1", "gene_2", "gene_3", "gene_4"]
         var.create_dataset("var_names", data=np.array(var_names, dtype="S"))
 
-        # Create CSC sparse matrix (same logical matrix as CSR, transposed)
+        # Create CSC sparse matrix
         # Matrix (3x4):
         # [[1.0, 0.0, 3.0, 0.0],
         #  [0.0, 0.0, 4.0, 5.0],
         #  [2.0, 0.0, 0.0, 6.0]]
+        # Up to 0.17.13 `indices` and `indptr` here described seven entries
+        # (and an indptr one column too long) for `data`'s six, which no
+        # test noticed until one read the matrix with scipy (F235).
         X = f.create_group("X")
         X.attrs["encoding-type"] = "csc_matrix"
         X.attrs["shape"] = (3, 4)
 
         data = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], dtype=np.float32)
-        indices = np.array([0, 2, 2, 2, 1, 1, 2], dtype=np.int32)
-        indptr = np.array([0, 1, 1, 3, 5, 7], dtype=np.int32)
+        indices = np.array([0, 2, 0, 1, 1, 2], dtype=np.int32)
+        indptr = np.array([0, 2, 2, 4, 6], dtype=np.int32)
 
         X.create_dataset("data", data=data)
         X.create_dataset("indices", data=indices)

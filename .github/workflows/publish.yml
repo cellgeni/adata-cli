@@ -116,12 +116,17 @@ jobs:
 
   test:
     uses: ./.github/workflows/tests.yml # zizmor: ignore[self-repository] actionlint 1.7 predates $/
-    # A called workflow gets no more than its caller grants, and the unit
-    # job in tests.yml writes a check run and comments on pull requests.
+    # A called workflow gets no more than its caller grants, and one whose
+    # jobs ask for more fails as it starts. The unit job in tests.yml writes
+    # a check run and comments on pull requests, and its `coverage` job asks
+    # for an OIDC token, for Codecov. That job runs only for a push to a
+    # branch or a pull request, so in no run of this workflow, and each of
+    # the others names its own permissions, without the token.
     permissions:
       contents: read
       checks: write
       pull-requests: write
+      id-token: write
 
   build:
     needs: [test]
