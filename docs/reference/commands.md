@@ -630,7 +630,7 @@ a failed `create --force` leaves the old store as it was.
 
 | Subcommand | Produces | Accepts |
 |---|---|---|
-| `dataframe` | CSV | any dataframe path (`obs`, `var`, `raw/var`, …) |
+| `dataframe` | CSV, or `.csv.gz` | any dataframe path (`obs`, `var`, `raw/var`, …) |
 | `array` | `.npy` | any dense array |
 | `sparse` | `.mtx`, or `.mtx.gz` | CSR/CSC groups |
 | `dict` | JSON | any group or scalar |
@@ -638,6 +638,7 @@ a failed `create --force` leaves the old store as it was.
 
 ```bash
 adata export dataframe data.h5ad obs -o obs.csv
+adata export dataframe data.h5ad obs -o obs.csv.gz
 adata export dataframe data.h5ad obs --columns cluster,n_counts --head 100
 adata export sparse data.h5ad X -o matrix.mtx
 adata export array data.h5ad obsm/X_umap > umap.npy
@@ -661,12 +662,16 @@ otherwise takes its format from the output's extension. `export dataframe`,
 alike. An export whose reader stops early (`| head`) ends quietly, with exit
 code 0, as every command does.
 
-`export dataframe` checks `--columns` before it writes anything, and ends
-each line in `\n` alone. It writes what pandas' `to_csv` writes for the
-frame anndata reads, with two differences: the index column is headed with
-the name the store gives the index (`_index` where anndata recorded none,
-for which pandas leaves the cell empty), and a float NaN is written `nan`,
-where pandas writes an empty field. pandas reads both as it reads its own.
+`export dataframe` checks `--columns` before it writes anything, and
+refuses, naming it, a column that is not one value a row of the index: one
+shorter or longer than the index, or 2-D, which anndata would not read
+either. It ends each line in `\n` alone, and gzips an output whose name
+ends in `.gz`, as `export sparse` does. It writes what pandas' `to_csv`
+writes for the frame anndata reads, with two differences: the index column
+is headed with the name the store gives the index (`_index` where anndata
+recorded none, for which pandas leaves the cell empty), and a float NaN is
+written `nan`, where pandas writes an empty field. pandas reads both as it
+reads its own.
 On `export dataframe` and `export sparse`, `--head 0` writes the header and
 nothing else; a negative `--head` is refused.
 
@@ -816,7 +821,11 @@ store's axes (obs, var, raw's var): the import keeps a count per row, and a
 file of a few bytes could otherwise claim millions. Both are refused before
 the store is copied.
 
-For `dataframe`: the CSV is read in two streaming passes, and each column is
+For `dataframe`: the file is comma- or tab-separated, as its header line
+says when it holds commas or tabs and not both; otherwise a `.tsv` or `.tab`
+name (gzipped or not) means tabs, and any other name commas. So a `.tsv`
+that `export dataframe` wrote, which holds commas, imports as it was
+written. The file is read in two streaming passes, and each column is
 typed as `pandas.read_csv` types it: integers, floats (a missing value makes
 an integer column float64, with NaN), True/False as bool, and text
 otherwise. A number is what pandas reads as one, so a label such as `1_1`
@@ -1101,6 +1110,10 @@ whole one at a time:
 - A sparse matrix in `subset` and `split` is read about as many entries a
   block as `--chunk` rows hold on average, in either layout; a column of a
   CSC matrix holding more, a gene expressed in every cell, is read in parts.
+  What a block's entries are made into for each output (their positions,
+  their columns renumbered, the entries kept) is made 65,536 entries at a
+  time, so a block costs its read and about 2.5 MB more, with or without a
+  selection.
   A MuData conversion, which has no `--chunk`, reads 32 MiB of `data` and
   `indices` a block, the least `subset` reads (or a row's entries, if a
   row holds more on average).

@@ -304,6 +304,12 @@ def prune_colors(uns: Any, pruned: Pruned) -> None:
         attrs = dict(current.attrs)
         backend = _target_backend(uns)
         kw = dataset_create_kwargs(current, target_backend=backend, dst_parent=uns)
+        if scalar:
+            # A 0-d Zarr array's chunks (and a v3 one's shards) are `()`,
+            # which zarr refuses for the one-element array: the subset
+            # failed with "chunks has 0 dimensions but shape has 1".
+            kw.pop("chunks", None)
+            kw.pop("shards", None)
         del uns[key]
         ds = create_dataset(uns, key, data=values, **fit_chunks(kw, values.shape, backend=backend))
         copy_attrs(attrs, ds.attrs, target_backend=backend)
@@ -704,7 +710,29 @@ class _SparseOutput:
         block_data: np.ndarray,
     ) -> None:
         """Append the entries of `rows` in `[lo, hi)`, the span the block
-        holds from `lo`; `at` is the first row's position in the output."""
+        holds from `lo`; `at` is the first row's position in the output.
+
+        A piece of `TAKE_PIECE_ENTRIES` at a time (`_take_pieces`): a row cut
+        across pieces stays open between them, as one read in parts does.
+        """
+        for i, j, piece_lo, piece_hi in _take_pieces(rows, indptr, lo, hi, TAKE_PIECE_ENTRIES):
+            self._take(
+                at + i, rows[i:j], indptr, piece_lo, piece_hi,
+                block_indices[piece_lo - lo : piece_hi - lo],
+                block_data[piece_lo - lo : piece_hi - lo],
+            )
+
+    def _take(
+        self,
+        at: int,
+        rows: np.ndarray,
+        indptr: np.ndarray,
+        lo: int,
+        hi: int,
+        block_indices: np.ndarray,
+        block_data: np.ndarray,
+    ) -> None:
+        """`take`, for a piece."""
         starts = np.maximum(indptr[rows], lo) - lo
         lengths = np.minimum(indptr[rows + 1], hi) - lo - starts
         total = int(lengths.sum())
@@ -740,6 +768,45 @@ class _SparseOutput:
         self.indices.flush()
         self._close(self.n_out)
         self.indptr.flush()
+
+
+#: Entries of a block `_SparseOutput.take` handles at once. A block is read
+#: whole, at least `SPARSE_BLOCK_BYTES` of it; what `take` makes of the
+#: entries is several times their bytes: int64 positions, the minor indices
+#: widened to int64 through the remap, the row each entry belongs to, and
+#: the entries kept. Made of a whole block, they took a subset's peak to
+#: about twice the block's bytes with an obs selection, and four times with
+#: a var selection. Made a piece at a time, they hold about 2.5 MB.
+TAKE_PIECE_ENTRIES = 1 << 16
+
+
+def _take_pieces(
+    rows: np.ndarray, indptr: np.ndarray, lo: int, hi: int, piece: int
+) -> Iterator[Tuple[int, int, int, int]]:
+    """`(i, j, piece_lo, piece_hi)` for each piece of a block: `rows[i:j]`,
+    whose entries lie in `[piece_lo, piece_hi)` of the block's `[lo, hi)`,
+    no more than `piece` of them. A row holding more is cut into parts of
+    `piece` entries (then `j` is `i + 1`). One piece, the block's own span,
+    when the block holds no more than `piece`.
+    """
+    starts = np.maximum(indptr[rows], lo)
+    stops = np.minimum(indptr[rows + 1], hi)
+    ends = np.cumsum(stops - starts)
+    if not ends.size or int(ends[-1]) <= piece:
+        yield 0, len(rows), lo, hi
+        return
+    i, n = 0, len(rows)
+    while i < n:
+        before = int(ends[i - 1]) if i else 0
+        j = int(np.searchsorted(ends, before + piece, side="right"))
+        if j > i:
+            yield i, j, int(starts[i]), int(stops[j - 1])
+            i = j
+            continue
+        first, last = int(starts[i]), int(stops[i])
+        for part in range(first, last, piece):
+            yield i, i + 1, part, min(part + piece, last)
+        i += 1
 
 
 def subset_sparse_matrix_group(
@@ -925,6 +992,9 @@ def fan_out_sparse_matrix(
             at, rows = _selected(out.selection, first, stop)
             if rows.size:
                 out.take(at, rows, indptr, lo, hi, block_indices, block_data)
+        # Let go of the block before the next is read: still held, it sat
+        # beside the next one's reads, half a block more at the peak.
+        del block_indices, block_data
 
     for out in outputs:
         out.finish()

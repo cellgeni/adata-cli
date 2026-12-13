@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import csv
+import io
 import os
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
@@ -14,9 +15,15 @@ from adata.core.read import col_chunk_as_strings
 from adata.elements.read import dataframe_columns, element_len, resolve_index
 from adata.elements.write import write_mapping
 from adata.formats.common import _resolve, stdout_reader_may_stop
-from adata.formats.table import CATEGORY_CAP, TableScan, scan_table, write_table
+from adata.formats.table import (
+    CATEGORY_CAP,
+    TableScan,
+    scan_table,
+    write_table,
+)
+from adata.formats.textio import create_binary
 from adata.formats.validate import check_element_name, check_target, validate_dimensions
-from adata.storage import is_group
+from adata.storage import is_dataset, is_group
 from adata.util.markup import literal
 
 
@@ -35,8 +42,10 @@ def export_dataframe(
     a store may hold dataframes in obsm, varm, uns or raw as well.
 
     Everything that can be refused is checked before `out` is opened, so a
-    refusal leaves no partial file behind. Lines end in `\n` alone, and
-    `head=0` writes the header and no rows.
+    refusal leaves no partial file behind: a column that is not one value
+    a row of the index among them (`_check_column`). Lines end in `\n`
+    alone, and `head=0` writes the header and no rows. An `out` that ends
+    in `.gz` is gzipped, as `export sparse` gzips one.
     """
     group = _resolve(root, axis)
     if not is_group(group):
@@ -73,41 +82,76 @@ def export_dataframe(
         col_names.insert(0, index_name)
     else:
         col_names = [index_name] + [c for c in col_names if c != index_name]
+    for col in col_names[1:]:
+        _check_column(group, axis, col, n_rows)
 
     if head is not None:
         n_rows = min(n_rows, head)
 
     to_stdout = out is None or str(out) == "-"
-    out_fh = sys.stdout if to_stdout else open(out, "w", newline="", encoding="utf-8")
-    writer = csv.writer(out_fh, lineterminator="\n")
-
-    try:
-        with stdout_reader_may_stop():
-            writer.writerow(col_names)
-            cat_cache = {}
-
-            status_ctx = (
-                nullcontext()
-                if to_stdout
-                else console.status(f"[magenta]Exporting {literal(axis)} table to {literal(str(out))}...[/]")
+    with ExitStack() as files, stdout_reader_may_stop():
+        if to_stdout:
+            out_fh = sys.stdout
+        else:
+            binary = files.enter_context(
+                create_binary(Path(out), gzipped=Path(out).suffix == ".gz")
             )
+            # Closed before the file under it, so its last block is flushed
+            # into the gzip stream before the stream ends.
+            out_fh = files.enter_context(
+                io.TextIOWrapper(binary, encoding="utf-8", newline="")
+            )
+        writer = csv.writer(out_fh, lineterminator="\n")
+        writer.writerow(col_names)
+        cat_cache = {}
 
-            with status_ctx as status:
-                for start in range(0, n_rows, chunk_rows):
-                    end = min(start + chunk_rows, n_rows)
-                    if status:
-                        status.update(
-                            f"[magenta]Exporting rows {start}-{end} of {n_rows}...[/]"
-                        )
-                    cols_data: List[List[str]] = []
-                    for col in col_names:
-                        cols_data.append(
-                            col_chunk_as_strings(group, col, start, end, cat_cache)
-                        )
-                    writer.writerows(zip(*cols_data))
-    finally:
-        if not to_stdout:
-            out_fh.close()
+        status_ctx = (
+            nullcontext()
+            if to_stdout
+            else console.status(f"[magenta]Exporting {literal(axis)} table to {literal(str(out))}...[/]")
+        )
+
+        with status_ctx as status:
+            for start in range(0, n_rows, chunk_rows):
+                end = min(start + chunk_rows, n_rows)
+                if status:
+                    status.update(
+                        f"[magenta]Exporting rows {start}-{end} of {n_rows}...[/]"
+                    )
+                cols_data: List[List[str]] = []
+                for col in col_names:
+                    cols_data.append(
+                        col_chunk_as_strings(group, col, start, end, cat_cache)
+                    )
+                writer.writerows(zip(*cols_data))
+
+
+def _check_column(group: Any, axis: str, name: str, n_rows: int) -> None:
+    """Refuse a column that is not one value a row of the index.
+
+    Each block is read as rows `[start, end)` of every column, so a column
+    shorter than the index ended the CSV at its own length, with exit 0,
+    and a 2-D one was flattened and cut to the index's length: a row's
+    second value became the next row's. Of a categorical its codes are
+    checked, and of a nullable column its values and mask.
+    """
+    column = group[name]
+    parts = [column] if is_dataset(column) else [
+        column[member] for member in ("codes", "values", "mask") if member in column
+    ]
+    for part in parts:
+        shape = tuple(int(n) for n in part.shape)
+        if len(shape) != 1:
+            raise ValueError(
+                f"'{axis}/{name}' has shape {shape}, so it is no column of "
+                "a dataframe: a column holds one value a row."
+            )
+        if shape[0] != n_rows:
+            raise ValueError(
+                f"'{axis}/{name}' has {shape[0]:,} values, but the index of "
+                f"'{axis}' has {n_rows:,}: the dataframe is malformed, and "
+                "anndata would not read it either."
+            )
 
 
 def import_dataframe(
@@ -119,7 +163,8 @@ def import_dataframe(
     categorical: Optional[List[str]] = None,
     auto_categorical: bool = True,
 ) -> None:
-    """Replace a dataframe at `obj` with the contents of a CSV file.
+    """Replace a dataframe at `obj` with the contents of a CSV file, or a
+    tab-separated one (`table.delimiter_of`).
 
     `obj` is any dataframe path, not only "obs" or "var". The file is read
     in two passes through `formats.table`, so memory is set by its block,
@@ -191,7 +236,8 @@ def scan_dataframe(
     obj = check_target(obj, "dataframe")
     input_file = Path(input_file)
     stamp = _stamp(input_file)
-    scan = scan_table(input_file, index=index_column)
+    # A comma or a tab, as the file's header line says (`table.delimiter_of`).
+    scan = scan_table(input_file, index=index_column, delimiter=None)
     by_name = {column.name: column for column in scan.columns}
     if "" in by_name:
         raise ValueError(

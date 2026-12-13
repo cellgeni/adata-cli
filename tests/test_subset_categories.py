@@ -119,6 +119,27 @@ def test_colours_follow_anndatas_rule(tmp_path):
         assert f["uns/one_colors"].attrs["encoding-type"] == "string-array"
 
 
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr2", "zarr3"])
+def test_a_single_colour_in_any_store_becomes_a_list_anndata_reads(tmp_path, fmt):
+    """A Zarr store's 0-d `uns["<col>_colors"]` made `subset` fail with
+    "chunks has 0 dimensions but shape has 1 dimensions": its `()` chunks
+    were forwarded to the one-element array. And the array kept the
+    scalar's `string` encoding, which anndata read from Zarr as the text
+    "['red']"."""
+    from tests.perf_fixtures import write_anndata
+
+    obj = _store(tmp_path / "x.h5ad")
+    obj.uns["cell_type_colors"] = "red"
+    suffix = ".h5ad" if fmt == "h5ad" else ".zarr"
+    source = write_anndata(obj, tmp_path / f"in{suffix}", fmt)
+    out = tmp_path / f"sub{suffix}"
+    _ok("subset", source, "--obs-query", 'cell_type != "T"', "-o", out)
+    got = ad.read_zarr(out) if fmt != "h5ad" else ad.read_h5ad(out)
+    ref = obj[obj.obs["cell_type"] != "T"].copy()
+    assert list(got.uns["cell_type_colors"]) == list(ref.uns["cell_type_colors"]) == ["red"]
+    pd.testing.assert_frame_equal(got.obs, ref.obs)
+
+
 def test_a_column_name_in_obs_and_var_has_its_colours_narrowed_obs_then_var(tmp_path):
     rng = np.random.default_rng(0)
     obj = ad.AnnData(

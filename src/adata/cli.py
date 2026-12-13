@@ -1451,7 +1451,8 @@ def export_dataframe(
         ..., help="Path of the dataframe to export (e.g. 'obs', 'var', 'raw/var')"
     ),
     output: Path = typer.Option(
-        None, "--output", "-o", writable=True, help="Output CSV file path"
+        None, "--output", "-o", writable=True,
+        help="Output CSV file path; one ending in .gz is gzipped",
     ),
     columns: Optional[str] = typer.Option(
         None,
@@ -1471,10 +1472,11 @@ def export_dataframe(
     Export any dataframe-encoded group to CSV.
 
     Not limited to obs/var -- any path holding a dataframe works, including
-    ones under raw/, obsm/ or uns/.
+    ones under raw/, obsm/ or uns/. An output ending in .gz is gzipped.
 
     Examples:
         adata export dataframe data.h5ad obs --output obs.csv
+        adata export dataframe data.h5ad obs --output obs.csv.gz
         adata export dataframe data.h5ad var --columns gene_id,mean
         adata export dataframe data.h5ad raw/var --head 100
     """
@@ -1716,7 +1718,7 @@ def import_dataframe(
         ..., help="Dataframe path to create/replace (e.g. 'obs', 'var', 'raw/var')"
     ),
     input_file: Path = typer.Argument(
-        ..., help="Input CSV file", exists=True, readable=True
+        ..., help="Input CSV or TSV file, gzipped or not", exists=True, readable=True
     ),
     output: Optional[Path] = typer.Option(
         None,
@@ -1760,6 +1762,8 @@ def import_dataframe(
     """
     Import a CSV file as a dataframe.
 
+    A tab-separated file is read as one: the header line tells, or, if it
+    holds tabs and commas both or neither, a .tsv or .tab extension.
     A text column that repeats a value becomes a categorical, as anndata
     makes it; pass --no-auto-categorical to keep text as plain strings, or
     --categorical to make specific columns categoricals of their text,
