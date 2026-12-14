@@ -10,24 +10,19 @@ Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 
 ## 0.18.1
 
-One fix to 0.18.0's Matrix Market exports. A plain `.mtx` export is
-formatted on one thread again: 0.18.0 formatted it on its workers, where
-formatting gains little, and on a 4-vCPU machine `export sparse` to plain
-text took 23% longer than 0.17.15's. A gzip export keeps its workers, which
-run it 1.2 to 1.8 times as fast.
+One fix to 0.18.0's Matrix Market exports: a plain `.mtx` export, which
+0.18.0's workers slowed, is formatted on one thread again. A gzip export
+keeps its workers, which run it 1.2 to 1.8 times as fast.
 
 ### Fixed
 
 - **A plain Matrix Market export is no longer slowed by its workers**
-  ([#203](https://github.com/cellgeni/adata-cli/pull/203)). `export
-  sparse -o out.mtx`, and `convert --to 10x-mtx --compression none`,
-  formatted pieces of each block on the `--threads` workers. Formatting
-  gains at most 1.1 times on threads: with 8 workers on 11 cores it fell
-  behind one thread, and the release benchmark's 4-vCPU runner took 15.9 s
-  for `export-sparse` against 0.17.15's 13.0 s. Plain text is now
-  formatted on the calling thread at any `--threads`, with the same
-  output. `.mtx.gz`, and an MTX folder's files, which are gzipped by
-  default, still format and compress on the workers.
+  ([#203](https://github.com/cellgeni/adata-cli/pull/203)). 0.18.0
+  formatted plain text (`export sparse -o out.mtx`, `convert --to 10x-mtx
+  --compression none`) on the `--threads` workers, 23% slower than 0.17.15
+  on 4 vCPUs. It is formatted on one thread again, with the same
+  output; `.mtx.gz` and MTX folders, gzipped by default, still use the
+  workers.
 
 ## 0.18.0
 
