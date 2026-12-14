@@ -436,6 +436,82 @@ def test_the_release_notes_read_as_the_changelog_does(tmp_path):
         assert _rendered_on_github(notes) == _rendered_on_the_site(section), tag
 
 
+#: The words each part of a release section may hold, from 0.17.0 on.
+CAPS = {"summary": 70, "needs attention": 35, "entry": 60, "sub-bullet": 30}
+
+ATTENTION = "**Needs attention:**"
+
+
+def _words(markdown):
+    """Words as a reader counts them: a link's target is not read."""
+    return len(re.sub(r"\]\([^)]*\)", "]", markdown).split())
+
+
+def _parts(section):
+    """Each part of a release section that a cap applies to, as (kind, text):
+    the summary above the first heading, each item of its Needs attention
+    list, and each entry under a heading, whose own text leaves out its
+    sub-bullets."""
+    parts, items, summary = [], [], []
+    heading = under_heading = False
+    for token in MarkdownIt("commonmark").parse(section):
+        if token.type == "heading_open":
+            heading = under_heading = True
+        elif token.type == "heading_close":
+            heading = False
+        elif token.type == "list_item_open":
+            kind = "sub-bullet" if items else "entry" if under_heading else "needs attention"
+            items.append((kind, []))
+        elif token.type == "list_item_close":
+            kind, text = items.pop()
+            parts.append((kind, " ".join(text)))
+        elif token.type == "inline" and not heading:
+            if items:
+                items[-1][1].append(token.content)
+            elif under_heading:
+                parts.append(("entry", token.content))
+            elif token.content.strip() != ATTENTION:
+                summary.append(token.content)
+    return [("summary", " ".join(summary)), *parts]
+
+
+def test_each_release_section_from_0_17_is_short_enough_to_read():
+    """The sections of 0.17.0 to 0.18.0 grew until they were hard to read:
+    summaries listed every fix in up to 220 words, 0.17.5 ran to 2,700 words
+    over 59 entries, and 0.17.13's entries averaged 126 words, on scratch
+    layouts and HDF5 internals. Each part of a section now has a cap (the
+    shape is in AGENTS.md, under Releases); the detail belongs in the issue
+    or pull request an entry links."""
+    changelog = (ROOT / "docs" / "changelog.md").read_text()
+    split = re.split(r"^## (\S+)$", changelog, flags=re.M)[1:]
+    long = []
+    for tag, section in zip(split[::2], split[1::2]):
+        if tuple(int(n) for n in re.findall(r"\d+", tag)[:3]) < (0, 17, 0):
+            continue
+        for kind, text in _parts(section):
+            if (words := _words(text)) > CAPS[kind]:
+                long.append(f"{tag} {kind}, {words} words: {' '.join(text.split()[:8])} …")
+    assert len(split) > 40
+    assert not long, "\n".join(long)
+
+
+@pytest.mark.parametrize(
+    "section, kind, words",
+    [
+        ("A summary.\n\n### Fixed\n\n- **A lead** ([#1](https://e.org/1)). Text.\n",
+         "entry", [4]),
+        ("Sum.\n\n**Needs attention:**\n\n- One thing\n  to know.\n", "needs attention", [4]),
+        # A group's own text is its lead alone, not its sub-bullets.
+        ("Sum.\n\n### Fixed\n\n- **A group**:\n  - one fix;\n  - another.\n", "entry", [2]),
+        ("Sum.\n\n### Fixed\n\n- **A group**:\n  - one fix;\n  - another.\n", "sub-bullet", [2, 1]),
+        ("Two\nlines.\n\n**Needs attention:**\n\n- x\n\n### Fixed\n\n- y\n", "summary", [2]),
+    ],
+    ids=["entry", "needs-attention", "group-lead", "sub-bullets", "summary-leaves-the-label-out"],
+)
+def test_the_caps_count_each_part_of_a_section(section, kind, words):
+    assert [_words(text) for part, text in _parts(section) if part == kind] == words
+
+
 #: One case for each way the notes step reads a line: what Markdown joins,
 #: and what it keeps on a line of its own.
 SECTIONS = {
