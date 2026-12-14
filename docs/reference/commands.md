@@ -968,12 +968,15 @@ one reported. Within a piece, the fields on each line are counted first,
 then each is read as a number (an integer must fit int64), then the
 coordinates are checked to be whole and within the size line's dimensions;
 its entries are then counted against the size line's. The error reported is
-the same at any `--threads`. Exports format pieces of each matrix block on
-workers and, for gzip output, compress each piece into a complete gzip
-member. Members are written in order; decompressed text is identical to the
-one-worker output, including fractional values and large integers.
-Fractional formatting still spends time in Python and is not expected to
-scale like integer formatting. CSV formatting remains serial.
+the same at any `--threads`. A gzip export (`.mtx.gz`, and an MTX folder's
+files, gzipped by default) formats pieces of each matrix block on workers and
+compresses each piece into a complete gzip member; members are written in
+order, and the decompressed text is identical to the one-worker output,
+including fractional values and large integers. With 4 or 8 workers that ran
+1.2 to 1.8 times as fast. A plain `.mtx` is formatted on the caller at any
+`--threads`: formatting alone gained at most 1.1 times on workers, and on a
+4-vCPU runner 0.18.0's workers made it 23% slower. CSV formatting remains
+serial.
 
 ## Writing outputs
 

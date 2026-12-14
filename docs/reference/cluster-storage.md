@@ -366,7 +366,10 @@ Matrix Market, speed over 0.17.14 on the 6.7 GB store, Lustre / `/tmp`:
 | `import sparse` from `.mtx.gz`, parsing on the workers (dropped) | 1.12 / 1.15 | 0.21 / 0.22 | 0.53 / 0.15 |
 
 An export formats and gzips pieces of each block on the workers, and its
-output is the same text as with one. Parsing on the workers was dropped
+output is the same text as with one. A plain `.mtx` export gains little
+from them, since formatting alone gained at most 1.1 times, and on a 4-vCPU
+runner 0.18.0's workers made it 23% slower; from 0.18.1 it is formatted
+on the caller. Parsing on the workers was dropped
 before 0.18: each piece of text allocates and frees its own arrays, and
 with 4 or 8 threads doing so at once on a busy node, most of the run went
 to the kernel (3,100 to 7,600 s of system time, against 22 to 40 s on one
@@ -395,7 +398,8 @@ In order of what the measurements promise for the work:
    10x `.h5` back to h5ad spend 62 to 74% compressing on one core. Done in
    0.18 ([above](#worker-threads)).
 2. **Threaded gzip and faster number formatting** for Matrix Market and 10x MTX
-   output. 0.18 formats and gzips on the workers, 1.2 to 1.7 times as fast.
+   output. 0.18 formats and gzips on the workers, 1.2 to 1.7 times as fast;
+   plain text, which gains little, is formatted on one thread from 0.18.1.
 3. **A faster Matrix Market parser.** DuckDB parsed and sorted the same file
    5.8 times faster. Parsing on worker threads was tried for 0.18 and
    dropped ([above](#worker-threads)).

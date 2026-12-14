@@ -682,7 +682,7 @@ def _format_entries(item) -> Tuple[int, bytes]:
     rows, cols, values, pattern, integer_floats, level = item
     text = format_rows([rows + 1, cols + 1], None if pattern else values,
                        integer_floats=integer_floats)
-    return rows.size, text if level is None else gzip_member(text, level)
+    return rows.size, gzip_member(text, level)
 
 
 def _integer_floats(values: np.ndarray) -> bool:
@@ -703,7 +703,17 @@ def write_entries(
     pattern: bool = False,
     limit: Optional[int] = None,
 ) -> int:
-    """Write 1-based entry lines; stop after `limit` if given. Returns how many."""
+    """Write 1-based entry lines; stop after `limit` if given. Returns how many.
+
+    Pieces of each block are formatted and gzipped on the workers only when
+    `fh` takes gzip members. Plain text is formatted here at any thread
+    count: formatting gains little on threads, while compression, which
+    lets go of the interpreter's lock, runs in parallel. On plain `.mtx`
+    the workers gained at most 1.1 times on 11 cores, fell behind one
+    thread at 8, and made the benchmark's `export-sparse` 23% slower than
+    0.17.15 on a 4-vCPU runner; on `.mtx.gz`, 4 of them ran 1.7 to 1.8
+    times as fast on 11 cores, and 1.2 to 1.7 on the farm.
+    """
     written = 0
     for rows, cols, values in entries:
         if limit is not None:
@@ -711,7 +721,7 @@ def write_entries(
             if room <= 0:
                 break
             rows, cols, values = rows[:room], cols[:room], values[:room]
-        if workers.count() == 1:
+        if workers.count() == 1 or not isinstance(fh, GzipMembers):
             fh.write(format_rows([rows + 1, cols + 1], None if pattern else values))
             written += rows.size
             continue
@@ -719,16 +729,12 @@ def write_entries(
         # fractional block can contain whole floats printed in scientific
         # notation; a task containing only those must not switch to ints.
         whole = pattern or _integer_floats(values)
-        level = fh.level if isinstance(fh, GzipMembers) else None
         tasks = ((rows[lo:lo + FORMAT_TASK_ENTRIES], cols[lo:lo + FORMAT_TASK_ENTRIES],
-                  values[lo:lo + FORMAT_TASK_ENTRIES], pattern, whole, level)
+                  values[lo:lo + FORMAT_TASK_ENTRIES], pattern, whole, fh.level)
                  for lo in range(0, rows.size, FORMAT_TASK_ENTRIES))
         with closing(workers.ordered_map(_format_entries, tasks,
                                         task_bytes=FORMAT_TASK_ENTRIES * FORMAT_ENTRY_BYTES + (1 << 16))) as formatted:
             for n, payload in formatted:
-                if level is None:
-                    fh.write(payload)
-                else:
-                    fh.write_member(payload)
+                fh.write_member(payload)
                 written += n
     return written

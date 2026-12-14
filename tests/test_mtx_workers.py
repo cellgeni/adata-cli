@@ -140,13 +140,19 @@ def test_a_long_line_keeps_the_audited_limit_and_is_parsed_whole(tmp_path):
     assert parts[0][2].tolist() == [7]
 
 
-def test_parsing_reading_and_writing_stay_on_the_caller_while_formatting_uses_workers(tmp_path, monkeypatch):
-    """0.18's candidate parsed each span of the input on the workers. Each
-    span allocates and frees its arrays, and on 4 and 8 threads a busy farm
-    node spent more time in the kernel than in Python: `import sparse` of a
-    1 GB `.mtx.gz` ran 4 to 7 times slower than on one thread. Parsing now
-    stays on the caller at any `--threads`; formatting an export still uses
-    the workers."""
+@pytest.mark.parametrize("gzipped", [False, True], ids=["plain", "gzip"])
+def test_parsing_reading_and_writing_stay_on_the_caller_while_gzip_formatting_uses_workers(
+    tmp_path, monkeypatch, gzipped
+):
+    """Two regressions. 0.18's candidate parsed each span of the input on
+    the workers. Each span allocates and frees its arrays, and on 4 and 8
+    threads a busy farm node spent more time in the kernel than in Python:
+    `import sparse` of a 1 GB `.mtx.gz` ran 4 to 7 times slower than on one
+    thread. And 0.18.0 formatted plain `.mtx` on the workers too, where
+    they gain little: the benchmark's `export-sparse` took 23% longer than
+    0.17.15's on a 4-vCPU runner. Parsing stays on the caller, and so does
+    formatting plain text; only a gzip export formats and compresses its
+    members on the workers."""
     path = tmp_path / "in.mtx"
     path.write_text("%%MatrixMarket matrix coordinate integer general\n1 1 30\n" + "1 1 7\n" * 30)
     caller, parsing, formatting = threading.get_ident(), set(), set()
@@ -172,11 +178,18 @@ def test_parsing_reading_and_writing_stay_on_the_caller_while_formatting_uses_wo
     monkeypatch.setattr(mtx, "_parse_entries", parse)
     monkeypatch.setattr(mtx, "_format_entries", format_)
     monkeypatch.setattr(mtx, "iter_line_blocks", lines)
+    output = Output()
     with workers.configure(4) as run:
-        mtx.write_entries(Output(), mtx.iter_entries(mtx.read_header(path)))
+        fh = textio.GzipMembers(output, 6) if gzipped else output
+        assert mtx.write_entries(fh, mtx.iter_entries(mtx.read_header(path))) == 30
         assert run.reserved == 0
     assert parsing == {caller}
-    assert formatting and caller not in formatting
+    if gzipped:
+        assert formatting and caller not in formatting
+        assert gzip.decompress(output.getvalue()) == b"1 1 7\n" * 30
+    else:
+        assert not formatting and run._pool is None
+        assert output.getvalue() == b"1 1 7\n" * 30
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
