@@ -7,6 +7,7 @@ moves; the plan of record for the current item is in the section below.
 
 | Version | What | Issues |
 |---|---|---|
+| 0.18.0 | Sample names at `convert` (`--key`, `--index-unique`, `--label`, `--keep-obs-names`); `import dataframe --merge` attaches a CSV's columns by key, left or inner; `set-index`; `--threads` workers: gzip HDF5 outputs compressed on several cores (`convert --compression gzip` 1.8-3.1x at 4-8 workers), Matrix Market exports formatted and gzipped on them; `concat` and `recast` read sparse matrices 32 MiB at a time; `--dataset-key` names a plain HDF5 dataset | #168, #169, #173, #174, #175, #176, #177, #178, #179, #180, #184, #185 |
 | 0.17.15 | Fixes found in the 0.18 review: `export dataframe` gzips a `.gz` output, refuses a column that is not one value a row, and reads a categorical with millions of categories a window at a time (4.27M cell ids had taken 0.74 GB); `import dataframe` reads a `.tsv` as tab-separated; `subset` keeps a one-colour palette in Zarr; a sparse `subset` block no longer peaks at up to four times its bytes | #187, #194, #196 |
 | 0.17.14 | December audit fixes, wave 4 (CI and packaging): the image for linux/arm64 as well as amd64, with an SBOM, provenance and pinned Debian packages, and Quay given the image that ran; CI on Python 3.14 and macOS, every integration test run, a skip it does not allow fails it, coverage to Codecov by OIDC; the package claims only what is tested (Linux and macOS, 3.12-3.14, no `py.typed`) and builds with its own uv_build | #146, #147 |
 | 0.17.13 | December audit fixes, wave 3 (streaming): reads bounded by bytes, not by what a file claims (text decoded value by value; fixed-width text, MTX lines and the names a converter holds whole within set limits, crafted claims refused); converters write each Zarr chunk once, MuData reads sparse blocks bounded in bytes, text copied from Zarr to h5ad compressed; the streaming transpose no longer slows with the square of its nonzeros, `split` into many groups no longer holds every cell per group, a numeric `in` list in one pass | #143, #144, #145 |
@@ -35,7 +36,7 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
-### 0.18 (integration branch `codex/0.18`)
+### 0.18 (`codex/0.18`, released as 0.18.0 from `release/0.18.0`)
 
 The plan of record is `plans/0.18-release.md`. The ten feature PRs are merged
 into `codex/0.18` in dependency order, on the 0.17.13 baseline (`0d8c736`):
@@ -117,8 +118,10 @@ version bump.
   - Not adopted: the process formatter (#181) and DuckDB (#181, #182). The
     DuckDB join was not measured and stays a follow-on, with no new
     dependency.
-- [ ] Release gates in the plan: floors, fresh install, pinned readers, docs,
-  workflow lint, container; then `release/0.18.0`.
+- [x] Release gates in the plan: unit coverage, cost guards, Python
+  3.12-3.14, floors, fresh install, pinned readers, docs, workflow lint and
+  container, green on #192 (`f569b7a`); 0.17.15's fixes merged in; then
+  `release/0.18.0`.
 - [ ] Possible follow-up: sub-slab tiling for dense imports, so `convert
   --dense` can compress on workers.
 - [ ] Possible follow-up: Matrix Market parsing on workers, only once the
@@ -183,11 +186,6 @@ below are October's.
     tab-separated `.txt` whose column names hold commas (`age, years`) is
     read as CSV. Comparing the fields the header and the first row give
     under each delimiter would settle it.
-  - `codex/0.18`'s `subset.prune_colors` sets the encoding of a single
-    colour made a list, but still forwards the 0-d source's `()` chunks
-    and shards, so a Zarr subset there fails as 0.17.14's did. Merging
-    `main` into 0.18 brings this fix; `inner.py` creates the array without
-    them already.
   - `_SparseOutput.take` now works 65,536 entries at a time, and the block
     is let go before the next is read: a subset's peak is its block and
     about 2.5 MB, where it was up to four blocks. Within a piece the int64
@@ -229,7 +227,7 @@ below are October's.
   - concat's obs categoricals build the union of every input's
     categories, which the output's dictionary needs, and concat holds obs
     columns whole on 0.17 in any case.
-  - On `codex/0.18`, `core/frame.py`'s `_strings` gathers a categorical's
+  - In 0.18, `core/frame.py`'s `_strings` gathers a categorical's
     labels itself, a block at a time (`labels[valid]`): by index on HDF5,
     and on Zarr decoding every chunk the block touches at once. Calling
     `read_categorical_column` with a cache would give it the window.

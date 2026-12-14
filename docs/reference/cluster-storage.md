@@ -404,7 +404,8 @@ In order of what the measurements promise for the work:
    every node. On NFS, zarr's parallel reads of the same chunks already read
    3.8 times as fast as h5py.
 5. **The 32 MiB floor in `concat` and `recast`,** which still read narrow sparse
-   matrices in small pieces.
+   matrices in small pieces. Done in 0.18; on the stores measured it made no
+   difference to speed ([above](#worker-threads)).
 
 ## Reproducing
 

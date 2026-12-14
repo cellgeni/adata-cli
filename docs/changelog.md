@@ -8,6 +8,103 @@ nav_order: 7
 Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 `v` prefix.
 
+## 0.18.0
+
+Sample ingest and metadata without a round trip through CSV, and several
+cores for compression. `convert` names each sample's cells as it reads
+them, as `concat --keys --index-unique --label` would name them later.
+`import dataframe --merge` attaches a CSV's columns to `obs` or `var` by
+one key column or several, as a left join or an inner one, and a new
+command, `set-index`, makes a column the index and keeps the old names.
+Most commands take `--threads` (or `ADATA_THREADS`): gzip
+HDF5 outputs are compressed on several cores, and Matrix Market exports
+are formatted and gzipped on them. On a cluster's Lustre and on node-local
+disk, `convert --compression gzip` ran 1.8 to 3.1 times as fast with 4 or
+8 workers, with the same output. Two changes may need attention: a command
+now uses up to eight worker threads, never more than the job's CPUs, and
+the work they queue may hold up to 128 MiB more than before (`--threads 1`
+runs as 0.17 did); and a plain HDF5 input's dataset is named with
+`--dataset-key`, since `--key` now names a sample (`--key` alone still
+selects the dataset, with a warning, until 1.0.0).
+
+### Added
+
+- **`convert` names each sample's cells**
+  ([#168](https://github.com/cellgeni/adata-cli/issues/168)). `--key s1
+  --index-unique _` appends `_s1` to every cell name, `--label sample` adds
+  a categorical column holding `s1`, and `--keep-obs-names barcode` keeps
+  the original names as a column, for fragments or metadata that still use
+  them. They apply to every AnnData output, a same-format copy included,
+  so each sample can be analysed alone under the names it will have once
+  pooled; `concat` of the named samples gives the cells, names and values
+  that `concat --keys --index-unique --label` gives of the raw ones, with
+  the label's categories in natural order (`s1`, `s2`, `s10`).
+- **`import dataframe --merge` attaches a CSV's columns by key**
+  ([#169](https://github.com/cellgeni/adata-cli/issues/169)). The table's
+  key columns (`-i`, several comma separated) are matched to the frame's
+  index or to its own columns (`--on`), and every row of the frame keeps
+  its place. A left join (`--how left`, the default) leaves unmatched rows
+  missing; an inner one, for the root `obs` or `var`, keeps only matched
+  rows, through the whole store (matrices, `obsm`, layers) in one staged
+  write. A clashing column is refused unless `--suffix` renames the new
+  one or `--replace` replaces the old. Keys are sorted on disk, so memory
+  is set by `--chunk` and fixed allowances, not by the table or the
+  store.
+- **`set-index` makes a column the index**
+  ([#177](https://github.com/cellgeni/adata-cli/pull/177)). `adata
+  set-index data.h5ad var gene_symbols -o named.h5ad` keeps the old names
+  as a column (`--keep-old`, or `--drop-old`), refuses missing or
+  duplicate names unless `--make-unique` suffixes them as anndata does,
+  and renames the aligned dataframes in `obsm`, `varm` and `raw/varm` to
+  match. Duplicates are found with bounded scratch on disk, and even
+  `--inplace` writes a complete staged copy first.
+- **`--threads` gives a command compute workers**
+  ([#173](https://github.com/cellgeni/adata-cli/pull/173)). `subset`,
+  `split`, `concat`, `recast`, `convert`, and `import` and `export` of
+  `dataframe` and `sparse` take `--threads N`, or `ADATA_THREADS`. Without
+  either, a command uses up to eight, never more than the CPUs its process
+  may use, LSF's `LSB_DJOB_NUMPROC` or SLURM's `SLURM_CPUS_PER_TASK`.
+  Queued work shares one allowance of 128 MiB; reads and writes stay on
+  the calling thread.
+- **gzip HDF5 outputs are compressed on several cores**
+  ([#174](https://github.com/cellgeni/adata-cli/pull/174)). Every chunk a
+  write covers whole is compressed on the workers and written by the
+  caller, byte for byte as HDF5 writes it: the matrices `subset`, `split`,
+  `concat` and `recast` write, `convert`'s gzip h5ad, its 10x `.h5` and
+  loom exports and the matrix it imports from either, and `import
+  sparse`'s matrix. Measured on a cluster against 0.17.14 (the Performance on
+  cluster storage page), `convert --compression gzip` ran 1.8 to 3.1 times
+  as fast with 4 or 8 workers on Lustre and on `/tmp`, and `concat` of
+  gzip stores 1.7 to 2.1 times on the larger store measured.
+- **Matrix Market exports are formatted and gzipped on the workers**
+  ([#179](https://github.com/cellgeni/adata-cli/pull/179)), for `export
+  sparse` and `convert --to 10x-mtx`; `export sparse` ran 1.2 to 1.7 times
+  as fast with 4 or 8 workers. A gzip output is a series of complete gzip members, in order,
+  whose text is the same as with one worker; every gzip reader reads it as
+  one stream.
+
+### Changed
+
+- **A plain HDF5 input's dataset is named with `--dataset-key`**
+  ([#168](https://github.com/cellgeni/adata-cli/issues/168)), since
+  `--key` now names a sample. `--key DATASET` alone, without
+  `--dataset-key`, `--index-unique` or `--label`, still selects the
+  dataset, with a deprecation warning, until 1.0.0.
+- **`concat` and `recast` read a sparse matrix at least 32 MiB at a time**
+  ([#184](https://github.com/cellgeni/adata-cli/pull/184)), as `subset`
+  has since 0.17.8, counting each entry's index and a value widened by a
+  cast; sorting and bucket batches are unchanged. On the stores measured
+  it made no difference to speed.
+
+### Fixed
+
+- **A Matrix Market import reports the first line with a problem**
+  ([#179](https://github.com/cellgeni/adata-cli/pull/179)). 0.17 checked a
+  whole 16 MiB block's field counts before any of its numbers or ranges,
+  so a row out of range near the top of a file was reported as a short
+  line far below it, or a word as somewhere "from line 3 on". Lines are
+  now checked 256 KiB at a time, in file order, at any `--threads`.
+
 ## 0.17.15
 
 Six fixes to code already released, found while 0.18 was reviewed and
