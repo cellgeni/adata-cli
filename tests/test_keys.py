@@ -268,6 +268,14 @@ def test_invalid_sort_allowances_are_refused(tmp_path, budget, fan_in):
 
 @pytest.mark.perf
 def test_more_rows_and_runs_do_not_grow_sort_memory_or_scratch_file_count(tmp_path, monkeypatch):
+    """Each size is sorted twice and the smaller peak kept, as the memory
+    grid's guards are. CPython rebuilds its table of interned strings when
+    they pass a size (3,844,800 bytes at 2**18 slots; see
+    `perf_counters.count_allocations`), and where that lands depends on
+    every test before. Once 0.17.15's tests ran earlier, it landed in the
+    32,000-row sort on the floors job's py3.12 leg: a peak of 3,970,259
+    bytes where the 1,000-row sort took 126,025. It happens once, so one of
+    the two runs misses it; a sort whose memory grows shows in both."""
     real = keys._Scratch.new
     peak_files = 0
 
@@ -284,14 +292,18 @@ def test_more_rows_and_runs_do_not_grow_sort_memory_or_scratch_file_count(tmp_pa
             for i in range(n):
                 yield f"{n-i:010d}".encode() + b"x" * 70, keys.row_key(i)
 
-        tracemalloc.start()
-        try:
-            with keys.sorted_records(values(), tmp_path / "out.h5ad", budget=32768, fan_in=4) as records:
-                with records.read() as stream:
-                    assert sum(1 for _ in stream) == n
-                peaks.append(tracemalloc.get_traced_memory()[1])
-        finally:
-            tracemalloc.stop()
+        runs = []
+        for attempt in range(2):
+            tracemalloc.start()
+            try:
+                output = tmp_path / f"out{n}-{attempt}.h5ad"
+                with keys.sorted_records(values(), output, budget=32768, fan_in=4) as records:
+                    with records.read() as stream:
+                        assert sum(1 for _ in stream) == n
+                    runs.append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+        peaks.append(min(runs))
     assert max(peaks) < 1 << 20
     assert peaks[1] - peaks[0] < 256 << 10
     assert peak_files <= 4
