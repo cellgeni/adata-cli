@@ -38,8 +38,8 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ### Readable release notes for 0.17.0 to 0.18.0 (`docs/changelog-0.17-tidy`)
 
-The changelog sections from 0.17.0 to 0.18.0 had grown to 15,356 words and
-were hard to read. Each is now a short summary, a Needs attention list, and
+The changelog sections from 0.17.0 to 0.18.0 had grown to over 15,000 words
+and were hard to read; they are now under 7,000. Each is now a short summary, a Needs attention list, and
 entries of a lead and one or two sentences, with the audit releases' small
 fixes grouped by area.
 

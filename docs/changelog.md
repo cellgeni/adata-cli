@@ -155,8 +155,8 @@ for linux/arm64 as well as linux/amd64, and every test now runs in CI.
 
 The third wave of fixes from the December 2026 audit
 ([#149](https://github.com/cellgeni/adata-cli/issues/149)), on streaming:
-memory and time now follow `--chunk` where they did not. Long text values,
-converters writing Zarr, MuData conversions, the transpose, `split` into
+memory and time now follow the block size where they did not. Long text
+values, converters writing Zarr, MuData conversions, the transpose, `split` into
 many groups and numeric `in` lists all cost less.
 
 **Needs attention:**
@@ -489,8 +489,8 @@ input. Every tag now gets its GitHub release.
 
 The last wave of fixes from the October 2026 audit
 ([#87](https://github.com/cellgeni/adata-cli/issues/87)), on streaming.
-anndata 0.13's sharded Zarr v3 stores now stream at the cost `--chunk`
-implies, `recast` and `split` hold their memory, and logs and pipes get
+anndata 0.13's sharded Zarr v3 stores now stream at the cost the block
+size implies, `recast` and `split` hold their memory, and logs and pipes get
 plain lines.
 
 **Needs attention:**

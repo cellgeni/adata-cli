@@ -426,9 +426,11 @@ an item to Released when its tag is out.
 - Use a branch `release/X.Y.Z`.
 - Set the version in `pyproject.toml` and in the `pyadata-cli` entry of `uv.lock`.
 - Add a `## X.Y.Z` section to `docs/changelog.md` (the root `CHANGELOG.md`
-  only points there), in its style. Each section has these parts:
+  only points there), in its style, written for someone deciding whether to
+  upgrade. Each section has these parts:
   - A summary paragraph: what the release is for and what a user will
-    notice, in at most three sentences. It names no flags and lists no fixes.
+    notice, in at most three sentences. It names no flags and lists no
+    fixes; those belong in the entries.
   - If a change can break someone's command, script or output, a
     `**Needs attention:**` line follows the summary, then a list with one
     item for each such change.
