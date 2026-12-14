@@ -36,12 +36,12 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
-### Readable release notes for 0.17.0 to 0.18.0 (`docs/changelog-0.17-tidy`)
+### Readable release notes for 0.17.0 to 0.18.0 (`docs/changelog-0.17-tidy`, #202)
 
 The changelog sections from 0.17.0 to 0.18.0 had grown to over 15,000 words
-and were hard to read; they are now under 7,000. Each is now a short summary, a Needs attention list, and
-entries of a lead and one or two sentences, with the audit releases' small
-fixes grouped by area.
+and were hard to read; they are now under 7,000. Each is a short summary, a
+Needs attention list, and entries of a lead and one or two sentences, with
+the audit releases' small fixes grouped by area.
 
 - [x] State the shape in AGENTS.md and the developers' page, and cap each
   part's words in `test_release_pipeline.py` (from 0.17.0 on).
@@ -50,101 +50,7 @@ fixes grouped by area.
 - [ ] Merge, then rebuild the 17 GitHub release pages from the new sections
   with publish.yml's notes step, each benchmark block kept as it is.
 
-### 0.18 (`codex/0.18`, released as 0.18.0 from `release/0.18.0`)
-
-The plan of record is `plans/0.18-release.md`. The ten feature PRs are merged
-into `codex/0.18` in dependency order, on the 0.17.13 baseline (`0d8c736`):
-#173, #175, #176, #177, #178, #174, #179, #184, #180 and #185 (`06078e7`).
-Each had an independent review against pandas/anndata oracles and the AGENTS
-rules. Its fixes landed on the lowest branch that owned the code and were
-merged upward, with CI green on every head. The merged tree passed 6,269 unit
-tests and all 342 cost guards locally. Nothing is released and there is no
-version bump.
-
-- [x] Worker foundation (#173): `--threads` / `ADATA_THREADS`, command-scoped
-  workers with affinity and scheduler caps. Review fixes: a run no longer leaks
-  after a failed parse; blank `ADATA_THREADS` means unset, with one parser.
-- [x] Parallel HDF5 gzip (#174): complete eligible chunks are compressed on
-  workers and written on the caller, byte for byte as HDF5 does. Review fixes:
-  chunk offsets are planned lazily; `RowWriter` realigns after a mid-chunk
-  start (concat's later inputs). `commands.md` lists the commands that can
-  benefit. Dense imports write one chunk per slab and gain nothing.
-- [x] Matrix Market workers (#179): ordered multi-member gzip and span
-  parsing. Review fixes: one triple per input block again (a by-gene import
-  had made 40–64× more scratch writes). Errors are reported per 256 KiB span,
-  the same at any `--threads`, and this is documented. Job S then measured
-  span parsing on workers 4–7× slower than one thread for `import sparse` on
-  a busy farm node, mostly in the kernel, so the reader parses on the caller
-  again; formatting an export keeps its workers.
-- [x] Sparse read sizing (#184): source reads coalesce toward 32 MiB, with
-  sort and bucket batches unchanged. Review fixes: widened copies count
-  against the budget, and the cast check holds its read, not its casts
-  (8.75× → 1.02× the floor).
-- [x] Sample identity (#168, #176): `convert --key`, `--index-unique`,
-  `--label`, `--keep-obs-names` and `--dataset-key`. Legacy HDF5 `--key
-  DATASET` warns until 1.0.0. Review fixes: Zarr index renames encode each
-  unit once (25 s → 2.1 s at 1.6M cells); a categorical index stays
-  categorical (linear decode); ASCII indexes are rebuilt; layout and
-  `--compression` are kept.
-- [x] Bounded keys (#175) and set-index (#177). Review fixes: unbuffered key
-  probes (Lustre); a Zarr case alias between an aligned frame's index and the
-  new column is refused (it had dropped the index and exited 0); shards are
-  encoded once; float names match anndata's setter; plan first, then a
-  free-space check sized to the work.
-- [x] Dataframe merge (#169): column writer (#178), left (#180) and inner
-  (#185) joins. Review fixes:
-  - text gaps are a categorical with code -1, which anndata 0.8–0.10 read;
-  - long values keep the template's chunks;
-  - the join is sorted once for all columns (200k rows × 16 columns:
-    93 s → 18 s), and the space estimate is 1.5–1.7× use (was ~13×);
-  - categories only unused table rows had are dropped;
-  - text blocks are cut by width;
-  - refusals come before the output exists, and `subset`'s behaviour is
-    unchanged.
-- [x] The agreed CLI checked end to end on a trial build of all ten:
-  sample conversion → concat → left and inner joins against anndata/pandas.
-  Rechecked on the final candidate (`91538a2`), with gzip outputs at 4
-  workers, a composite key, `set-index --keep-old` and a Matrix Market
-  round trip.
-- [x] Job R (736301) done: the direct reader is deferred from 0.18. Its
-  Lustre O_DIRECT default matched h5py on raw reads of anndata-written stores,
-  so `subset` gained nothing and `subset_var` used 2.8× the memory. Reads are
-  about a quarter of `subset`'s time, so even instant reads can't reach 1.5×.
-  Details: `plans/0.18-storage-review.md`.
-- [x] Job T competitors written (#181): DuckDB CSV and fractional-MTX
-  exporters, byte-identical to adata, plus `job_t.sh`. #182's DuckDB join is
-  updated for the reviewed merge. Both stay open as benchmark-only probes.
-- [x] Job S script written (#193, benchmark-only): 0.17.14 against the
-  candidate at 1/4/8 workers, Lustre and `/tmp`, three rounds, outputs
-  checked against the baseline.
-- [x] Full CI on the combined candidate (`45245e3`), then Jobs S and T on
-  the farm (13 December). The bar: ≥1.5× speed or ≤½ peak memory on both
-  tiers with equal output. The measurements are on the Performance on
-  cluster storage page (Worker threads). DuckDB's CSV memory advantage was
-  adata's own category cache, fixed for 0.17 in #196.
-  - Parallel HDF5 gzip (#174) ships: `convert --compression gzip` 1.8–3.1×
-    at 4–8 workers on both stores and tiers, `concat` of gzip inputs
-    1.7–2.1× on the larger store.
-  - Matrix Market (#179): the reader's workers are dropped (above). Export
-    workers stay at the maintainer's decision, below the bar: 1.2–1.7×,
-    identical output, memory unchanged.
-  - Sparse read sizing (#184) stays: no regression, lower memory.
-  - Not adopted: the process formatter (#181) and DuckDB (#181, #182). The
-    DuckDB join was not measured and stays a follow-on, with no new
-    dependency.
-- [x] Release gates in the plan: unit coverage, cost guards, Python
-  3.12-3.14, floors, fresh install, pinned readers, docs, workflow lint and
-  container, green on #192 (`f569b7a`); 0.17.15's fixes merged in; then
-  `release/0.18.0`.
-- [ ] Possible follow-up: sub-slab tiling for dense imports, so `convert
-  --dense` can compress on workers.
-- [ ] Possible follow-up: Matrix Market parsing on workers, only once the
-  kernel time is explained (most likely each span's arrays allocated and
-  freed on several threads at once). Job S `spatial_mtx` (110898) has the
-  runs: 3,100–7,600 s of system time at 4–8 workers, 22–40 s at one.
-- [ ] With `--no-auto-categorical`, a merged text column with gaps stays a
-  `nullable-string-array`, which needs anndata 0.11 or later. This is
-  documented; confirm the choice before release.
+### December 2026 audit
 
 The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings
 (F165-F250) in 16 batches, #133-#148. Wave 0 is done: B0 (#133), Zarr
@@ -189,6 +95,35 @@ batches) finished with 0.17.6. The batch names B1 to B10 in the follow-ups
 below are October's.
 
 ## Follow-ups noticed
+
+- From 0.18 (0.18.0, #198). Jobs S and T (run 12130108, 13 December)
+  chose what shipped; the measurements are on the Performance on cluster
+  storage page, under Worker threads.
+  - Matrix Market parsing on workers, only once the kernel time is
+    explained (most likely each span's arrays allocated and freed on
+    several threads at once). Job S `spatial_mtx` (110898) has the runs:
+    3,100-7,600 s of system time at 4-8 workers, 22-40 s at one.
+  - Sub-slab tiling for dense imports, so `convert --dense` can compress
+    on workers.
+  - Benchmark-only probes stay open, unmerged: Job S (#193), the process
+    formatter and Job T (#181), and the DuckDB join (#182), which was never
+    measured. DuckDB is deferred with no new dependency; on CSV its only
+    gain was memory, which #196 closed.
+  - The direct reader stays deferred (Job R, 736301): it made `subset` no
+    faster and `subset_var` used 2.8 times the memory.
+  - Decided, not open: with `--no-auto-categorical`, a merged text column
+    with gaps is a `nullable-string-array`, which needs anndata 0.11 or
+    later. The maintainer kept it (13 December); it is documented.
+  - The Quay robot's token is kept twice: the organisation's
+    `QUAY_PASSWORD` and the `quay` environment's `QUAY_TOKEN`, which is
+    the one releases read. It was rotated on 14 December, and 0.18.0's
+    image job failed to log in (`Could not find robot`) until the
+    environment's copy was updated too; a rerun of the job then pushed
+    0.18.0 and moved `latest`. Rotate both together.
+  - 0.17.14's benchmark-results pull request (#195) was merged only after
+    0.17.15's run, so 0.17.15's page first compared with 0.17.13 and was
+    regenerated in #199. Merge each release's results pull request as soon
+    as its run ends.
 
 - From the 0.18 integration review's defects, fixed in 0.17.15 (#194):
   - `export dataframe -o x.tsv` still writes commas, CSV whatever the
