@@ -183,12 +183,14 @@ def test_parsing_reading_and_writing_stay_on_the_caller_while_gzip_formatting_us
         fh = textio.GzipMembers(output, 6) if gzipped else output
         assert mtx.write_entries(fh, mtx.iter_entries(mtx.read_header(path))) == 30
         assert run.reserved == 0
+        # Closing the run clears its pool, so ask while it is open.
+        assert (run._pool is not None) == gzipped
     assert parsing == {caller}
     if gzipped:
         assert formatting and caller not in formatting
         assert gzip.decompress(output.getvalue()) == b"1 1 7\n" * 30
     else:
-        assert not formatting and run._pool is None
+        assert not formatting
         assert output.getvalue() == b"1 1 7\n" * 30
 
 
@@ -211,14 +213,19 @@ def test_a_formatter_failure_keeps_an_existing_export_and_settles_workers(tmp_pa
 
 
 def test_a_closed_output_pipe_settles_the_remaining_format_tasks():
+    """Only gzip output is formatted on the workers since 0.18.1, so the
+    stopped reader takes gzip members: given plain text, this test went
+    serial and no longer had a task queued when the write failed."""
     class Stopped:
         def write(self, data):
             raise BrokenPipeError("reader stopped")
 
     values = np.arange(100)
-    with workers.configure(4) as run, pytest.raises(BrokenPipeError):
-        mtx.write_entries(Stopped(), iter([(values, values, values)]))
-    assert run.reserved == 0
+    with workers.configure(4) as run:
+        with pytest.raises(BrokenPipeError):
+            mtx.write_entries(textio.GzipMembers(Stopped(), 4), iter([(values, values, values)]))
+        assert run._pool is not None
+        assert run.reserved == 0
 
 
 def test_closing_a_partly_consumed_parser_releases_its_queue(tmp_path):

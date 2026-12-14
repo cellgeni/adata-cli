@@ -89,7 +89,8 @@ a byte 1,032 times at most), nor a size below 0.
 
 `--threads` sets the workers that format and gzip an export's Matrix
 Market text (plain text is formatted on one thread) and compress an
-import's HDF5 matrix; the text of an import is parsed on one thread (see [Worker threads](../commands.md#worker-threads)). Gzip
+import's HDF5 matrix; the text of an import is parsed on one thread (see
+[Worker threads](../commands.md#worker-threads)). Gzip
 exports with several workers contain ordered complete members whose
 decompressed text matches the one-worker output. Barcode and feature files
 use the ordinary gzip stream.

@@ -365,8 +365,8 @@ Matrix Market, speed over 0.17.14 on the 6.7 GB store, Lustre / `/tmp`:
 | `export sparse`, fractional X to `.mtx.gz`, over 0.18 at one worker | 1.00 | 1.70 / 1.45 | 1.69 / 1.44 |
 | `import sparse` from `.mtx.gz`, parsing on the workers (dropped) | 1.12 / 1.15 | 0.21 / 0.22 | 0.53 / 0.15 |
 
-An export formats and gzips pieces of each block on the workers, and its
-output is the same text as with one. A plain `.mtx` export gains little
+A gzip export formats and gzips pieces of each block on the workers, and
+its output is the same text as with one. A plain `.mtx` export gains little
 from them, since formatting alone gained at most 1.1 times, and on a 4-vCPU
 runner 0.18.0's workers made it 23% slower; from 0.18.1 it is formatted
 on the caller. Parsing on the workers was dropped
