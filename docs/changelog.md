@@ -16,9 +16,10 @@ them, as `concat --keys --index-unique --label` would name them later.
 `import dataframe --merge` attaches a CSV's columns to `obs` or `var` by
 one key column or several, as a left join or an inner one, and a new
 command, `set-index`, makes a column the index and keeps the old names.
-Most commands take `--threads` (or `ADATA_THREADS`): gzip
-HDF5 outputs are compressed on several cores, and Matrix Market exports
-are formatted and gzipped on them. On a cluster's Lustre and on node-local
+`subset`, `split`, `concat`, `recast`, `convert`, `import` and `export`
+take `--threads` (or `ADATA_THREADS`): gzip HDF5 outputs are compressed on
+several cores, and Matrix Market exports are formatted and gzipped on
+them. On a cluster's Lustre and on node-local
 disk, `convert --compression gzip` ran 1.8 to 3.1 times as fast with 4 or
 8 workers, with the same output. Two changes may need attention: a command
 now uses up to eight worker threads, never more than the job's CPUs, and
@@ -53,11 +54,12 @@ selects the dataset, with a warning, until 1.0.0).
 - **`set-index` makes a column the index**
   ([#177](https://github.com/cellgeni/adata-cli/pull/177)). `adata
   set-index data.h5ad var gene_symbols -o named.h5ad` keeps the old names
-  as a column (`--keep-old`, or `--drop-old`), refuses missing or
-  duplicate names unless `--make-unique` suffixes them as anndata does,
-  and renames the aligned dataframes in `obsm`, `varm` and `raw/varm` to
-  match. Duplicates are found with bounded scratch on disk, and even
-  `--inplace` writes a complete staged copy first.
+  as a column (`--keep-old` names it) or discards them (`--drop-old`). A
+  missing name is refused; duplicate names are refused unless
+  `--make-unique` suffixes them as anndata does. The aligned dataframes in
+  `obsm`, `varm` and `raw/varm` are renamed to match. Duplicates are
+  found with bounded scratch on disk, and even `--inplace` writes a
+  complete staged copy first.
 - **`--threads` gives a command compute workers**
   ([#173](https://github.com/cellgeni/adata-cli/pull/173)). `subset`,
   `split`, `concat`, `recast`, `convert`, and `import` and `export` of
@@ -72,16 +74,17 @@ selects the dataset, with a warning, until 1.0.0).
   caller, byte for byte as HDF5 writes it: the matrices `subset`, `split`,
   `concat` and `recast` write, `convert`'s gzip h5ad, its 10x `.h5` and
   loom exports and the matrix it imports from either, and `import
-  sparse`'s matrix. Measured on a cluster against 0.17.14 (the Performance on
-  cluster storage page), `convert --compression gzip` ran 1.8 to 3.1 times
+  sparse`'s matrix. Measured on a cluster against 0.17.14 (the
+  Performance on cluster storage page), `convert --compression gzip` ran
+  1.8 to 3.1 times
   as fast with 4 or 8 workers on Lustre and on `/tmp`, and `concat` of
-  gzip stores 1.7 to 2.1 times on the larger store measured.
+  gzip stores 1.7 to 2.1 times as fast on the larger store measured.
 - **Matrix Market exports are formatted and gzipped on the workers**
   ([#179](https://github.com/cellgeni/adata-cli/pull/179)), for `export
   sparse` and `convert --to 10x-mtx`; `export sparse` ran 1.2 to 1.7 times
-  as fast with 4 or 8 workers. A gzip output is a series of complete gzip members, in order,
-  whose text is the same as with one worker; every gzip reader reads it as
-  one stream.
+  as fast with 4 or 8 workers. A gzip output is a series of complete gzip
+  members, in order, whose text is the same as with one worker; every gzip
+  reader reads it as one stream.
 
 ### Changed
 
