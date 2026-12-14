@@ -473,7 +473,9 @@ workers, each span's arrays were allocated and freed on several threads at
 once, and on a busy farm node `import sparse` ran 4 to 7 times slower than
 on one thread, most of it in the kernel. A block's spans are gathered into
 one triple, since the bucket scatter writes once per bucket a triple
-reaches. Formatters
+reaches. Only a gzip export formats on the workers: on plain text they
+gained at most 1.1 times, and 0.18.0's made a 4-vCPU runner's export 23%
+slower, so plain text is formatted on the caller. Formatters
 preserve the containing block's float format when splitting tasks. Gzip
 text workers return complete deterministic members; the caller writes them
 in order. One worker keeps the ordinary gzip stream. Input inflation and
