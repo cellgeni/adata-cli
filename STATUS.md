@@ -36,6 +36,20 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### Readable release notes for 0.17.0 to 0.18.0 (`docs/changelog-0.17-tidy`)
+
+The changelog sections from 0.17.0 to 0.18.0 had grown to 15,356 words and
+were hard to read. Each is now a short summary, a Needs attention list, and
+entries of a lead and one or two sentences, with the audit releases' small
+fixes grouped by area.
+
+- [x] State the shape in AGENTS.md and the developers' page, and cap each
+  part's words in `test_release_pipeline.py` (from 0.17.0 on).
+- [x] Rewrite the 17 sections, keeping every issue and PR link. Two reviews
+  compared old and new for lost or wrong facts.
+- [ ] Merge, then rebuild the 17 GitHub release pages from the new sections
+  with publish.yml's notes step, each benchmark block kept as it is.
+
 ### 0.18 (`codex/0.18`, released as 0.18.0 from `release/0.18.0`)
 
 The plan of record is `plans/0.18-release.md`. The ten feature PRs are merged

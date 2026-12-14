@@ -11,7 +11,7 @@ Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 ## 0.18.0
 
 Samples can be named and given metadata without a round trip through CSV,
-a new command, `set-index`, makes a column the index, and compression runs
+the new `set-index` command makes a column the index, and compression runs
 on several cores. With 4 or 8 workers, gzip conversions ran 1.8 to 3.1
 times as fast on a cluster's Lustre and on node-local disk, with the same
 output.
@@ -22,8 +22,8 @@ output.
   CPUs, and their queued work may hold up to 128 MiB more. `--threads 1`
   runs as 0.17 did.
 - A plain HDF5 input's dataset is now named with `--dataset-key`, since
-  `--key` names a sample. `--key` alone still selects the dataset, with a
-  warning, until 1.0.0.
+  `--key` names a sample. `--key` without `--index-unique` or `--label`
+  still selects the dataset, with a warning, until 1.0.0.
 
 ### Added
 
@@ -36,8 +36,8 @@ output.
 - **`import dataframe --merge` attaches a CSV's columns by key**
   ([#169](https://github.com/cellgeni/adata-cli/issues/169)). Key columns
   (`-i`, comma separated) match the frame's index or its columns (`--on`);
-  `--how left`, the default, keeps every row, and `--how inner` keeps only
-  matched rows, through the whole store. A clashing column needs `--suffix`
+  `--how left`, the default, keeps every row; `--how inner`, on the root
+  `obs` or `var`, keeps only matched rows, through the whole store. A clashing column needs `--suffix`
   or `--replace`.
 - **`set-index` makes a column the index**
   ([#177](https://github.com/cellgeni/adata-cli/pull/177)). `adata
@@ -65,8 +65,9 @@ output.
 
 - **A plain HDF5 input's dataset is named with `--dataset-key`**
   ([#168](https://github.com/cellgeni/adata-cli/issues/168)), since `--key`
-  now names a sample. `--key` alone still selects the dataset, with a
-  deprecation warning, until 1.0.0.
+  now names a sample. `--key` without `--dataset-key`, `--index-unique` or
+  `--label` still selects the dataset, with a deprecation warning, until
+  1.0.0.
 - **`concat` and `recast` read a sparse matrix at least 32 MiB at a time**
   ([#184](https://github.com/cellgeni/adata-cli/pull/184)), as `subset`
   does. Speed was unchanged on the stores measured.
@@ -237,7 +238,7 @@ from Excel and non-ASCII labels now work.
   float64 when cells are filled; sparse matrices still leave them out.
 - **The container image moves to typer 0.29, rich 15 and numpy 2.5**
   ([#159](https://github.com/cellgeni/adata-cli/pull/159)). typer 0.29
-  adds about 0.1 s to a command's start; pip has installed it since
+  no longer installs click and adds about 0.1 s to a command's start; pip has installed it since
   2026-11-09.
 
 ### Fixed
@@ -260,6 +261,8 @@ from Excel and non-ASCII labels now work.
   - `split` keeps letters of every script (`Zürich.h5ad`, not `Zrich.h5ad`)
     and cuts labels to 200 bytes; so do `convert --split-feature-types` and
     `--all-samples`.
+  - Labels that differ only in case, or in how a letter is composed, get
+    their own stores.
   - `concat --label ''`, as an unset `$SAMPLE` gives, is refused rather
     than writing no column, as are names a column cannot have.
 - **Converted stores read as Cell Ranger, scanpy and anndata expect**
@@ -268,7 +271,8 @@ from Excel and non-ASCII labels now work.
     warning, so anndata can read the sparse X. `--dense` keeps float16 and
     now takes an empty dataset.
   - `--make-unique` no longer changes the feature names a 10x, MTX or loom
-    export writes; the originals stay in `var["gene_symbols"]`.
+    export writes. The originals are kept in `var["gene_symbols"]` when a
+    name changed.
   - Flex and targeted runs keep `features/target_sets` through a round
     trip, in `uns["cellranger"]["target_sets"]`.
   - Quoted names in an MTX folder, as R's `write.table` writes them, are
@@ -399,8 +403,8 @@ security issue.
   from then on decode the `pickle` codec only if
   `NUMCODECS_ALLOW_UNSAFE_PICKLE_DECODE` is set
   ([GHSA-jqc8-qjfv-5m6r](https://github.com/zarr-developers/numcodecs/security/advisories/GHSA-jqc8-qjfv-5m6r)),
-  and the image ships 0.17.1. adata's own refusal from 0.17.9 holds either
-  way.
+  and the image ships 0.17.1. The floor skips 0.17.0, and adata's own
+  refusal from 0.17.9 holds either way.
 
 ## 0.17.9
 
@@ -441,7 +445,8 @@ NFS cost.
   ([#129](https://github.com/cellgeni/adata-cli/pull/129)), in `subset`,
   `split` and the 10x, Visium, Xenium and CellBender conversions. On
   Lustre, `subset --obs` of half of a 4.3M × 480 store took 1.5 to 2.1
-  minutes, against 6.4 to 6.9, at the same peak memory.
+  minutes, against 6.4 to 6.9, at the same peak memory. `concat` and
+  `recast` followed in 0.18.0.
 
 ### Fixed
 
@@ -461,9 +466,12 @@ input. Every tag now gets its GitHub release.
 - **`--feature-type` and `--split-feature-types` take a 10x input with no
   feature types as gene expression**
   ([#127](https://github.com/cellgeni/adata-cli/issues/127)). Cell Ranger 2
-  `.h5` files and MTX folders with no type column were refused. `--feature-type
-  "Gene Expression"` now keeps every feature, with a warning, any other type
-  is refused, and `--split-feature-types` writes one `OUT.Gene_Expression`.
+  `.h5` files and MTX folders with no type column were refused:
+  - `--feature-type "Gene Expression"` now keeps every feature, with a
+    warning, and any other type is refused.
+  - `--split-feature-types` writes one `OUT.Gene_Expression` output.
+  - A `genes.tsv` with a type column still refuses them, as its types are
+    not read; name it `features.tsv` to have them count.
 - **Every tag gets a GitHub release**
   ([#114](https://github.com/cellgeni/adata-cli/pull/114)), with its
   changelog section as the notes and the benchmark summary appended. 0.12.0
@@ -521,7 +529,7 @@ plain lines.
   - A sparse matrix made from a dense one, by `recast --layout` or the 10x
     export, no longer gets hundreds of thousands of tiny chunks.
   - `--force` no longer skips the index range check, which let `indptr`
-    wrap negative with exit 0.
+    wrap negative with exit 0. A dense matrix made sparse is checked too.
   - float16 is refused for a sparse matrix, which anndata cannot read; use
     `--dtype float32` or `--layout dense`.
   - Zeros a lossy cast makes are dropped, not stored.
@@ -552,7 +560,9 @@ plain lines.
   - Off a terminal, stderr holds plain lines with no colour codes, and an
     error is one line.
   - `convert --help` names the extras `pyadata-cli[spatial]` and
-    `pyadata-cli[pickle]`, and `--to` and `--inplace` say what they do.
+    `pyadata-cli[pickle]`, and which formats are only read.
+  - `--to` lists only the formats `convert` writes, and `--inplace` says
+    the source is replaced by a store written beside it.
   - `adata.cli.main(argv)` runs `argv`, not the process's command line.
   - The command reference has every option, and troubleshooting lists what
     is held whole in memory.
@@ -595,7 +605,8 @@ converters round-trip or refuse clearly.
 - **`split` names a label that is already a valid filename after itself**
   ([#94](https://github.com/cellgeni/adata-cli/issues/94)). `CD4`, `CD4_1`
   and `CD4+` give `CD4.h5ad`, `CD4_1.h5ad` and `CD4_2.h5ad`. Missing values,
-  NaN included, claim `NA` first.
+  NaN included, claim `NA` first, so a literal `NA` label may become
+  `NA_1`.
 - **Removed the `adata.info` and `adata.read` modules**
   ([#94](https://github.com/cellgeni/adata-cli/issues/94)), which only
   re-exported `adata.core.info` and `adata.core.read`; `subset_h5ad` lost
@@ -605,7 +616,7 @@ converters round-trip or refuse clearly.
   - Export takes feature names from `var["gene_symbols"]` when there is one,
     and ids from `var["gene_ids"]`.
   - A probe-level (Flex) matrix exports its probe ids as the feature ids,
-    with the gene ids in `features/gene_id`.
+    in 10x HDF5 (gene ids in `features/gene_id`) and MTX.
   - Import reads Cell Ranger's XML character references as characters, and
     records the feature datasets it read for export.
   - `--var-names gene_ids --make-unique` keeps the original ids in
@@ -634,7 +645,8 @@ converters round-trip or refuse clearly.
 - **`subset` and `split` keep exactly the rows named, and subset every
   element** ([#94](https://github.com/cellgeni/adata-cli/issues/94)):
   - A names list keeps every row with a listed name, as anndata's `isin`
-    does. After a `concat`, it kept only the first sample's cells.
+    does, and says how many matched several rows. After `concat`, it kept
+    only the first sample's cells.
   - Quoted labels with commas, such as `"CD4-positive, alpha-beta T cell"`,
     work in `in` lists.
   - Queries compare numbers and booleans at the column's dtype:
@@ -764,7 +776,8 @@ output, imports refuse what they cannot read rather than shift values, and
   - A text column an input lacks is a categorical, as anndata writes it, so
     anndata 0.8 to 0.10 open it.
   - Sparse obsm entries are stacked, where they were dropped.
-  - `--uns-merge` merges nested mappings key by key, as anndata does.
+  - `--uns-merge` merges nested mappings key by key, as anndata does, and
+    text matches across h5ad and Zarr inputs under `same` and `unique`.
   - CSR output stays sorted, and inputs without variables concatenate under
     `--join outer`.
 - **Text, MTX and HDF5 imports refuse what they cannot read**
@@ -781,6 +794,8 @@ output, imports refuse what they cannot read rather than shift values, and
   - `import dataframe` streams the CSV and types it as `pandas.read_csv`
     does. Short rows, repeated or missing column names and a `--categorical`
     the file lacks are refused.
+  - Whole numbers past int64 are uint64, not rounded floats, and True/False
+    followed by integers is text rather than a crash.
   - Labels such as `1_1` stay text, in `import dataframe` and in the obs of
     Parse, Visium and Xenium, where they became 11.
   - `import array`, `sparse` and `dict` refuse an element of the wrong kind
