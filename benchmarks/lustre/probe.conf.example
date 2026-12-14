@@ -34,3 +34,11 @@ TEXT_MATRIX=layers/counts
 # Job E: inputs whose obs export is timed at each --chunk size
 # (default: every input in INPUTS).
 CHUNK_LABELS="cells spatial"
+
+# Job S (submit.sh PARTS=jobs): the inputs whose gzip and sparse-read
+# workloads run, one job per input and group, and the input and counts
+# matrix the Matrix Market workloads export and import (default
+# TEXT_INPUT and TEXT_MATRIX). The matrix must hold whole numbers.
+S_LABELS="spatial cells_obs4"
+S_MTX_LABEL=spatial
+S_MTX_MATRIX=layers/counts
