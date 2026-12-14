@@ -42,7 +42,7 @@ the entire measurement.
 library offers an equivalent, so the rows would only ever read `n/a`. They are covered
 by the complexity guards instead.
 
-## Results — `0.17.14`
+## Results — `0.17.15`
 
 | | |
 |---|---|
@@ -52,9 +52,9 @@ by the complexity guards instead.
 | Address-space ceiling | 12.9 GB per process |
 | Repeats | 3 (fastest shown) |
 | Platform | Linux x86_64, Python 3.12.15 |
-| Versions | adata-cli 0.17.14, anndata 0.13.5, geopandas 1.2.1, scanpy 1.12.6 |
-| Generated | 2026-12-12T21:07:11Z |
-| vs previous | `0.17.13` |
+| Versions | adata-cli 0.17.15, anndata 0.13.5, geopandas 1.2.1, scanpy 1.12.6 |
+| Generated | 2026-12-14T00:30:06Z |
+| vs previous | `0.17.14` |
 
 ### `startup`
 
@@ -62,9 +62,9 @@ What does each contender cost before it does any work?
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 0.51 s | 79.2 MB | - | time -28% |
-| anndata | 1.05 s | 142.7 MB | - | time -29% |
-| scanpy | 2.48 s | 268.7 MB | - | time -27% |
+| adata-cli | 0.60 s | 78.7 MB | - | time +18% |
+| anndata | 1.30 s | 141.8 MB | - | time +24% |
+| scanpy | 2.84 s | 268.1 MB | - | time +14% |
 
 ### `concat-inner`
 
@@ -72,9 +72,9 @@ Concatenate two stores on the obs axis, inner join.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 5.98 s | 266.2 MB | 583.6 MB | time -54% |
-| anndata (concat_on_disk) | 4.18 s | 333.6 MB | 832.4 MB | time -36% |
-| anndata (in memory) | 5.57 s | 1.8 GB | 580.3 MB | time -54% |
+| adata-cli | 12.21 s | 261.5 MB | 583.6 MB | time +104% |
+| anndata (concat_on_disk) | 6.11 s | 344.4 MB | 832.4 MB | time +46% |
+| anndata (in memory) | 11.90 s | 1.8 GB | 580.3 MB | time +114% |
 | scanpy | n/a | n/a | n/a | - |
 | | *scanpy has no concat of its own; it re-exports anndata's* | | | |
 
@@ -84,9 +84,9 @@ Concatenate carrying var columns forward -- the REQ-71798 case.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 1.29 s | 252.8 MB | 45.7 MB | time -40% |
-| anndata (concat_on_disk) | 1.52 s | 269.4 MB | 63.2 MB | time -33% |
-| anndata (in memory) | 1.65 s | 297.9 MB | 44.6 MB | time -39% |
+| adata-cli | 1.97 s | 252.2 MB | 45.7 MB | time +53% |
+| anndata (concat_on_disk) | 1.99 s | 269.8 MB | 63.2 MB | time +31% |
+| anndata (in memory) | 2.39 s | 296.7 MB | 44.6 MB | time +45% |
 
 ### `subset-query`
 
@@ -94,10 +94,10 @@ Keep the obs rows matching a predicate on an existing column.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 2.29 s | 234.8 MB | 146.3 MB | time -49% |
-| anndata (backed) | 2.69 s | 700.6 MB | 146.6 MB | time -47% |
-| anndata (in memory) | 2.85 s | 995.1 MB | 146.6 MB | time -46% |
-| scanpy (filter_cells) | 5.12 s | 1.6 GB | 291.2 MB | time -44% |
+| adata-cli | 4.53 s | 152.6 MB | 146.3 MB | time +98%, RSS -35% |
+| anndata (backed) | 4.67 s | 665.9 MB | 146.6 MB | time +74% |
+| anndata (in memory) | 4.96 s | 994.4 MB | 146.6 MB | time +74% |
+| scanpy (filter_cells) | 8.49 s | 1.6 GB | 291.2 MB | time +66% |
 
 ### `h5ad-to-zarr`
 
@@ -105,8 +105,8 @@ Convert a store to Zarr.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 3.52 s | 173.4 MB | 151.6 MB in 4717 files | time -43%, RSS +22% |
-| anndata (in memory) | 3.76 s | 785.0 MB | 136.8 MB in 55 files | time -38% |
+| adata-cli | 5.89 s | 141.4 MB | 151.6 MB in 4717 files | time +68%, RSS -18% |
+| anndata (in memory) | 5.64 s | 785.9 MB | 136.8 MB in 55 files | time +50% |
 | scanpy | n/a | n/a | n/a | - |
 | | *no streaming converter; scanpy defers to anndata* | | | |
 
@@ -116,9 +116,9 @@ Report what is in the store, without reading the matrix.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 0.59 s | 89.1 MB | - | time -33% |
-| anndata (read_elem on obs) | 1.28 s | 169.8 MB | - | time -30% |
-| anndata (full load) | 2.09 s | 593.6 MB | - | time -36% |
+| adata-cli | 0.69 s | 89.4 MB | - | time +17% |
+| anndata (read_elem on obs) | 1.48 s | 169.0 MB | - | time +16% |
+| anndata (full load) | 2.92 s | 593.2 MB | - | time +40% |
 
 ### `export-obs`
 
@@ -126,9 +126,9 @@ Write the obs table out as CSV.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 0.69 s | 101.2 MB | 1.8 MB | time -30% |
-| anndata (read_elem on obs) | 1.31 s | 170.2 MB | 1.8 MB | time -26% |
-| anndata (full load) | 2.13 s | 593.6 MB | 1.8 MB | time -36% |
+| adata-cli | 0.86 s | 101.2 MB | 1.8 MB | time +25% |
+| anndata (read_elem on obs) | 1.53 s | 169.9 MB | 1.8 MB | time +17% |
+| anndata (full load) | 2.98 s | 593.5 MB | 1.8 MB | time +40% |
 
 ### `split-by-sample`
 
@@ -136,8 +136,8 @@ Write one store per distinct value of an obs column.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 3.36 s | 206.7 MB | 301.2 MB in 9 files | time -53% |
-| anndata (hand-written loop) | 4.08 s | 695.2 MB | 301.7 MB in 8 files | time -48% |
+| adata-cli | 7.37 s | 150.7 MB | 301.2 MB in 9 files | time +119%, RSS -27% |
+| anndata (hand-written loop) | 7.46 s | 694.7 MB | 301.7 MB in 8 files | time +83% |
 
 ### `ls`
 
@@ -145,8 +145,8 @@ List everything in the store.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 0.58 s | 87.7 MB | - | time -30% |
-| h5py (visit) | 1.21 s | 145.6 MB | - | time -25% |
+| adata-cli | 0.68 s | 87.8 MB | - | time +18% |
+| h5py (visit) | 1.35 s | 145.0 MB | - | time +12% |
 | h5ls -r | n/a | n/a | n/a | - |
 | | *h5ls is not installed* | | | |
 
@@ -156,8 +156,8 @@ Write an empty store with a given obs/var shape.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 0.62 s | 101.1 MB | 3.4 MB | time -30% |
-| anndata | 4.50 s | 245.3 MB | 49.2 MB | time -49% |
+| adata-cli | 0.74 s | 100.9 MB | 3.4 MB | time +19% |
+| anndata | 8.44 s | 250.9 MB | 49.2 MB | time +87% |
 
 ### `export-array`
 
@@ -165,9 +165,9 @@ Write a dense element out as .npy.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 0.61 s | 91.6 MB | 10.0 MB | time -28% |
-| anndata (read_elem) | 1.19 s | 163.2 MB | 10.0 MB | time -29% |
-| anndata (full load) | 2.07 s | 593.4 MB | 10.0 MB | time -37% |
+| adata-cli | 0.71 s | 91.3 MB | 10.0 MB | time +17% |
+| anndata (read_elem) | 1.37 s | 163.0 MB | 10.0 MB | time +15% |
+| anndata (full load) | 2.94 s | 593.3 MB | 10.0 MB | time +42% |
 
 ### `export-sparse`
 
@@ -175,9 +175,9 @@ Write X out as Matrix Market text.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 8.48 s | 265.5 MB | 661.3 MB | time -38% |
-| anndata (sparse_dataset) | 4.15 s | 977.0 MB | 661.6 MB | time -39% |
-| anndata (full load) | 4.24 s | 784.9 MB | 661.6 MB | time -39% |
+| adata-cli | 12.97 s | 265.6 MB | 661.3 MB | time +53% |
+| anndata (sparse_dataset) | 6.47 s | 976.4 MB | 661.6 MB | time +56% |
+| anndata (full load) | 6.62 s | 783.9 MB | 661.6 MB | time +56% |
 
 ### `import-dataframe`
 
@@ -185,8 +185,8 @@ Replace obs from a CSV.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 1.34 s | 139.6 MB | 296.0 MB | time -13% |
-| anndata | 3.50 s | 603.0 MB | 291.2 MB | time -50% |
+| adata-cli | 1.36 s | 139.6 MB | 296.0 MB | no change |
+| anndata | 6.61 s | 603.0 MB | 291.2 MB | time +89% |
 
 ### `import-10x-mtx`
 
@@ -194,8 +194,8 @@ Read a gzipped Cell Ranger 3 MTX folder of the same counts into an h5ad. adata-c
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 11.38 s | 382.6 MB | 279.2 MB | time -44% |
-| scanpy | 10.33 s | 3.3 GB | 284.6 MB | time -28% |
+| adata-cli | 20.03 s | 391.2 MB | 279.2 MB | time +76% |
+| scanpy | 13.32 s | 3.3 GB | 284.6 MB | time +29% |
 
 ### `import-xenium`
 
@@ -203,8 +203,8 @@ Read a Xenium bundle of the same counts -- the cell matrix, a cells.csv.gz of ce
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 8.42 s | 261.3 MB | 131.9 MB | time -32% |
-| scanpy | 5.22 s | 717.8 MB | 280.3 MB | time -38% |
+| adata-cli | 12.77 s | 212.0 MB | 131.9 MB | time +52%, RSS -19% |
+| scanpy | 7.81 s | 717.3 MB | 280.3 MB | time +50% |
 
 ### `import-visium-cells`
 
@@ -212,8 +212,8 @@ Read Space Ranger 4's segmented cells holding the same counts -- the cell matrix
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 9.25 s | 242.3 MB | 131.8 MB | time -33% |
-| scanpy | 6.33 s | 776.3 MB | 281.2 MB | time -40% |
+| adata-cli | 14.28 s | 192.3 MB | 131.8 MB | time +54%, RSS -21% |
+| scanpy | 9.60 s | 779.3 MB | 281.2 MB | time +52% |
 
 ### `import-csv`
 
@@ -221,8 +221,8 @@ Read a dense count table, a CSV of the first 10,000 cells, into an h5ad. adata-c
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 6.38 s | 183.1 MB | 56.5 MB | time -42% |
-| anndata | 10.00 s | 1.8 GB | 44.7 MB | time -41% |
+| adata-cli | 10.05 s | 191.8 MB | 56.5 MB | time +57% |
+| anndata | 16.60 s | 1.8 GB | 44.7 MB | time +66% |
 
 ### `concat-outer`
 
@@ -230,9 +230,9 @@ Concatenate two stores keeping the union of variables.
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 6.23 s | 258.0 MB | 583.6 MB | time -52% |
-| anndata (concat_on_disk) | 4.36 s | 333.9 MB | 832.4 MB | time -34% |
-| anndata (in memory) | 5.76 s | 1.8 GB | 580.3 MB | time -54% |
+| adata-cli | 12.22 s | 249.0 MB | 583.6 MB | time +96% |
+| anndata (concat_on_disk) | 6.06 s | 334.1 MB | 832.4 MB | time +39% |
+| anndata (in memory) | 11.86 s | 1.8 GB | 580.3 MB | time +106% |
 
 ### `recast-narrow`
 
@@ -240,8 +240,8 @@ Narrow X from float64 values with int64 indices to float32 and int32, as issue #
 
 | Contender | Wall time | Peak RSS | Input → output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 2.43 s | 136.7 MB | 815.6 MB → 415.4 MB (-49%) | time -16% |
-| anndata (in memory) | 3.32 s | 1.4 GB | 815.6 MB → 417.3 MB (-49%) | time -16% |
+| adata-cli | 2.45 s | 136.5 MB | 815.6 MB → 415.4 MB (-49%) | no change |
+| anndata (in memory) | 3.64 s | 1.4 GB | 815.6 MB → 417.3 MB (-49%) | no change |
 | scanpy | n/a | n/a | n/a | - |
 | | *no dtype rewrite; scanpy defers to anndata* | | | |
 
@@ -251,8 +251,8 @@ The same narrowing on an lzf-compressed X. Integer counts in float64 are mostly 
 
 | Contender | Wall time | Peak RSS | Input → output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 3.54 s | 146.1 MB | 302.5 MB → 291.1 MB (-4%) | time -58% |
-| anndata (in memory) | 3.77 s | 1.4 GB | 302.5 MB → 291.2 MB (-4%) | time -54% |
+| adata-cli | 8.01 s | 145.9 MB | 302.5 MB → 291.1 MB (-4%) | time +126% |
+| anndata (in memory) | 7.72 s | 1.4 GB | 302.5 MB → 291.2 MB (-4%) | time +105% |
 
 ### `convert-layout`
 
@@ -260,9 +260,9 @@ Transpose X from CSR to CSC. The output should be the size of the input: 0.7.0 f
 
 | Contender | Wall time | Peak RSS | Input → output | vs previous |
 |---|---|---|---|---|
-| adata-cli (streaming) | 7.35 s | 172.7 MB | 291.2 MB → 297.0 MB (+2%) | time -40% |
-| adata-cli (--in-memory) | 7.48 s | 2.3 GB | 291.2 MB → 297.0 MB (+2%) | time -36% |
-| anndata (in memory) | 3.79 s | 994.7 MB | 291.2 MB → 297.0 MB (+2%) | time -48% |
+| adata-cli (streaming) | 10.78 s | 171.9 MB | 291.2 MB → 297.0 MB (+2%) | time +47% |
+| adata-cli (--in-memory) | 11.26 s | 2.3 GB | 291.2 MB → 297.0 MB (+2%) | time +50% |
+| anndata (in memory) | 6.86 s | 993.8 MB | 291.2 MB → 297.0 MB (+2%) | time +81% |
 
 ### `rss-vs-size`
 
@@ -270,8 +270,8 @@ Does peak memory track input size, at a fixed --chunk? This is the README's clai
 
 | Contender | Wall time | Peak RSS | Output | vs previous |
 |---|---|---|---|---|
-| adata-cli | 6.11 s | 262.1 MB | 583.6 MB | time -53% |
-| anndata (in memory) | 5.74 s | 1.8 GB | 580.3 MB | time -54% |
+| adata-cli | 12.37 s | 261.4 MB | 583.6 MB | time +103% |
+| anndata (in memory) | 11.89 s | 1.8 GB | 580.3 MB | time +107% |
 
 ---
 
@@ -285,6 +285,7 @@ Rows marked `n/a` are operations the baseline does not offer; that is a result, 
 
 | Run | Ref | Tier | Wall time | Peak RSS | Raw |
 |---|---|---|---|---|---|
+| 2026-12-14T00:30:06Z | `0.17.15` | ci | 12.21 s | 261.5 MB | [json](https://github.com/cellgeni/adata-cli/blob/main/docs/benchmarks/0.17.15.json) |
 | 2026-12-12T21:07:11Z | `0.17.14` | ci | 5.98 s | 266.2 MB | [json](https://github.com/cellgeni/adata-cli/blob/main/docs/benchmarks/0.17.14.json) |
 | 2026-12-11T13:04:52Z | `0.17.13` | ci | 12.91 s | 257.8 MB | [json](https://github.com/cellgeni/adata-cli/blob/main/docs/benchmarks/0.17.13.json) |
 | 2026-12-09T23:31:06Z | `0.17.12` | ci | 12.51 s | 280.9 MB | [json](https://github.com/cellgeni/adata-cli/blob/main/docs/benchmarks/0.17.12.json) |
