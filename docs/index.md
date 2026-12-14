@@ -34,8 +34,8 @@ pip install 'pyadata-cli[spatial]'  # also read Visium HD (adds pyarrow)
 ```
 
 The command is `adata`. The distribution is named `pyadata-cli` because
-`adata-cli` was already taken on PyPI by an unrelated project. Python 3.12 or
-later.
+`adata-cli` was already taken on PyPI by an unrelated project. Python 3.12 to
+3.14 (3.15 once h5py publishes wheels for it).
 
 Or use the container, which has both extras and duckdb in it:
 

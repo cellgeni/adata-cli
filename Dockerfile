@@ -1,12 +1,17 @@
-# Base image: Python 3.12 + uv preinstalled (Debian slim), pinned by digest
+# Base image: Python 3.14 + uv preinstalled (Debian slim), pinned by digest
 # (of the multi-arch index) so a rebuilt release gets the same base. Up to
-# 0.17.4 this was the floating `python3.12-bookworm-slim`, which has pointed
-# at this image since uv 0.9.30. To move it, take the index digest of the new
-# tag:  docker buildx imagetools inspect ghcr.io/astral-sh/uv:<tag>
-FROM ghcr.io/astral-sh/uv:0.9.30-python3.12-bookworm-slim@sha256:e5b65587bce7de595f299855d7385fe7fca39b8a74baa261ba1b7147afa78e58
+# 0.17.4 this was the floating `python3.12-bookworm-slim`. Up to 0.18.1 it
+# ran Python 3.12, which has had security fixes only since April 2025; 3.14
+# is the oldest Python still getting bug fixes, and every pull request tests
+# it. Its Python must be the one .python-version names, or `uv sync` fetches
+# a second interpreter into the image (test_packaging.py checks). uv stays
+# at 0.9.30, the last uv with a bookworm image, until the base moves to
+# trixie. To move it, take the index digest of the new tag:
+#   docker buildx imagetools inspect ghcr.io/astral-sh/uv:<tag>
+FROM ghcr.io/astral-sh/uv:0.9.30-python3.14-bookworm-slim@sha256:7cf77f594be8042dab6daa9fe326f90962252268b4f120a7f5dccce4d947e6c1
 
 # PYTHONNOUSERSITE: Apptainer bind-mounts the host $HOME by default, so a user's
-#   ~/.local/lib/python3.12/site-packages would otherwise shadow this venv.
+#   ~/.local/lib/python3.14/site-packages would otherwise shadow this venv.
 # XDG_CACHE_HOME: Nextflow is commonly configured with `-u $(id -u):$(id -g)`,
 #   which leaves the container with no writable $HOME.
 # UV_COMPILE_BYTECODE: bake .pyc at build time, so nothing writes to a

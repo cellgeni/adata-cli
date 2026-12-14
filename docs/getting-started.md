@@ -17,7 +17,10 @@ example file.
 
 ## 1 Install
 
-You need Python 3.12 or later.
+You need Python 3.12, 3.13 or 3.14. On 3.15, pip has to build h5py and
+numcodecs from source, since neither publishes wheels for 3.15 yet, and
+that needs a C compiler and HDF5. Use 3.14, or the container, until they
+do.
 
 ```bash
 pip install pyadata-cli

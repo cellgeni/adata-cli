@@ -41,9 +41,10 @@ jobs:
     name: tests (py${{ matrix.python-version }})
 
     env:
-      # uv takes its interpreter from .python-version (3.12, for local work)
-      # before the one setup-python puts on PATH, so up to 0.17.4 the py3.13
-      # leg ran the suite on 3.12. UV_PYTHON outranks the file.
+      # uv takes its interpreter from .python-version (3.14: local work, the
+      # image and the benchmarks) before the one setup-python puts on PATH,
+      # so up to 0.17.4 the py3.13 leg ran the suite on the file's 3.12.
+      # UV_PYTHON outranks the file.
       UV_PYTHON: ${{ matrix.python-version }}
       # Line coverage through sys.monitoring (3.12+) rather than a trace
       # function: the same numbers, without the trace function's cost on
