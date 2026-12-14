@@ -718,6 +718,14 @@ jobs:
       - name: Install dependencies (frozen)
         run: uv sync --extra dev --frozen
 
+      # R's Matrix::readMM, the way Seurat users read Matrix Market, reads
+      # the multi-member gzip that 0.18's Matrix Market workers write. Its
+      # case skips without Rscript, and the check below refuses a skip.
+      - name: Install R and its Matrix package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core r-cran-matrix
+
       - name: Run external reader tests
         env:
           # An environment that will not build must fail the job, not skip.
@@ -739,7 +747,9 @@ jobs:
   # the newest; without this one a floor is a number nobody has installed.
   floors:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 0.18's suite at the floors takes about 25 minutes on py3.12 (it had
+    # reached 80% when 20 ran out), slower than the lock's newer releases.
+    timeout-minutes: 35
 
     permissions:
       contents: read

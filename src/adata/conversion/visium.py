@@ -51,6 +51,7 @@ import numpy as np
 from rich.console import Console
 
 from adata.conversion import tenx
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import Target, describe_import, write_obs_index, write_var
 from adata.conversion.spatial import (
@@ -525,6 +526,21 @@ class VisiumImport(Converter):
                 analysis=analysis,
             ),
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        detail = plan.detail
+        if detail.cells is not None:
+            columns = ["cell_area"] + (["nucleus_area"] if detail.nuclei is not None else [])
+        elif isinstance(detail.positions, ParquetTable):
+            columns = list(POSITION_COLUMNS[1:4])
+        else:
+            columns = [c.name for c in detail.positions.columns
+                       if c.name not in ("pxl_col_in_fullres", "pxl_row_in_fullres")]
+        if detail.analysis.clusters is not None:
+            columns.append("graphclust")
+        if detail.filtered_barcodes:
+            columns.append("filtered_barcodes")
+        return [FrameSchema(columns=columns) for _ in plan.outputs]
 
     def write(self, plan: ConversionPlan, staged: Sequence[Path], console: Console) -> None:
         detail: _Plan = plan.detail

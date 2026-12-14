@@ -15,6 +15,8 @@ measured it is
 [`benchmarks/lustre/`](https://github.com/cellgeni/adata-cli/tree/main/benchmarks/lustre),
 and the numbers on this page are in its
 [cleaned summary](https://github.com/cellgeni/adata-cli/blob/main/benchmarks/lustre/results/2026-12.json).
+[Worker threads](#worker-threads) measures 0.18's workers against 0.17.14,
+later in the month.
 
 In short:
 
@@ -35,6 +37,9 @@ In short:
   ([#129](https://github.com/cellgeni/adata-cli/pull/129)): sparse reads of at
   least 32 MiB, about 3.7 times faster on a narrow matrix, and no numpy huge
   pages, which on some nodes made a write hundreds of times slower.
+- **From 0.18, gzip outputs are compressed on several cores:**
+  `convert --compression gzip` ran 1.8 to 3.1 times as fast with 4 or 8
+  workers, on Lustre and on `/tmp` ([below](#worker-threads)).
 
 ## The stores
 
@@ -313,6 +318,65 @@ failed compactions in 143 million. From 0.17.8
 request off for its run, and `NUMPY_MADVISE_HUGEPAGE=1` keeps it (see
 [Huge pages](../guides/pipelines.md#huge-pages)).
 
+## Worker threads
+
+From 0.18, `--threads N` (or `ADATA_THREADS`) gives a command compute
+workers, up to eight by default and never more than the job's CPUs
+([Worker threads](commands.md#worker-threads)). They were measured on 13
+December 2026: the 0.18 candidate at 1, 4 and 8 workers against 0.17.14, in
+LSF jobs of 10 slots on shared nodes of 256 cores (load averages of 126 to
+205), three rounds of each on Lustre and on node-local `/tmp`. The caches were
+dropped before every run, and every output was checked against 0.17.14's.
+
+Two stores: the 6.7 GB store, and a quarter of the 55 GB store's cells
+(15.7 GB, 1.17M cells × 12,288 genes). Except for `convert`, which writes
+gzip from the plain store, the gzip work reads a gzip copy of each store
+(1.6 and 2.3 GB), since `concat`, `recast` and `subset` keep their source's
+compression. Speed over 0.17.14, medians, Lustre / `/tmp`:
+
+| Work, gzip h5ad output | 6.7 GB, 4 workers | 6.7 GB, 8 workers | 15.7 GB, 4 workers | 15.7 GB, 8 workers |
+|---|---|---|---|---|
+| `convert --compression gzip` | **2.00 / 2.38** | **2.16 / 2.58** | **1.84 / 2.56** | **1.91 / 3.06** |
+| `concat` of two copies | 1.09 / 1.00 | 1.12 / 0.98 | **1.69 / 1.75** | **1.88 / 2.13** |
+| `recast --layout` | 1.38 / 1.44 | 1.44 / 1.48 | 1.10 / 1.28 | 0.88 / 1.30 |
+| `subset --obs`, half the cells | 1.17 / 1.28 | 1.23 / 1.30 | 1.26 / 1.62 | 1.34 / 1.75 |
+
+`convert` of the 15.7 GB store took 331 s on Lustre with 0.17.14 and 173 s
+with 8 workers; on `/tmp`, 260 s and 85 s. Only compressing runs on the
+workers. A gzip input still inflates on one core, so `concat` of the 6.7 GB
+store's copies, which spends its time reading them, gains nothing. On
+Lustre, `recast` of the 15.7 GB store spent most of its run waiting for the
+filesystem, and its rounds varied by up to 2× for 0.17.14 as for the
+candidate. At one worker the medians were 0.85 to 1.14 times 0.17.14's,
+apart from that `recast` on Lustre (0.53). Peak memory stayed within 0.74
+to 1.28 times 0.17.14's, never more than about 95 MB above it.
+
+Uncompressed outputs gain nothing from workers: `concat`, `recast` and
+`subset --var` of the plain stores ran at 0.75 to 1.47 times 0.17.14's
+speed at every worker count, within the rounds' own spread. `subset --var`
+of the 15.7 GB store used 0.59 (Lustre) and 0.64 (`/tmp`) times 0.17.14's
+memory at one worker.
+
+Matrix Market, speed over 0.17.14 on the 6.7 GB store, Lustre / `/tmp`:
+
+| Work | 1 worker | 4 workers | 8 workers |
+|---|---|---|---|
+| `export sparse`, the counts layer to `.mtx.gz` | 0.98 / 1.04 | 1.21 / 1.38 | 1.18 / 1.21 |
+| `export sparse`, fractional X to `.mtx.gz`, over 0.18 at one worker | 1.00 | 1.70 / 1.45 | 1.69 / 1.44 |
+| `import sparse` from `.mtx.gz`, parsing on the workers (dropped) | 1.12 / 1.15 | 0.21 / 0.22 | 0.53 / 0.15 |
+
+An export formats and gzips pieces of each block on the workers, and its
+output is the same text as with one. Parsing on the workers was dropped
+before 0.18: each piece of text allocates and frees its own arrays, and
+with 4 or 8 threads doing so at once on a busy node, most of the run went
+to the kernel (3,100 to 7,600 s of system time, against 22 to 40 s on one
+thread). Matrix Market imports parse on one thread, 1.12 to 1.15 times as
+fast as 0.17.14.
+
+CSV export does not use the workers. Exporting the 6.7 GB store's obs
+(823 MB of CSV) took 125 s on Lustre and 67 s on `/tmp`, at any
+`--threads`.
+
 ## What was ruled out
 
 - **Parallel readers of HDF5:** zarr over HDF5 chunks, DuckDB's `h5db` and
@@ -328,17 +392,20 @@ request off for its run, and `NUMPY_MADVISE_HUGEPAGE=1` keeps it (see
 In order of what the measurements promise for the work:
 
 1. **Compress gzip HDF5 outputs on several cores.** gzip h5ad, 10x `.h5`, and
-   10x `.h5` back to h5ad spend 62 to 74% compressing on one core.
+   10x `.h5` back to h5ad spend 62 to 74% compressing on one core. Done in
+   0.18 ([above](#worker-threads)).
 2. **Threaded gzip and faster number formatting** for Matrix Market and 10x MTX
-   output.
+   output. 0.18 formats and gzips on the workers, 1.2 to 1.7 times as fast.
 3. **A faster Matrix Market parser.** DuckDB parsed and sorted the same file
-   5.8 times faster.
+   5.8 times faster. Parsing on worker threads was tried for 0.18 and
+   dropped ([above](#worker-threads)).
 4. **A direct-I/O reader of HDF5 chunks:** large reads of runs of chunks, many in
    flight. Lustre reads 4 to 5 GB/s that way, at little CPU, and the same on
    every node. On NFS, zarr's parallel reads of the same chunks already read
    3.8 times as fast as h5py.
 5. **The 32 MiB floor in `concat` and `recast`,** which still read narrow sparse
-   matrices in small pieces.
+   matrices in small pieces. Done in 0.18; on the stores measured it made no
+   difference to speed ([above](#worker-threads)).
 
 ## Reproducing
 

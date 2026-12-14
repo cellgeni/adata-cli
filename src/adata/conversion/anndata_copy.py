@@ -11,6 +11,7 @@ from typing import Optional, Sequence
 
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.elements.write import ensure_anndata_skeleton
 from adata.storage import (
@@ -71,6 +72,12 @@ class AnnDataCopy(Converter):
             ),
             detail={"zarr_format": zarr_format, "compression": options.compression},
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        from adata.conversion.sample import require_obs
+
+        with open_store(plan.source, "r", require_anndata=False) as source:
+            return [FrameSchema.read(require_obs(source.root, f"'{plan.source.name}'"))]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console

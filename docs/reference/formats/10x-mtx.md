@@ -87,6 +87,13 @@ is left out, with a warning. The matrix's size line may claim no more
 entries than its bytes can hold (four an entry at least, and gzip inflates
 a byte 1,032 times at most), nor a size below 0.
 
+`--threads` sets the workers that format an export's Matrix Market text
+and compress an import's HDF5 matrix; the text of an import is parsed on
+one thread (see [Worker threads](../commands.md#worker-threads)). Gzip
+exports with several workers contain ordered complete members whose
+decompressed text matches the one-worker output. Barcode and feature files
+use the ordinary gzip stream.
+
 Exporting needs `--to 10x-mtx`, since a folder has no extension to say so,
 and writes a Cell Ranger 3 folder: gzipped (`--compression none` for plain
 files) and three feature columns, from X or the matrix `--layer` names.

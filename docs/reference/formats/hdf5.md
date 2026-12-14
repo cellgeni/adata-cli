@@ -8,26 +8,31 @@ nav_order: 9
 # HDF5 matrices
 
 One 2-D numeric dataset of a plain HDF5 file, as anndata's `read_hdf`
-reads it. `--key` names it; without `--key` nothing is written, and the
+reads it. `--dataset-key` names it; without `--dataset-key` nothing is written, and the
 refusal lists the file's 2-D numeric datasets with their shapes and
 dtypes, and the 1-D ones that could name their rows and columns.
 
+`--key` names a sample with `--index-unique` or `--label`. Use
+`--dataset-key counts --key s1 --label sample` to select both. Until 1.0.0,
+old plain HDF5 commands with `--key` and none of those three other options
+still select the dataset, with a deprecation warning.
+
 ```bash
 adata convert matrix.hdf5 -o matrix.h5ad
-adata convert matrix.hdf5 -o matrix.h5ad --key data/counts
-adata convert export.h5 -o export.h5ad --from hdf5 --key exprs --transpose
-adata convert matrix.hdf5 -o matrix.h5ad --key counts --obs-names-key barcodes --var-names-key genes
+adata convert matrix.hdf5 -o matrix.h5ad --dataset-key data/counts
+adata convert export.h5 -o export.h5ad --from hdf5 --dataset-key exprs --transpose
+adata convert matrix.hdf5 -o matrix.h5ad --dataset-key counts --obs-names-key barcodes --var-names-key genes
 ```
 
 | HDF5 file | AnnData |
 |---|---|
-| the dataset `--key` names (its rows are cells; genes with `--transpose`) | X, CSR (`--dense` keeps it dense), its dtype kept but for float16, which a CSR holds as float32 |
+| the dataset `--dataset-key` names (its rows are cells; genes with `--transpose`) | X, CSR (`--dense` keeps it dense), its dtype kept but for float16, which a CSR holds as float32 |
 | `row_names` and `col_names` at the root, naming the dataset's rows and columns | obs and var names |
 | the key and the names' datasets | `uns["hdf5"]` |
 
 | Flag | Meaning |
 |---|---|
-| `--key` | The 2-D dataset that becomes X |
+| `--dataset-key` | The 2-D dataset that becomes X |
 | `--transpose` | The dataset holds genes as rows and cells as columns |
 | `--obs-names-key`, `--var-names-key` | The 1-D datasets naming the cells and the genes, in place of `row_names` and `col_names` |
 | `--dense` | Keep X dense (default: CSR) |

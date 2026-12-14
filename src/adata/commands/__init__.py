@@ -8,3 +8,4 @@ from adata.commands.split import split_store
 from adata.commands.concat import MERGE_CHOICES, MERGE_STRATEGIES, concat_stores
 from adata.commands.recast import recast_store
 from adata.commands.convert import convert_store
+from adata.commands.set_index import set_index as set_frame_index

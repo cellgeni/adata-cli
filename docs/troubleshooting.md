@@ -32,7 +32,7 @@ Two variants say more:
 
 | Message | Fix |
 |---|---|
-| `'x.h5' is HDF5, but no format this reads: pass --from hdf5 with --key to read one of its datasets as X.` | A plain HDF5 file, not a 10x matrix: see [HDF5 matrices](reference/formats/hdf5.md) |
+| `'x.h5' is HDF5, but no format this reads: pass --from hdf5 with --dataset-key to read one of its datasets as X.` | A plain HDF5 file, not a 10x matrix: see [HDF5 matrices](reference/formats/hdf5.md) |
 | `'matrix.mtx.gz' is a single Matrix Market file, which convert does not read on its own` | Give the folder holding it with its barcodes and features, or use `adata import sparse` to put the matrix into a store |
 
 ### `Cannot tell the output format from 'x'. Use a known extension or pass --to`

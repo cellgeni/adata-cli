@@ -43,6 +43,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.features import (
     STRING_STEP,
@@ -97,6 +98,7 @@ from adata.formats.textio import (
 )
 from adata.storage import COMPRESSIONS, GZIP_LEVEL, is_dataset, open_store
 from adata.util.markup import literal
+from adata.util import workers
 from adata.util.path import is_zarr_path
 
 #: The velocyto matrices STARsolo writes, in the order they become layers.
@@ -469,6 +471,9 @@ class MtxImport(Converter):
             local=local, n_targets=len(targets), target_cols=widths,
         )
 
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        return [FrameSchema() for _ in plan.outputs]
+
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console
     ) -> None:
@@ -699,7 +704,8 @@ class MtxExport(Converter):
             check_sparse(matrix)
             with console.status(f"[cyan]Counting the entries of {literal(source.path)}...[/]"):
                 nnz = count_entries(matrix)
-            with create_binary(folder / f"matrix.mtx{ext}", gzipped=gzipped, level=GZIP_LEVEL) as fh:
+            with create_binary(folder / f"matrix.mtx{ext}", gzipped=gzipped, level=GZIP_LEVEL,
+                               members=workers.count() > 1) as fh:
                 write_header(
                     fh,
                     field=mtx_field(matrix.dtype),

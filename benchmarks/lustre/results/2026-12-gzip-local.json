@@ -1,0 +1,168 @@
+{
+  "scope": "Local macOS 32 MiB HDF5 chunk-write kernel only; not end-to-end command or cluster evidence",
+  "dtype": "float32",
+  "gzip_level": 4,
+  "rounds": 3,
+  "order": "1,4; 4,1; 1,4",
+  "fixtures": {
+    "sparse-values": {
+      "shape": [
+        8388608
+      ],
+      "chunks": [
+        65536
+      ],
+      "values": "seed 1 Poisson(1)"
+    },
+    "loom": {
+      "shape": [
+        4096,
+        2048
+      ],
+      "chunks": [
+        64,
+        64
+      ],
+      "values": "same generator Poisson(1)"
+    },
+    "empty-loom": {
+      "shape": [
+        4096,
+        2048
+      ],
+      "chunks": [
+        64,
+        64
+      ],
+      "values": "zeros"
+    }
+  },
+  "records": [
+    {
+      "case": "sparse-values",
+      "round": 0,
+      "threads": 1,
+      "seconds": 0.4414139590226114,
+      "size": 4537610
+    },
+    {
+      "case": "sparse-values",
+      "round": 0,
+      "threads": 4,
+      "seconds": 0.11599295912310481,
+      "size": 4537610
+    },
+    {
+      "case": "sparse-values",
+      "round": 1,
+      "threads": 4,
+      "seconds": 0.11119291698560119,
+      "size": 4537610
+    },
+    {
+      "case": "sparse-values",
+      "round": 1,
+      "threads": 1,
+      "seconds": 0.44577458407729864,
+      "size": 4537610
+    },
+    {
+      "case": "sparse-values",
+      "round": 2,
+      "threads": 1,
+      "seconds": 0.44084812491200864,
+      "size": 4537610
+    },
+    {
+      "case": "sparse-values",
+      "round": 2,
+      "threads": 4,
+      "seconds": 0.12080537504516542,
+      "size": 4537610
+    },
+    {
+      "case": "loom",
+      "round": 0,
+      "threads": 1,
+      "seconds": 0.511150541016832,
+      "size": 4706579
+    },
+    {
+      "case": "loom",
+      "round": 0,
+      "threads": 4,
+      "seconds": 0.15605841693468392,
+      "size": 4706579
+    },
+    {
+      "case": "loom",
+      "round": 1,
+      "threads": 4,
+      "seconds": 0.1641883330885321,
+      "size": 4706579
+    },
+    {
+      "case": "loom",
+      "round": 1,
+      "threads": 1,
+      "seconds": 0.5126117919571698,
+      "size": 4706579
+    },
+    {
+      "case": "loom",
+      "round": 2,
+      "threads": 1,
+      "seconds": 0.49314641603268683,
+      "size": 4706579
+    },
+    {
+      "case": "loom",
+      "round": 2,
+      "threads": 4,
+      "seconds": 0.17599458410404623,
+      "size": 4706579
+    },
+    {
+      "case": "empty-loom",
+      "round": 0,
+      "threads": 1,
+      "seconds": 0.14160104212351143,
+      "size": 178064
+    },
+    {
+      "case": "empty-loom",
+      "round": 0,
+      "threads": 4,
+      "seconds": 0.10820545814931393,
+      "size": 178064
+    },
+    {
+      "case": "empty-loom",
+      "round": 1,
+      "threads": 4,
+      "seconds": 0.09426245791837573,
+      "size": 178064
+    },
+    {
+      "case": "empty-loom",
+      "round": 1,
+      "threads": 1,
+      "seconds": 0.1234358751680702,
+      "size": 178064
+    },
+    {
+      "case": "empty-loom",
+      "round": 2,
+      "threads": 1,
+      "seconds": 0.1326546249911189,
+      "size": 178064
+    },
+    {
+      "case": "empty-loom",
+      "round": 2,
+      "threads": 4,
+      "seconds": 0.09926175000146031,
+      "size": 178064
+    }
+  ]
+}

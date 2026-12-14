@@ -1,6 +1,6 @@
 """One 2-D dataset of a plain HDF5 file as X, as anndata's `read_hdf` reads it.
 
-`--key` names the dataset. Without it nothing is written: the refusal lists
+`--dataset-key` names the dataset. Without it nothing is written: the refusal lists
 the file's 2-D numeric datasets, and the 1-D ones that could name their rows
 and columns, as `read_hdf` lists the file's keys.
 
@@ -26,6 +26,7 @@ import h5py
 import numpy as np
 from rich.console import Console
 
+from adata.core.frame import FrameSchema
 from adata.conversion.base import ConversionPlan, Converter, Options
 from adata.conversion.dense import sparse_dtype, write_dense_matrix
 from adata.conversion.features import STRING_STEP, Target, write_obs_index, write_var
@@ -99,7 +100,7 @@ class _Import:
 
 class Hdf5Import(Converter):
     options = frozenset({
-        "--key", "--obs-names-key", "--var-names-key", "--transpose", "--dense",
+        "--dataset-key", "--obs-names-key", "--var-names-key", "--transpose", "--dense",
         "--compression", "--make-unique",
     })
 
@@ -119,11 +120,14 @@ class Hdf5Import(Converter):
             )
         name = Path(source).name
         warnings: List[str] = []
+        # Until 1.0.0 an HDF5 dataset may still be named with --key, which
+        # `convert_store` hands on as `dataset_key`; its errors name it so.
+        flag = "--key" if "--key" in options.given and "--dataset-key" not in options.given else "--dataset-key"
         with h5py.File(source, "r") as handle:
-            key = options.key
+            key = options.dataset_key
             if key is None:
                 raise ValueError(
-                    f"{name}: name the dataset that becomes X with --key. {_listing(handle)}"
+                    f"{name}: name the dataset that becomes X with --dataset-key. {_listing(handle)}"
                 )
             obj = handle.get(key)
             if not _numeric_2d(obj):
@@ -132,7 +136,7 @@ class Hdf5Import(Converter):
                     else f"a {obj.ndim}-D {obj.dtype} dataset"
                 )
                 raise ValueError(
-                    f"--key {key}: {name} holds {what} there, not a 2-D numeric "
+                    f"{flag} {key}: {name} holds {what} there, not a 2-D numeric "
                     f"dataset. {_listing(handle)}"
                 )
             rows, cols = obj.shape
@@ -214,6 +218,9 @@ class Hdf5Import(Converter):
             warnings=warnings,
             detail=detail,
         )
+
+    def obs_schemas(self, plan: ConversionPlan) -> Sequence[FrameSchema]:
+        return [FrameSchema() for _ in plan.outputs]
 
     def write(
         self, plan: ConversionPlan, staged: Sequence[Path], console: Console
