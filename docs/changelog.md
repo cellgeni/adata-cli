@@ -37,8 +37,8 @@ output.
   ([#169](https://github.com/cellgeni/adata-cli/issues/169)). Key columns
   (`-i`, comma separated) match the frame's index or its columns (`--on`);
   `--how left`, the default, keeps every row; `--how inner`, on the root
-  `obs` or `var`, keeps only matched rows, through the whole store. A clashing column needs `--suffix`
-  or `--replace`.
+  `obs` or `var`, keeps only matched rows, through the whole store. A
+  clashing column needs `--suffix` or `--replace`.
 - **`set-index` makes a column the index**
   ([#177](https://github.com/cellgeni/adata-cli/pull/177)). `adata
   set-index data.h5ad var gene_symbols -o named.h5ad` keeps the old names
@@ -238,8 +238,8 @@ from Excel and non-ASCII labels now work.
   float64 when cells are filled; sparse matrices still leave them out.
 - **The container image moves to typer 0.29, rich 15 and numpy 2.5**
   ([#159](https://github.com/cellgeni/adata-cli/pull/159)). typer 0.29
-  no longer installs click and adds about 0.1 s to a command's start; pip has installed it since
-  2026-11-09.
+  no longer installs click and adds about 0.1 s to a command's start;
+  pip has installed it since 2026-11-09.
 
 ### Fixed
 
