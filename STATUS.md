@@ -98,6 +98,12 @@ below are October's.
   - Decided, not open: with `--no-auto-categorical`, a merged text column
     with gaps is a `nullable-string-array`, which needs anndata 0.11 or
     later. The maintainer kept it (13 December); it is documented.
+  - The Quay robot's token is kept twice: the organisation's
+    `QUAY_PASSWORD` and the `quay` environment's `QUAY_TOKEN`, which is
+    the one releases read. It was rotated on 14 December, and 0.18.0's
+    image job failed to log in (`Could not find robot`) until the
+    environment's copy was updated too; a rerun of the job then pushed
+    0.18.0 and moved `latest`. Rotate both together.
   - 0.17.14's benchmark-results pull request (#195) was merged only after
     0.17.15's run, so 0.17.15's page first compared with 0.17.13 and was
     regenerated in #199. Merge each release's results pull request as soon
