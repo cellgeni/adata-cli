@@ -436,6 +436,129 @@ def test_the_release_notes_read_as_the_changelog_does(tmp_path):
         assert _rendered_on_github(notes) == _rendered_on_the_site(section), tag
 
 
+#: The words each part of a release section may hold, from 0.17.0 on.
+CAPS = {"summary": 70, "needs attention": 35, "entry": 60, "sub-bullet": 30}
+
+ATTENTION = "**Needs attention:**"
+
+
+def _words(markdown):
+    """Words as a reader counts them: a link's target is not read."""
+    return len(re.sub(r"\]\([^)]*\)", "]", markdown).split())
+
+
+#: Tokens whose text a reader reads, besides a paragraph's: a code block or
+#: an HTML block (a `<details>`) is as long to read as the words it holds.
+TEXT = {"inline", "fence", "code_block", "html_block"}
+
+
+def _parts(section):
+    """Each part of a release section that a cap applies to, as (kind, text):
+    the summary above the first heading, each item of the list after its
+    Needs attention label, and each entry under a heading, whose own text
+    leaves out its sub-bullets. Any other list above the first heading is
+    summary, and a table is one block of text wherever it stands."""
+    parts, items, summary, table = [], [], [], None
+    heading = under_heading = attention = False
+
+    def text(content):
+        nonlocal attention
+        if items:
+            items[-1][1].append(content)
+        elif under_heading:
+            parts.append(("entry", content))
+        elif content.strip() == ATTENTION:
+            attention = True
+        else:
+            summary.append(content)
+
+    for token in MarkdownIt("commonmark").enable("table").parse(section):
+        if token.type == "heading_open":
+            heading = under_heading = True
+        elif token.type == "heading_close":
+            heading = False
+        elif token.type == "list_item_open":
+            if items:
+                kind = "sub-bullet"
+            elif under_heading:
+                kind = "entry"
+            else:
+                kind = "needs attention" if attention else "summary"
+            items.append((kind, []))
+        elif token.type == "list_item_close":
+            kind, content = items.pop()
+            if kind == "summary":
+                summary.extend(content)
+            else:
+                parts.append((kind, " ".join(content)))
+        elif token.type == "table_open":
+            table = []
+        elif token.type == "table_close":
+            text(" ".join(table))
+            table = None
+        elif token.type in TEXT and not heading:
+            if table is not None:
+                table.append(token.content)
+            else:
+                text(token.content)
+    return [("summary", " ".join(summary)), *parts]
+
+
+def test_each_release_section_from_0_17_is_short_enough_to_read():
+    """The sections of 0.17.0 to 0.18.0 grew until they were hard to read:
+    summaries listed every fix in up to 220 words, 0.17.5 ran to 2,700 words
+    over 59 entries, and 0.17.13's entries averaged 126 words, on scratch
+    layouts and HDF5 internals. Each part of a section now has a cap (the
+    shape is in AGENTS.md, under Releases); the detail belongs in the issue
+    or pull request an entry links."""
+    changelog = (ROOT / "docs" / "changelog.md").read_text()
+    # A heading with more than the version (`## 0.19.0 (2027-01-05)`) would
+    # fold its section into the one before, unchecked; publish.yml would not
+    # find it either.
+    headings = re.findall(r"^## (.*)$", changelog, re.M)
+    assert [h for h in headings if not re.fullmatch(r"\d+\.\d+\.\d+", h)] == ["0.3.2 and earlier"]
+    split = re.split(r"^## (\d+\.\d+\.\d+)$", changelog, flags=re.M)[1:]
+    releases = dict(zip(split[::2], split[1::2]))
+    assert len(releases) > 20
+    long = []
+    for tag, section in releases.items():
+        if tuple(map(int, tag.split("."))) < (0, 17, 0):
+            continue
+        for kind, text in _parts(section):
+            if (words := _words(text)) > CAPS[kind]:
+                long.append(f"{tag} {kind}, {words} words: {' '.join(text.split()[:8])} …")
+    assert not long, "\n".join(long)
+
+
+@pytest.mark.parametrize(
+    "section, kind, words",
+    [
+        ("A summary.\n\n### Fixed\n\n- **A lead** ([#1](https://e.org/1)). Text.\n",
+         "entry", [4]),
+        ("Sum.\n\n**Needs attention:**\n\n- One thing\n  to know.\n", "needs attention", [4]),
+        # A group's own text is its lead alone, not its sub-bullets.
+        ("Sum.\n\n### Fixed\n\n- **A group**:\n  - one fix;\n  - another.\n", "entry", [2]),
+        ("Sum.\n\n### Fixed\n\n- **A group**:\n  - one fix;\n  - another.\n", "sub-bullet", [2, 1]),
+        ("Two\nlines.\n\n**Needs attention:**\n\n- x\n\n### Fixed\n\n- y\n", "summary", [2]),
+        # 0.17.2's entry goes on after its sub-bullets.
+        ("S.\n\n### Added\n\n- **Lead**:\n  - a b\n\n  Then more.\n", "entry", [3]),
+        ("Sum.\n\n- not a\n- label\n\n### Fixed\n\n- y\n", "summary", [4]),
+        ("S.\n\n### Fixed\n\n- e\n\n  ```\n  a b c d\n  ```\n", "entry", [5]),
+        ("S.\n\n<details>\nfour words in here\n</details>\n", "summary", [7]),
+        ("S.\n\n### Fixed\n\n| a | b |\n|---|---|\n| c | d |\n", "entry", [4]),
+    ],
+    ids=[
+        "entry", "needs-attention", "group-lead", "sub-bullets",
+        "summary-leaves-the-label-out", "paragraph-after-sub-bullets",
+        "unlabelled-list-is-summary", "code-block", "html-block", "table-is-one-block",
+    ],
+)
+def test_the_caps_count_each_part_of_a_section(section, kind, words):
+    """Each shape a section can take is counted against one cap: nothing a
+    reader reads escapes them, and a part is counted once."""
+    assert [_words(text) for part, text in _parts(section) if part == kind] == words
+
+
 #: One case for each way the notes step reads a line: what Markdown joins,
 #: and what it keeps on a line of its own.
 SECTIONS = {

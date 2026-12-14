@@ -37,6 +37,26 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
+### Readable release notes for 0.17.0 to 0.18.1 (`docs/changelog-0.17-tidy`, #202)
+
+The changelog sections from 0.17.0 to 0.18.0 had grown to over 15,000 words
+and were hard to read; they are now under 7,000. Each is a short summary, a
+Needs attention list, and entries of a lead and one or two sentences, with
+the audit releases' small fixes grouped by area.
+
+- [x] State the shape in AGENTS.md and the developers' page, and cap each
+  part's words in `test_release_pipeline.py` (from 0.17.0 on).
+- [x] Rewrite the 17 sections, keeping every issue and PR link. Two reviews
+  compared old and new for lost or wrong facts.
+- [x] Held until 0.18.1 was out (#203), whose entry was 100 words, over
+  the 60 the test allows; then `main` merged in and 0.18.1's entry
+  shortened here.
+- [ ] Merge, then rebuild the 18 GitHub release pages (0.17.0 to 0.18.1)
+  from the new sections with publish.yml's notes step, each benchmark block
+  kept as it is.
+
+### December 2026 audit
+
 The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings
 (F165-F250) in 16 batches, #133-#148. Wave 0 is done: B0 (#133), Zarr
 codecs that ran code, in 0.17.9 with advisory GHSA-q5v7-469m-2xj2; and B0b

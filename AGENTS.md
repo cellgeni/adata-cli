@@ -427,11 +427,29 @@ an item to Released when its tag is out.
 - Use a branch `release/X.Y.Z`.
 - Set the version in `pyproject.toml` and in the `pyadata-cli` entry of `uv.lock`.
 - Add a `## X.Y.Z` section to `docs/changelog.md` (the root `CHANGELOG.md`
-  only points there), in its style:
-  - a summary paragraph;
-  - whichever of `### Added`, `### Changed` and `### Fixed` apply (0.7.1 has
-    only `Fixed`; an empty section is left out);
-  - entries that start with a bold one-line lead and an issue link.
+  only points there), in its style, written for someone deciding whether to
+  upgrade. Each section has these parts:
+  - A summary paragraph: what the release is for and what a user will
+    notice, in at most three sentences. It names no flags and lists no
+    fixes; those belong in the entries.
+  - If a change can break someone's command, script or output, a
+    `**Needs attention:**` line follows the summary, then a list with one
+    item for each such change.
+  - Whichever of `### Added`, `### Changed` and `### Fixed` apply (0.7.1 has
+    only `Fixed`; an empty section is left out).
+  - Under those headings, entries that start with a bold one-line lead (the
+    change a user sees) and an issue link. One or two sentences follow: what
+    the user saw before, and what happens now. Give a number only when the
+    number is the point (a speedup, a memory peak).
+  - No internals: no module or class names, no scratch layouts, no HDF5 or
+    Zarr mechanics. The issue or pull request holds those.
+  - Many small fixes in one area become one entry: a lead naming the outcome
+    and every link, then one-line sub-bullets. Group them by what a user
+    touches (a command, a format), not by module.
+
+  `test_release_pipeline.py` caps the words in each part, from 0.17.0 on:
+  70 for the summary, 35 for each Needs attention item, 60 for an entry's
+  own text and 30 for a sub-bullet.
 - Merge the release branch, then tag the merge with no `v` prefix. The tag
   triggers `publish.yml`, which:
   - checks that the tag is on `main`, matches pyproject and has a changelog

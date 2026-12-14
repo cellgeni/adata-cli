@@ -10,776 +10,431 @@ Notable changes to `adata-cli`. Versions are `MAJOR.MINOR.PATCH`; tags carry no
 
 ## 0.18.1
 
-One fix to 0.18.0's Matrix Market exports. A plain `.mtx` export is
-formatted on one thread again: 0.18.0 formatted it on its workers, where
-formatting gains little, and on a 4-vCPU machine `export sparse` to plain
-text took 23% longer than 0.17.15's. A gzip export keeps its workers, which
-run it 1.2 to 1.8 times as fast.
+One fix to 0.18.0's Matrix Market exports: a plain `.mtx` export, which
+0.18.0's workers slowed, is formatted on one thread again. A gzip export
+keeps its workers, which run it 1.2 to 1.8 times as fast.
 
 ### Fixed
 
 - **A plain Matrix Market export is no longer slowed by its workers**
-  ([#203](https://github.com/cellgeni/adata-cli/pull/203)). `export
-  sparse -o out.mtx`, and `convert --to 10x-mtx --compression none`,
-  formatted pieces of each block on the `--threads` workers. Formatting
-  gains at most 1.1 times on threads: with 8 workers on 11 cores it fell
-  behind one thread, and the release benchmark's 4-vCPU runner took 15.9 s
-  for `export-sparse` against 0.17.15's 13.0 s. Plain text is now
-  formatted on the calling thread at any `--threads`, with the same
-  output. `.mtx.gz`, and an MTX folder's files, which are gzipped by
-  default, still format and compress on the workers.
+  ([#203](https://github.com/cellgeni/adata-cli/pull/203)). 0.18.0
+  formatted plain text (`export sparse -o out.mtx`, `convert --to 10x-mtx
+  --compression none`) on the `--threads` workers, 23% slower than 0.17.15
+  on 4 vCPUs. It is formatted on one thread again, with the same
+  output; `.mtx.gz` and MTX folders, gzipped by default, still use the
+  workers.
 
 ## 0.18.0
 
-Sample ingest and metadata without a round trip through CSV, and several
-cores for compression. `convert` names each sample's cells as it reads
-them, as `concat --keys --index-unique --label` would name them later.
-`import dataframe --merge` attaches a CSV's columns to `obs` or `var` by
-one key column or several, as a left join or an inner one, and a new
-command, `set-index`, makes a column the index and keeps the old names.
-`subset`, `split`, `concat`, `recast`, `convert`, `import` and `export`
-take `--threads` (or `ADATA_THREADS`): gzip HDF5 outputs are compressed on
-several cores, and Matrix Market exports are formatted and gzipped on
-them. On a cluster's Lustre and on node-local
-disk, `convert --compression gzip` ran 1.8 to 3.1 times as fast with 4 or
-8 workers, with the same output. Two changes may need attention: a command
-now uses up to eight worker threads, never more than the job's CPUs, and
-the work they queue may hold up to 128 MiB more than before (`--threads 1`
-runs as 0.17 did); and a plain HDF5 input's dataset is named with
-`--dataset-key`, since `--key` now names a sample (`--key` alone still
-selects the dataset, with a warning, until 1.0.0).
+Samples can be named and given metadata without a round trip through CSV,
+the new `set-index` command makes a column the index, and compression runs
+on several cores. With 4 or 8 workers, gzip conversions ran 1.8 to 3.1
+times as fast on a cluster's Lustre and on node-local disk, with the same
+output.
+
+**Needs attention:**
+
+- Commands now use up to eight worker threads, never more than the job's
+  CPUs, and their queued work may hold up to 128 MiB more. `--threads 1`
+  runs as 0.17 did.
+- A plain HDF5 input's dataset is now named with `--dataset-key`, since
+  `--key` names a sample. `--key` without `--index-unique` or `--label`
+  still selects the dataset, with a warning, until 1.0.0.
 
 ### Added
 
 - **`convert` names each sample's cells**
   ([#168](https://github.com/cellgeni/adata-cli/issues/168)). `--key s1
   --index-unique _` appends `_s1` to every cell name, `--label sample` adds
-  a categorical column holding `s1`, and `--keep-obs-names barcode` keeps
-  the original names as a column, for fragments or metadata that still use
-  them. They apply to every AnnData output, a same-format copy included,
-  so each sample can be analysed alone under the names it will have once
-  pooled; `concat` of the named samples gives the cells, names and values
-  that `concat --keys --index-unique --label` gives of the raw ones, with
-  the label's categories in natural order (`s1`, `s2`, `s10`).
+  a column holding `s1`, and `--keep-obs-names barcode` keeps the original
+  names. `concat` of samples named this way gives what `concat --keys
+  --index-unique --label` gives of the raw ones.
 - **`import dataframe --merge` attaches a CSV's columns by key**
-  ([#169](https://github.com/cellgeni/adata-cli/issues/169)). The table's
-  key columns (`-i`, several comma separated) are matched to the frame's
-  index or to its own columns (`--on`), and every row of the frame keeps
-  its place. A left join (`--how left`, the default) leaves unmatched rows
-  missing; an inner one, for the root `obs` or `var`, keeps only matched
-  rows, through the whole store (matrices, `obsm`, layers) in one staged
-  write. A clashing column is refused unless `--suffix` renames the new
-  one or `--replace` replaces the old. Keys are sorted on disk, so memory
-  is set by `--chunk` and fixed allowances, not by the table or the
-  store.
+  ([#169](https://github.com/cellgeni/adata-cli/issues/169)). Key columns
+  (`-i`, comma separated) match the frame's index or its columns (`--on`);
+  `--how left`, the default, keeps every row; `--how inner`, on the root
+  `obs` or `var`, keeps only matched rows, through the whole store. A
+  clashing column needs `--suffix` or `--replace`.
 - **`set-index` makes a column the index**
   ([#177](https://github.com/cellgeni/adata-cli/pull/177)). `adata
   set-index data.h5ad var gene_symbols -o named.h5ad` keeps the old names
-  as a column (`--keep-old` names it) or discards them (`--drop-old`). A
-  missing name is refused; duplicate names are refused unless
-  `--make-unique` suffixes them as anndata does. The aligned dataframes in
-  `obsm`, `varm` and `raw/varm` are renamed to match. Duplicates are
-  found with bounded scratch on disk, and even `--inplace` writes a
-  complete staged copy first.
+  as a column (`--keep-old`) or drops them (`--drop-old`). Missing names
+  are refused, and duplicates unless `--make-unique` is given; dataframes
+  in `obsm` and `varm` are renamed to match.
 - **`--threads` gives a command compute workers**
   ([#173](https://github.com/cellgeni/adata-cli/pull/173)). `subset`,
   `split`, `concat`, `recast`, `convert`, and `import` and `export` of
-  `dataframe` and `sparse` take `--threads N`, or `ADATA_THREADS`. Without
-  either, a command uses up to eight, never more than the CPUs its process
-  may use, LSF's `LSB_DJOB_NUMPROC` or SLURM's `SLURM_CPUS_PER_TASK`.
-  Queued work shares one allowance of 128 MiB; reads and writes stay on
-  the calling thread.
+  `dataframe` and `sparse` take `--threads N` or `ADATA_THREADS`. The
+  default is up to eight, never more than the CPUs the job may use
+  (`LSB_DJOB_NUMPROC`, `SLURM_CPUS_PER_TASK`).
 - **gzip HDF5 outputs are compressed on several cores**
-  ([#174](https://github.com/cellgeni/adata-cli/pull/174)). Every chunk a
-  write covers whole is compressed on the workers and written by the
-  caller, byte for byte as HDF5 writes it: the matrices `subset`, `split`,
-  `concat` and `recast` write, `convert`'s gzip h5ad, its 10x `.h5` and
-  loom exports and the matrix it imports from either, and `import
-  sparse`'s matrix. Measured on a cluster against 0.17.14 (the
-  Performance on cluster storage page), `convert --compression gzip` ran
-  1.8 to 3.1 times
-  as fast with 4 or 8 workers on Lustre and on `/tmp`, and `concat` of
-  gzip stores 1.7 to 2.1 times as fast on the larger store measured.
-- **Matrix Market exports are formatted and gzipped on the workers**
+  ([#174](https://github.com/cellgeni/adata-cli/pull/174)), byte for byte
+  as HDF5 writes them, in `subset`, `split`, `concat`, `recast`, `convert`
+  and `import sparse`. `concat` of gzip stores ran 1.7 to 2.1 times as fast
+  with 4 or 8 workers.
+- **Matrix Market exports are formatted and gzipped on several cores**
   ([#179](https://github.com/cellgeni/adata-cli/pull/179)), for `export
-  sparse` and `convert --to 10x-mtx`; `export sparse` ran 1.2 to 1.7 times
-  as fast with 4 or 8 workers. A gzip output is a series of complete gzip
-  members, in order, whose text is the same as with one worker; every gzip
-  reader reads it as one stream.
+  sparse` and `convert --to 10x-mtx`: 1.2 to 1.7 times as fast with 4 or 8
+  workers. Every gzip reader reads the output as one stream.
 
 ### Changed
 
 - **A plain HDF5 input's dataset is named with `--dataset-key`**
-  ([#168](https://github.com/cellgeni/adata-cli/issues/168)), since
-  `--key` now names a sample. `--key DATASET` alone, without
-  `--dataset-key`, `--index-unique` or `--label`, still selects the
-  dataset, with a deprecation warning, until 1.0.0.
+  ([#168](https://github.com/cellgeni/adata-cli/issues/168)), since `--key`
+  now names a sample. `--key` without `--dataset-key`, `--index-unique` or
+  `--label` still selects the dataset, with a deprecation warning, until
+  1.0.0.
 - **`concat` and `recast` read a sparse matrix at least 32 MiB at a time**
   ([#184](https://github.com/cellgeni/adata-cli/pull/184)), as `subset`
-  has since 0.17.8, counting each entry's index and a value widened by a
-  cast; sorting and bucket batches are unchanged. On the stores measured
-  it made no difference to speed.
+  does. Speed was unchanged on the stores measured.
 
 ### Fixed
 
 - **A Matrix Market import reports the first line with a problem**
-  ([#179](https://github.com/cellgeni/adata-cli/pull/179)). 0.17 checked a
-  whole 16 MiB block's field counts before any of its numbers or ranges,
-  so a row out of range near the top of a file was reported as a short
-  line far below it, or a word as somewhere "from line 3 on". Lines are
-  now checked 256 KiB at a time, in file order, at any `--threads`.
+  ([#179](https://github.com/cellgeni/adata-cli/pull/179)). An error near
+  the top of a file could be reported as a short line far below it.
 
 ## 0.17.15
 
-Six fixes to code already released, found while 0.18 was reviewed and
-measured. `export dataframe` gzips an output named `.gz`, refuses a column
-that does not hold one value a row instead of writing a short CSV, and
-reads a categorical with millions of categories in memory set by
-`--chunk`, not by the categories. `import dataframe` reads a `.tsv` as
-tab-separated. `subset` no longer fails on a Zarr store whose colours list
-holds one colour, and a sparse block no longer peaks at up to four times
-its bytes.
+Six fixes to `export dataframe`, `import dataframe`, `subset` and `split`,
+found while 0.18 was reviewed and measured.
 
 ### Fixed
 
 - **`export dataframe -o out.csv.gz` writes gzipped CSV**
-  ([#194](https://github.com/cellgeni/adata-cli/pull/194)). An output
-  ending in `.gz` was written as plain CSV under the gzip name; it is now
-  gzipped, as `export sparse` gzips one.
+  ([#194](https://github.com/cellgeni/adata-cli/pull/194)). It wrote plain
+  CSV under the gzip name.
 - **`export dataframe` refuses a column that is not one value a row**
-  ([#194](https://github.com/cellgeni/adata-cli/pull/194)). A column
-  shorter than the index cut the CSV short, with exit 0, and a 2-D one was
-  flattened. Every column (a categorical's codes, a nullable column's
-  values and mask) must now be 1-D and as long as the index, or the export
-  is refused before the output exists, naming the column. anndata refuses
-  to read such a store too.
-- **A categorical with many categories is read a window at a time**
-  ([#196](https://github.com/cellgeni/adata-cli/pull/196)). Reading a
-  categorical as text kept its whole dictionary of labels for the run, so
-  exporting a column of 4.27 million cell ids peaked at 0.74 GB with
-  `--chunk 10000`. A dictionary over 8 MiB is now read for a window of
-  rows at a time, and only the labels the window uses: 2 million unique
-  labels export in 126 to 191 MB, where they took 503 to 628 MB, with the
-  same CSV. `export dataframe`, `subset`'s name lookup and the 10x, MTX,
-  loom and SCope exporters all read categoricals this way.
+  ([#194](https://github.com/cellgeni/adata-cli/pull/194)). A short column
+  cut the CSV short, with exit 0, and a 2-D one was flattened. The export
+  is now refused before the output exists, naming the column.
+- **A categorical with millions of categories is read in memory set by
+  `--chunk`** ([#196](https://github.com/cellgeni/adata-cli/pull/196)).
+  Exporting 2 million unique labels took up to 628 MB and now takes under
+  200 MB. `subset` and the 10x, MTX, loom and SCope exports read
+  categoricals the same way.
 - **`import dataframe` reads a `.tsv` as tab-separated**
-  ([#194](https://github.com/cellgeni/adata-cli/pull/194)). It was read as
-  CSV, giving an index of whole lines and no columns. The header line picks
-  a tab or a comma when it holds one and not the other; otherwise the name
-  does (`.tsv` and `.tab`, gzipped or not, mean tabs). A file is still read
-  in two passes.
+  ([#194](https://github.com/cellgeni/adata-cli/pull/194)). It read it as
+  CSV. A header holding only tabs or only commas decides; otherwise `.tsv`
+  and `.tab` mean tabs.
 - **`subset` keeps a one-colour `uns["<column>_colors"]` in a Zarr store**
   ([#194](https://github.com/cellgeni/adata-cli/pull/194)). It failed with
-  "chunks has 0 dimensions but shape has 1 dimensions"; the colours are now
-  written as a list anndata reads, in h5ad and in Zarr v2 and v3.
-- **A sparse `subset` or `split` block holds its bytes, not four times
-  them** ([#194](https://github.com/cellgeni/adata-cli/pull/194)). Taking a
-  block's rows and columns made int64 copies of the whole block at once:
-  1.65 times the block with no selection, 2.15 with an obs selection and
-  4.28 with a var selection. They are now taken 65,536 entries at a
-  time, and the peak is the block plus 0.6 to 3 MiB, with no change in
-  time.
+  "chunks has 0 dimensions but shape has 1 dimensions".
+- **A sparse `subset` or `split` block no longer peaks at up to four times
+  its size** ([#194](https://github.com/cellgeni/adata-cli/pull/194)). The
+  peak is now the block plus a few MiB, in the same time.
 
 ## 0.17.14
 
-The fourth and last wave of fixes from the December 2026 audit
+The last wave of fixes from the December 2026 audit
 ([#149](https://github.com/cellgeni/adata-cli/issues/149)), on CI and
 packaging; `adata` itself does not change. The container image is built
-for linux/arm64 as well as linux/amd64, with an SBOM and provenance, and
-its Debian packages are pinned: every pull request builds and runs both,
-and a release copies to Quay the image that ran. CI runs the unit suite on
-Python 3.14 and the filesystem tests on macOS, runs every integration
-test, and fails when a case it does not allow by name skips. The package
-claims only what is tested: Python 3.12 to 3.14 on Linux and macOS, with
-no `py.typed`. Two changes may need attention: the image on Quay is now
-an index of two platforms with attestation manifests, which current
-Docker, Podman, Apptainer and SingularityCE pull by platform but an old
-Singularity may not; and a build from the sdist now uses uv_build 0.9.30
-to 0.13, where it used 0.8.
+for linux/arm64 as well as linux/amd64, and every test now runs in CI.
+
+**Needs attention:**
+
+- The image on Quay is now an index of two platforms with attestations.
+  Current Docker, Podman, Apptainer and SingularityCE pull by platform; an
+  old Singularity may not.
+- A build from the sdist uses uv_build 0.9.30 to 0.13, where it used 0.8.
 
 ### Added
 
 - **The container image is published for linux/arm64 as well as
   linux/amd64, with an SBOM and provenance**
   ([#147](https://github.com/cellgeni/adata-cli/issues/147)). Docker pulls
-  the one for your machine (Graviton, Ampere, Apple silicon), and the SBOM
-  that `docker buildx imagetools inspect` shows lists every Python and
-  Debian package in each (the Pipelines and containers guide shows how to
-  read it). Both platforms are built and run on every pull request, with
-  each extra converting real inputs, and a release copies to Quay exactly
-  the image that ran. Its Debian packages are pinned, as its base is.
+  the one for your machine (Graviton, Ampere, Apple silicon). A release
+  copies to Quay exactly the image that was built and run on both
+  platforms, with its Debian packages pinned.
 
 ### Changed
 
 - **The package claims only what is tested**
   ([#147](https://github.com/cellgeni/adata-cli/issues/147)). The wheel no
-  longer ships `py.typed` or the `Typing :: Typed` classifier, since
-  nothing type-checks the code, and its classifiers name Linux and macOS
-  in place of "OS Independent": staging's locks, signals and renames are
-  POSIX, and untested on Windows. They name Python 3.14 too, which CI now
-  tests.
-- **CI runs every test somewhere, and a test that skips can fail it**
+  longer ships `py.typed`, and its classifiers name Linux, macOS and
+  Python 3.14 in place of "OS Independent".
+- **CI runs every test somewhere, and fails when one skips unexpectedly**
   ([#146](https://github.com/cellgeni/adata-cli/issues/146)). The unit
-  suite and the cost guards also run on Python 3.14, and the tests that
-  depend on the filesystem on macOS, where the tests of an output that is
-  its input in another case had never run in CI. `test_concat_versions.py`
-  and `test_loom.py`'s check with loompy's validator, which no job ran, run
-  with the integration jobs, and those jobs and the macOS one fail when a
-  case skips that they do not allow by name: the external-readers job used
-  to pass once 8 of its cases had run. Coverage reaches Codecov again,
-  with the run's OIDC token, where every upload had failed unnoticed; the
-  floors job holds every package but the direct dependencies at the
-  version `uv.lock` pins; and the lint job fails on an action that runs on
-  a retired Node.js. Two jobs are renamed to say what they run, `anndata
-  0.7.8-0.13 compatibility` and `converters against external readers`. The
-  tests of `subset`, `export` and Zarr stores check their outputs against
-  anndata, pandas and scipy, and the tiny-block tests read in parts again.
+  suite also runs on Python 3.14, the filesystem tests on macOS, and
+  coverage reaches Codecov again.
 
 ### Fixed
 
 - **Building the package no longer fetches an old build backend**
-  ([#147](https://github.com/cellgeni/adata-cli/issues/147)).
-  `pyproject.toml` allowed only uv_build 0.8, so every build, the
-  release's and the image's included, fetched it from PyPI, outside the
-  lock. Each uv that builds the package now builds it with its own
-  backend.
+  ([#147](https://github.com/cellgeni/adata-cli/issues/147)). Each uv
+  builds it with its own backend, inside the lock.
 - **The developers' page covers what AGENTS.md does**
   ([#147](https://github.com/cellgeni/adata-cli/issues/147)), and a test
-  keeps the two naming the same code.
+  keeps the two in step.
 
 ## 0.17.13
 
 The third wave of fixes from the December 2026 audit
-([#149](https://github.com/cellgeni/adata-cli/issues/149)), on streaming.
-Reads are bounded by bytes, not by what a file claims: text is decoded
-value by value, so one long value no longer widens every row of its block,
-and text stored at a fixed width, Matrix Market lines and the names a
-converter holds whole are read within set limits. Converters write each
-chunk of a Zarr output once, a MuData conversion reads sparse matrices in
-blocks bounded in bytes, and text copied from Zarr to h5ad is compressed
-as anndata compresses it. The streaming transpose no longer slows with the
-square of its nonzeros, `split` into many groups no longer holds every
-cell for each group, and a numeric `in` list is matched in one pass. Three
-changes may need attention: a file whose text or headers claim more than
-those limits allow is refused, although the files anndata, loompy and Cell
-Ranger write are well inside them; text in an h5ad written from a
-compressed Zarr store is gzip-compressed, and `--compression` now applies
-to HDF5 text; and beside a Zarr output the transpose's scratch is now an
-uncompressed file, 16 bytes and the value an entry, where it was a
-compressed group inside the store. A Zarr output still gets no free-space
-check.
+([#149](https://github.com/cellgeni/adata-cli/issues/149)), on streaming:
+memory and time now follow the block size where they did not. Long text
+values, converters writing Zarr, MuData conversions, the transpose, `split` into
+many groups and numeric `in` lists all cost less.
+
+**Needs attention:**
+
+- A file whose text or headers claim more than set limits is refused.
+  Files that anndata, loompy and Cell Ranger write are well inside them.
+- Text in an h5ad written from a compressed Zarr store is now gzipped, and
+  `--compression` applies to HDF5 text.
+- Beside a Zarr output, the transpose's scratch is now an uncompressed file
+  (`out.zarr.adata-scratch-*.h5`) rather than a group inside the store. Zarr
+  outputs still get no free-space check.
 
 ### Changed
 
 - **Inputs that claim more than they hold are refused before anything is
   written** ([#143](https://github.com/cellgeni/adata-cli/issues/143)). A
-  10x matrix's features, a `features.tsv` and a loom's gene attributes are
-  refused when they would take more than 64 MiB once read and also more
-  than 64 times what the file stores of them, which only a crafted file
-  does: 40 feature names stored 2,000,000 bytes wide, in a 90 KB file,
-  made `convert` take 491 MB. Text stored at a fixed width is refused when
-  one row of it, or one chunk, holds more than 64 MiB, and so is a loom
-  attribute in larger chunks. A Matrix Market line longer than 16 MiB is
-  refused by its number, as is a size line giving a negative size or more
-  entries than the file's bytes can hold, and `import sparse` refuses a
-  matrix with more rows than both its entries and every axis of the
-  store. Cell Ranger's `%metadata_json` comment is kept up to 64 KiB; a
-  longer one is left out, with a warning. anndata writes its text at a
-  variable width, which the fixed-width limits do not apply to, and the
-  fixed-width chunks Cell Ranger and loompy write hold under 1 MiB.
+  crafted 90 KB 10x file made `convert` take 491 MB. Feature names,
+  fixed-width text, Matrix Market lines and sizes now have limits far above
+  what real files hold, and Cell Ranger's `%metadata_json` is kept up to
+  64 KiB.
 
 ### Fixed
 
 - **Text is read at the cost of its values, not of its longest one**
-  ([#143](https://github.com/cellgeni/adata-cli/issues/143)). Text was
-  decoded into a fixed-width array as wide as its block's longest value,
-  so one value of 100,000 characters made `export dataframe --chunk 2000`
-  take 802 MB. `export dataframe`, `subset`, `split` and `concat` now
-  decode text value by value, which takes 13 MB there, and text stored at
-  a fixed width is read as many rows at a time as 64 MiB holds. A query's
-  `in` list keeps its speed: text that fits that budget at its longest
-  value is still matched at a fixed width. A trailing NUL in Zarr text is
-  now kept, as anndata reads it.
+  ([#143](https://github.com/cellgeni/adata-cli/issues/143)). One value of
+  100,000 characters made `export dataframe --chunk 2000` take 802 MB; it
+  now takes 13 MB, as do `subset`, `split` and `concat`. A trailing NUL in
+  Zarr text is kept, as anndata reads it.
 - **Converters write each chunk of a Zarr output once**
-  ([#144](https://github.com/cellgeni/adata-cli/issues/144)). Five
-  converters wrote blocks straight into chunks they did not line up with,
-  so each chunk was decoded and encoded again for every block that touched
-  it: `import dataframe` of 400,000 rows into Zarr v3 encoded the index 17
-  times over, `convert --dense` of a text matrix five times X (to h5ad too,
-  whose gzip chunks were larger than HDF5's chunk cache), a 1.2M-barcode MTX
-  folder's index four times, and Xenium's `obsm/spatial` 3.2 times. The obs
-  index of every format, the columns of `import dataframe`, Parse, Visium
-  and Xenium, MuData's arrays and `--dense` X are now written through
-  `RowWriter`, each chunk once. A new Zarr array keeps zarr's own chunks
-  unless they are larger than `RowWriter` holds, a table's columns share
-  128 MiB among them, as `split`'s outputs do, and a text matrix's dense X
-  takes chunks of 8 MiB of whole rows, where they held 64 MiB.
-- **A MuData conversion reads sparse matrices in blocks bounded in bytes**
-  ([#144](https://github.com/cellgeni/adata-cli/issues/144)). The export
-  read a sparse X 16,384 rows at a time whatever their entries: 1.3 GB at
-  once for a multiome X of 10,000 ATAC entries a cell, where `subset` reads
-  32 MiB. It reads 32 MiB of `data` and `indices` a block now, as `subset`
-  reads at least, and so does the import, which read a global sparse
-  matrix 16,384 rows or columns at a time.
+  ([#144](https://github.com/cellgeni/adata-cli/issues/144)). `import
+  dataframe` of 400,000 rows into Zarr v3 encoded the index 17 times over.
+  Every format's obs index, imported tables, MuData arrays and `--dense` X
+  are now written a chunk at a time (a text matrix's dense X in 8 MiB
+  chunks).
+- **A MuData conversion reads sparse matrices in blocks of 32 MiB**
+  ([#144](https://github.com/cellgeni/adata-cli/issues/144)). A multiome X
+  of 10,000 ATAC entries a cell was read 1.3 GB at once.
 - **Text copied from Zarr to h5ad is compressed, as anndata compresses it**
-  ([#144](https://github.com/cellgeni/adata-cli/issues/144)). A compressed
-  Zarr array became gzip in an h5ad, except text, and `--compression` left
-  HDF5 text uncompressed whatever was asked. HDF5 keeps a 16-byte pointer
-  into the file's heap for each value, so the obs index of 200,000 barcodes
-  took 3.2 MB where anndata's `write_h5ad(compression="gzip")` takes 0.46,
-  and the store came out 32 to 44% larger than anndata's. Text now takes gzip
-  as the rest does, and `--compression` applies to it; text that was not
-  compressed stays so.
-- **The streaming transpose no longer slows with the square of its nonzeros**
-  ([#145](https://github.com/cellgeni/adata-cli/issues/145)). Each of its
-  buckets was three HDF5 datasets, grown by an append for every block of
-  the input that reached it, so at a fixed block size the appends grew as
-  the square of the nonzeros; the audit's 115,000 × 2.34M transpose took
-  46 minutes on the farm. Each bucket is now a fixed region of one scratch
-  file, written once a block, and the sorts behind it run in linear time.
-  At 20 million nonzeros the transpose takes 1.2 to 1.5 s at any block
-  size, where it took 2.4 s at a million entries a block and 27 s at
-  32,768. Imports that sort entries arriving out of order (an MTX file in
-  another order, loom, text, CellBender's raw counts, a MuData modality)
-  go through the same buckets. Beside a Zarr output the buckets are now a
-  file, `out.zarr.adata-scratch-*.h5`, as beside an HDF5 output,
-  uncompressed: 16 bytes and the value an entry.
+  ([#144](https://github.com/cellgeni/adata-cli/issues/144)). Such stores
+  came out 32 to 44% larger than anndata's, and `--compression` left HDF5
+  text uncompressed.
+- **The streaming transpose no longer slows with the square of its
+  nonzeros** ([#145](https://github.com/cellgeni/adata-cli/issues/145)). 20
+  million nonzeros take 1.2 to 1.5 s at any block size, where small blocks
+  took 27 s. Imports that sort entries (MTX, loom, CellBender, MuData)
+  share the fix.
 - **`split` into many groups no longer holds every cell for each group**
-  ([#145](https://github.com/cellgeni/adata-cli/issues/145)). Each output
-  of a sparse matrix kept a count for every row it would write until the
-  end, so `split --axis var` of a CSR X held 8 bytes a cell for each group,
-  and HDF5 kept the text each open output was given (obs's names) in a
-  metadata cache of up to 32 MB a file. Pointers are now written as the
-  blocks arrive, and each output's metadata cache is held to 64 KB. A split
-  of 300,000 cells into 120 groups by var added 50 to 110 MB to one into 2,
-  where it added 743 MB, and a split of the benchmark's ci tier into 100
-  groups took 4.2 s and 219 MB where it took 5.4 s and 567 MB.
+  ([#145](https://github.com/cellgeni/adata-cli/issues/145)). Splitting
+  300,000 cells into 120 groups by var added 743 MB; it now adds 50 to
+  110 MB.
 - **A numeric `in` list is matched in one pass**
-  ([#145](https://github.com/cellgeni/adata-cli/issues/145)). `x in (...)`
-  compared the whole column with each value of the list in turn: 10,000
-  values over 2 million rows took 3.2 s. The list is now parsed once and
-  matched with `np.isin` in 0.01 s, each value at the column's dtype as
-  before.
+  ([#145](https://github.com/cellgeni/adata-cli/issues/145)). 10,000 values
+  over 2 million rows took 3.2 s and now take 0.01 s.
 
 ## 0.17.12
 
 The second wave of fixes from the December 2026 audit
 ([#149](https://github.com/cellgeni/adata-cli/issues/149)), on fidelity.
-`concat` now pads an outer join as `anndata.concat` does: a dense matrix's
-missing cells are NaN, var's columns are padded before `--merge` decides,
-and a text column keeps its kind of missing value. A query of thousands of
-terms runs, a names file saved with a byte-order mark keeps its first name,
-and `split` names its stores in every script, cutting a label too long for
-a file name. Converted stores read as Cell Ranger, scanpy and anndata
-expect: float16 becomes a float32 sparse matrix, the names `--make-unique`
-changes are kept for export, Flex's target sets survive a round trip,
-quoted names in an MTX folder are unquoted, and a malformed loom graph is
-refused before anything is written. Four changes may need attention:
-`concat --join outer` pads dense matrices with NaN where it padded 0
-(`--fill-value 0` keeps the old fill); `concat --merge same` and `unique`
-compare var columns by dtype as well as by value, on an inner join too;
-the stores `split` and `convert` name after labels keep non-ASCII letters;
-and the MTX export refuses a double quote anywhere in a feature's id, name
-or type.
+`concat` pads an outer join as `anndata.concat` does, and converted stores
+read as Cell Ranger, scanpy and anndata expect. Long queries, names files
+from Excel and non-ASCII labels now work.
+
+**Needs attention:**
+
+- `concat --join outer` pads dense matrices with NaN where it padded 0.
+  `--fill-value 0` keeps the old fill.
+- `concat --merge same` and `unique` compare var columns by dtype as well as
+  by value, on an inner join too.
+- Stores that `split` and `convert` name after labels keep non-ASCII
+  letters.
+- The MTX export refuses a double quote anywhere in a feature's id, name or
+  type.
 
 ### Changed
 
 - **`concat --join outer` pads dense matrices with NaN, as anndata does**
-  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). The cells of a
-  dense X or layer that an input has no value for, the genes it lacks, were
-  0, so a gene an input never measured read as one measured at zero.
-  `anndata.concat` pads them with NaN, and now so does `concat`. An integer
-  matrix becomes float64 when cells are filled, and stays integer when none
-  is. `--fill-value 0` keeps the old fill. Sparse matrices leave those cells
-  out, as zeros, as before and as in anndata. The free-space check counts
-  what the fill adds.
+  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). A gene an
+  input never measured read as measured at zero. An integer matrix becomes
+  float64 when cells are filled; sparse matrices still leave them out.
 - **The container image moves to typer 0.29, rich 15 and numpy 2.5**
-  ([#159](https://github.com/cellgeni/adata-cli/pull/159)). Dependabot
-  updated the lock the image installs. typer 0.29 no longer installs click,
-  and checks options with Pydantic, which adds about 0.1 s to a command's
-  start. A pip install has resolved typer 0.29 since its release on
-  2026-11-09.
+  ([#159](https://github.com/cellgeni/adata-cli/pull/159)). typer 0.29
+  no longer installs click and adds about 0.1 s to a command's start;
+  pip has installed it since 2026-11-09.
 
 ### Fixed
 
-- **`concat --merge` keeps var columns under an outer join**
-  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). An input
-  lacking some of the output's genes counted as lacking every var column, so
-  `--merge first` dropped a column every input had. Each input's columns are
-  now padded to the output's genes, missing where it lacks one, before the
-  strategy decides, as anndata reindexes them. `same` and `unique` compare
-  the columns as anndata does, by dtype as well as by value, so float32 no
-  longer equals float64, nor a categorical plain text. A boolean column
-  padded this way is nullable, as anndata 0.13.3 makes it; 0.13.0 to 0.13.2
-  left it as objects. varm and varp are not padded yet.
-- **`concat` keeps a text column's kind of missing value**
-  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). anndata 0.13's
-  pandas `str` columns, whose missing value is NaN, came back as `string`,
-  whose missing value is pd.NA, because the concatenated column lost its
-  `na-value`. It is kept now, and `str` meeting `string` gives `string`, as
-  pandas gives it.
-- **`concat --label ''` is refused**
-  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). An empty label,
-  as `--label "$SAMPLE"` gives when the variable is unset, was taken for no
-  label: exit 0 and no column. It is refused before anything is written. So
-  are the other names a column cannot have: `.`, `..`, a name holding `/`,
-  `_index`, Zarr's metadata names, and names longer than 255 bytes. Some of
-  these failed part way through the write.
-- **A query of thousands of terms selects rows**
-  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). A generated
-  `--obs-query` of about 1,000 `or` terms failed with "maximum recursion
-  depth exceeded". Chains of `and` and `or` are now evaluated in a loop.
-  Parentheses nested more than 100 deep are refused, with the reason.
-- **A names file saved by Excel or Notepad keeps its first name**
-  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). Those editors
-  write a byte-order mark, which stayed on the first name. That name then
-  matched nothing, and `subset --obs`/`--var` left its row out with only a
-  count in a warning. The mark is dropped now, and the warning names the
-  names that match nothing.
-- **`split` names its outputs in every script, and fits long labels**
-  ([#141](https://github.com/cellgeni/adata-cli/issues/141)). Only ASCII
-  letters and digits were kept. `Zürich` became `Zrich.h5ad`, and `日本語`
-  became `NA.h5ad`, the store of the rows with no value. A label over the
-  255 bytes a file name holds failed the run after its plan. Letters and
-  digits of every script are kept now, and a label is cut to 200 bytes.
-  Labels that differ only in case, or in how a letter is composed, get
-  their own stores. `convert --split-feature-types` and `--all-samples` name
-  their outputs the same way.
-- **A float16 dataset converts to a float32 sparse matrix that anndata reads**
-  ([#142](https://github.com/cellgeni/adata-cli/issues/142)). `adata convert
-  m.hdf5 --key m` on a float16 dataset exited 0 having written a float16 CSR
-  X. scipy has no float16 sparse matrix, so anndata could not read the
-  store. It is now widened to float32, with a warning, as the 10x and loom
-  imports already did; so are a loom graph's float16 weights, and float16
-  stored big-endian, which those imports missed. `--dense` keeps float16,
-  which anndata reads. `--dense` also takes a dataset with no rows or no
-  columns, which it refused with h5py's "Chunk shape must not be greater
-  than data shape", though the same dataset converted without `--dense`.
-- **`--make-unique` no longer changes the names an export writes**
-  ([#142](https://github.com/cellgeni/adata-cli/issues/142)). With
-  `--var-names gene_symbols --make-unique`, a 10x `.h5` or MTX folder whose
-  names repeat was exported with the suffixed names (`TBCE-1`) as Cell
-  Ranger's feature names. The names as they were are now kept in
-  `var["gene_symbols"]`, after `gene_ids`. The 10x and MTX exports write
-  them, so a round trip gives back the source's `features/name`, and the
-  loom export writes them as `Gene`. var gains that column only when
-  `--make-unique` changes a name; otherwise it is laid out as scanpy lays it
-  out.
-- **Flex and targeted runs keep their target sets through a round trip**
-  ([#142](https://github.com/cellgeni/adata-cli/issues/142)).
-  `features/target_sets` was dropped on import. It is now kept in
-  `uns["cellranger"]["target_sets"]`, each set as the ids of its features,
-  so it stays right after var is subset. An export writes each set back as
-  Cell Ranger does, as sorted uint32 indices.
-- **Quoted names in an MTX folder are unquoted**
-  ([#142](https://github.com/cellgeni/adata-cli/issues/142)). A folder
-  written by R's `write.table`, which quotes every name by default,
-  converted with the quotes in obs and var names (`"AAAC-1"`). A field that
-  opens with a double quote is now unquoted, as pandas reads it, and a
-  quoted field that does not close on its line is refused before anything is
-  written, naming the file and line. scanpy 1.12.5 and later read these
-  files with quoting off
-  ([scverse/scanpy#4329](https://github.com/scverse/scanpy/pull/4329)) and
-  keep the quotes, as Seurat does for barcodes; earlier scanpy versions
-  unquote, as `convert` does. Since readers disagree, the MTX export still
-  refuses names that would need quoting, and now says why. It also refuses a
-  double quote anywhere in a feature's id, name or type: R's `read.delim`,
-  which Seurat may read `features.tsv` with, would start a quoted field
-  there and read on.
-- **A loom graph is checked before anything is written**
-  ([#142](https://github.com/cellgeni/adata-cli/issues/142)). A graph whose
-  `a`, `b` and `w` differ in length was refused only after the output store
-  had been created and obs, var and the attributes written. The plan now
-  refuses it, naming the lengths. It also refuses an `a`, `b` or `w` that is
-  not a 1-D array of numbers.
-- **The MTX export docs give the order entries are written in**
-  ([#142](https://github.com/cellgeni/adata-cli/issues/142)). They said
-  barcode order, but a CSC matrix is written gene by gene, the order it is
-  stored in. Every Matrix Market reader accepts either.
+- **`concat` merges var columns as anndata does**
+  ([#141](https://github.com/cellgeni/adata-cli/issues/141)):
+  - Under an outer join, `--merge first` no longer drops a column every
+    input had; each input's columns are padded to the output's genes first
+    (varm and varp not yet).
+  - `same` and `unique` compare dtypes too, so float32 no longer equals
+    float64, nor a categorical plain text.
+  - A text column keeps its kind of missing value: `str` stays `str`, and
+    `str` meeting `string` gives `string`.
+- **Queries, names files and labels that used to fail**
+  ([#141](https://github.com/cellgeni/adata-cli/issues/141)):
+  - A query of about 1,000 `or` terms no longer exceeds Python's recursion
+    depth. Parentheses nested over 100 deep are refused.
+  - A names file saved by Excel or Notepad keeps its first name, and
+    the warning names the names that match nothing.
+  - `split` keeps letters of every script (`Zürich.h5ad`, not `Zrich.h5ad`)
+    and cuts labels to 200 bytes; so do `convert --split-feature-types` and
+    `--all-samples`.
+  - Labels that differ only in case, or in how a letter is composed, get
+    their own stores.
+  - `concat --label ''`, as an unset `$SAMPLE` gives, is refused rather
+    than writing no column, as are names a column cannot have.
+- **Converted stores read as Cell Ranger, scanpy and anndata expect**
+  ([#142](https://github.com/cellgeni/adata-cli/issues/142)):
+  - A float16 dataset, or loom graph weights, become float32, with a
+    warning, so anndata can read the sparse X. `--dense` keeps float16 and
+    now takes an empty dataset.
+  - `--make-unique` no longer changes the feature names a 10x, MTX or loom
+    export writes. The originals are kept in `var["gene_symbols"]` when a
+    name changed.
+  - Flex and targeted runs keep `features/target_sets` through a round
+    trip, in `uns["cellranger"]["target_sets"]`.
+  - Quoted names in an MTX folder, as R's `write.table` writes them, are
+    unquoted; a quote left open is refused.
+  - The MTX export refuses names that would need quoting, since readers
+    disagree on quotes
+    ([scverse/scanpy#4329](https://github.com/scverse/scanpy/pull/4329)).
+  - A loom graph whose `a`, `b` and `w` differ in length is refused before
+    anything is written.
+  - The MTX export docs give the order entries are written in.
 
 ## 0.17.11
 
 The first wave of fixes from the December 2026 audit
 ([#149](https://github.com/cellgeni/adata-cli/issues/149)), on safety.
-Input is checked more closely: HDF5 references that escaped 0.17.5's
-checks; Zarr links that belong to no element, which `import` copied in as
-the files they point at; pickles that could crash `convert` or ask for
-gigabytes; and images in formats the docs never named. When one of several
-outputs fails to move into place, every one is put back; a dead run's lock
-is taken over by one run at a time; the next run names the scratch a killed
-run left, Xenium's unpack folder aside; and the free-space check covers
-folder sources and `recast`'s scratch. Every `import` checks its target and
-its input before it copies the store, and an array imported into `obs` or
-`var` is now a column anndata reads. A command whose reader stops early
-ends quietly, and only a reviewed release tag on `main` publishes. Three
-changes may need attention: `split` refuses a `--min-size` that skips every
-group, where it exited 0 having written no store; `import` refuses a name
-at an AnnData store's top level that is not part of its layout, and
-suggests `uns/`; and `import image` reads only PNG, JPEG and TIFF, as the
-docs said.
+Untrusted input is checked more closely, `import` checks everything before
+it copies a store, interrupted and concurrent runs clean up after
+themselves, and a reader that stops early no longer fails a command.
+
+**Needs attention:**
+
+- `split` refuses a `--min-size` that skips every group, where it exited 0
+  having written no store.
+- `import` refuses a name at an AnnData store's top level that is not part
+  of its layout, and suggests `uns/`.
+- `import image` reads only PNG, JPEG and TIFF, as the docs said.
 
 ### Fixed
 
-- **An array imported into `obs`, `var` or `raw/var` is a column anndata reads**
-  ([#140](https://github.com/cellgeni/adata-cli/issues/140)). `adata import
-  array data.h5ad obs/score score.npy` exited 0 and wrote the column, but left
-  it out of obs's `column-order`, the list anndata reads a frame's columns
-  from, so anndata never showed it and a round trip through anndata dropped
-  it. The column is now listed, in a frame in `obsm` or `uns` too, and a
-  column it replaces keeps its place. A column of `raw/var` is measured
-  against raw's variables, where one of any length was written, and one of a
-  frame in `uns` against the frame. A column named as the frame's index, which
-  it used to replace (`obs/_index` turned obs_names into `0.0`, `1.0`, …), or
-  `_index` or `__categories`, is refused, and so is a column of a frame the
-  store does not hold as a dataframe.
-- **Every `import` refuses before it copies the store**
-  ([#137](https://github.com/cellgeni/adata-cli/issues/137)). `import
-  dataframe`, `import dict` and `import image` refused a target the layout
-  forbids, a CSV of the wrong length, a JSON file that cannot be written
-  there or an image of the wrong height only after copying the whole store,
-  which takes as long, and as much room, as the store is large. Now every
-  subcommand checks its target and its input first, as `array` and `sparse`
-  already did; a CSV's first pass and a JSON file's parse simply come before
-  the copy, so neither is read more than before. `Copied in.h5ad → out.h5ad`
-  is printed only once the import has succeeded. A Zarr source whose
-  metadata hides a codec that runs code is refused naming the array, and a
-  named pipe given as the source is refused at once, where `import` waited
-  on it for ever.
-- **`import` names the shape a path needs, where an input lacks a dimension**
-  ([#140](https://github.com/cellgeni/adata-cli/issues/140)). A scalar `.npy`
-  into `obsm`, `varm`, `obsp`, `varp` or `raw/varm` failed with `Error: tuple
-  index out of range`, and a 1-D array into `obsp` or `varp` was written,
-  though anndata cannot read a store holding one.
-- **A top-level name outside the AnnData layout is refused for what it is**
-  ([#140](https://github.com/cellgeni/adata-cli/issues/140)). `var` was
-  matched as a bare prefix, so `adata import array data.h5ad
-  variance_explained v.npy` was measured against var and refused because
-  "var has 2 features". anndata cannot read a store with an element it does
-  not know at its top level, so every `import` now refuses one, naming the
-  layout, and suggests `uns/`. A MuData `.h5mu`'s own `mod`, `obsmap` and
-  `varmap` are still written to in a store laid out as a MuData, and refused
-  in an AnnData store.
-- **`import dict` refuses MuData's groups in an AnnData store too**
-  ([#140](https://github.com/cellgeni/adata-cli/issues/140)). Like every
-  other import, it now refuses `mod`, `obsmap` and `varmap` in a store that
-  is no MuData, before the copy and with the same message. Written there,
-  they left a store anndata could not read. In a MuData store, such as an
-  `.h5mu`, they are written as before.
-- **A swap that fails part way puts every output back**
-  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). Several
-  outputs are moved into place together (`split`'s groups, a store and its
-  manifest). When one move failed, the outputs already moved were deleted
-  before their old copies were renamed back. If that delete failed part way
-  (a read-only folder in a Zarr store, NFS's `.nfs` files), the output was
-  left half deleted, its old copy stranded as `out.adata-old.*`, and the
-  error was the delete's rather than the one that failed the run. A new
-  output is now renamed back aside, which cannot fail half way. Every step
-  is tried whatever happens to the others, anything left is named in a
-  warning, and the error that failed the run is the one reported. The same
-  holds for cleaning up after a failed write.
-- **Two runs can no longer both take over a dead run's lock**
-  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). With a lock
-  left by a killed run and three runs starting on one output at once, one
-  run could move another's fresh lock aside and delete it, so two runs
-  wrote the same output. A dead run's lock is now taken over by one run at
-  a time, under `out.h5ad.adata-lock.takeover`, and only while it still
-  names that run. The runs that give way are told the lock is taken, not
-  to delete it.
-- **The next run names the scratch a killed run left**
-  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). `concat`'s
-  CSC buckets, `recast`'s transposes and imports that sort entries wrote a
-  hidden scratch file beside the output (`.adata-*.concat-scratch.h5`,
-  `.adata-*.transpose-scratch.h5`), deleted only on the way out. A run
-  killed outright left it there unnamed. The next run's refusal listed only
-  the temporary output, so the scratch, 16 bytes or more an entry, stayed
-  after the clean-up. Scratch is now `out.h5ad.adata-scratch-*.h5`, and the
-  next run names it with the other leftovers.
-- **`recast` to CSC checks free space before writing its scratch**
-  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). A dense
-  matrix written as CSC wrote its whole CSR scratch beside the output,
-  uncompressed with int64 coordinates, and only then checked whether the
-  disk could hold it. On a disk with 1.2 MB free, a 0.8 MB matrix wrote
-  11 MB of scratch, and a full disk can stop HDF5 with nothing cleaned up.
-  It now counts the nonzeros first and refuses before writing anything.
-  Counting costs a read of the matrix, which `--no-space-check` skips.
-- **`subset` and `split` size their outputs by what each element keeps**
-  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). The
-  free-space estimate scaled the whole store by the shares of obs and var
-  kept, as if obs, obsm and obsp shrank with var. Keeping 1 of 100 genes of
-  a store whose obsm was most of it asked for 1% of an output nearly its
-  size, so the check passed on a disk far too small. `split` scaled it by
-  the rows its groups keep, though each group's store holds the whole of
-  uns and of the other axis. Each element is now scaled by the axes it is
-  aligned to, and a sparse matrix's offsets by its rows.
-- **`split` refuses a `--min-size` that skips every group**
-  ([#138](https://github.com/cellgeni/adata-cli/issues/138)). It exited 0
-  having written no store, created the output folder, and replaced any
-  manifest with one listing nothing. It is now refused before anything is
-  written, naming the largest group.
-- **`convert` checks every input before it reads one, and refuses an output
-  that is any of them**
-  ([#135](https://github.com/cellgeni/adata-cli/issues/135)). It used to open
-  a file to tell its format before checking it for data held in another
-  file, so an external link to a FIFO hung the run; a pipe given as the
-  source, or where a folder source keeps its matrix, is now refused too. It
-  also checked the output against the source alone, so `-o` naming
-  CellBender's `--raw` file replaced the raw matrix it was reading, exit 0.
-  A `--to 10x-mtx` folder inside a Zarr input was written among its chunks,
-  and any output reaching into a Zarr input through a link among its folders
-  was written there, one replacing an array of the input with a whole store;
-  both are refused, as every other output inside an input is.
-- **Folder sources are checked for free space**
-  ([#135](https://github.com/cellgeni/adata-cli/issues/135)). A Space Ranger
-  `outs/`, a Xenium bundle, an MTX folder or a Parse run converted to
-  `.h5ad` was written however full the disk was, and a full disk can stop an
-  HDF5 write inside the library, where nothing cleans up. The estimate is
-  the files the conversion reads, its matrix and tables, not the images and
-  BAMs beside them, for a Visium or Xenium matrix named on its own too. A
-  Zarr store kept as links (datalad, git-annex, DVC) was measured by the
-  links' own few bytes; `convert` now measures it by the files they point
-  at.
-- **Xenium's `analysis.tar.gz` is unpacked only while writing, and removed
-  after** ([#135](https://github.com/cellgeni/adata-cli/issues/135)). It was
-  unpacked while planning, before the output was checked, and a refused or
-  failed run left `.adata-xenium-*` beside the output.
-- **The HDF5 guard's remaining gaps are closed**
-  ([#135](https://github.com/cellgeni/adata-cli/issues/135)). Some HDF5
-  references escaped the checks added in 0.17.5, and a crafted file could
-  make the check itself take gigabytes of memory, in `ls` and `view` too.
-- **`import` copies a Zarr store's links as zarr reads them**
-  ([#135](https://github.com/cellgeni/adata-cli/issues/135)). It copied with
-  every link followed, so a link to a file outside the store, part of no
-  element, came out in the output as a copy of that file, and a link to `/`
-  copied the disk. A link zarr reads through, such as a chunk of a datalad,
-  git-annex or DVC store, is still copied as the file it points at; any
-  other link stays a link, whatever it is named; a link to a folder is
-  refused.
-- **Images are read only as the formats the docs name**
-  ([#137](https://github.com/cellgeni/adata-cli/issues/137)). Pillow picked
-  a decoder for an image from among all of its plugins, whatever the file's
-  name. `import image` now reads PNG, JPEG and TIFF, and Visium's tissue
-  images are read as PNG; a file of any other format is refused, before
-  anything is written.
-- **A crafted pycisTopic pickle is refused rather than crash `convert`**
-  ([#136](https://github.com/cellgeni/adata-cli/issues/136)). Pickles are
-  trusted input, but the reader promises to check what numpy, scipy and
-  pandas are given before they act on it, and a crafted pickle could get
-  past that: `convert` crashed, with no `Error:` line. Every object is now
-  checked before they act on it.
-- **A pickle cannot ask for memory out of proportion to its size**
-  ([#136](https://github.com/cellgeni/adata-cli/issues/136)). A length it
-  names without holding the data for it, or a value it builds from one part
-  shared many times over, is held to the bytes it holds, and counted before
-  anything is made for it: a pickle of a few hundred bytes made the reader
-  take hundreds of MiB, or gigabytes, before refusing it. Names must be text
-  or numbers, and only text, numbers and flat lists of them are written as
-  text.
-- **Detecting a large text table no longer reads it**
-  ([#136](https://github.com/cellgeni/adata-cli/issues/136)). The pickle
-  sniffer reads 64 KiB at most. A table whose header began with "B" was read
-  as a pickle's 1.87 GB of bytes, and a gzipped one inflated.
-- **Column labels holding `/`, or empty, are renamed with a warning**
-  ([#136](https://github.com/cellgeni/adata-cli/issues/136)), as a loom's
-  fields are: `/var` wrote an h5ad anndata could not open, and `/uns/x` a
-  stray `uns["x"]`, both with exit 0. A sample in `path_to_fragments` like
-  that is refused instead, since a renamed key would no longer match
-  `sample_id` and the cell names.
-- **Integers held as `object` keep their values past int64**
-  ([#136](https://github.com/cellgeni/adata-cli/issues/136)): `2**63` was
-  written as `-2**63`. They are written as uint64, as pandas reads them, and
-  as floats, with a warning, only where no integer dtype holds them.
-- **A pickle saved by pandas 3 converts**
-  ([#136](https://github.com/cellgeni/adata-cli/issues/136)). pandas 3 keeps
-  text in Arrow arrays, whose pickles were refused. Their text is now decoded
-  without pyarrow, every offset checked first.
-- **Control characters in names print as escapes**
-  ([#137](https://github.com/cellgeni/adata-cli/issues/137)). A store's
-  member names, labels and attribute values reached the terminal as they
-  were. A control character in one now prints as an escape such as `\x1b`
-  or `\n`, in every message and in `ls`. `ls -1` writes such a name on one
-  line, where a newline used to make it two paths.
-- **A reader that stops early ends any command quietly**
-  ([#137](https://github.com/cellgeni/adata-cli/issues/137)). `adata ls
-  data.h5ad -1 | head -1` and `adata export image ... | head` printed
-  `Error: Broken pipe` and exited 1, which fails a `pipefail` script. `ls`
-  without `-1`, `view` and `--version` exited 1 as well, without a word.
-  Only the other exports ended quietly
-  ([#91](https://github.com/cellgeni/adata-cli/issues/91)). Every command
-  now ends quietly, with exit code 0. When stderr's reader goes
-  (`2>&1 | head`), the messages it misses are dropped and the command
-  finishes, its exit code saying whether it wrote its output; the first of
-  them used to end the run with exit 1, whether or not the output was in
-  place. A run started with stdout closed (`>&-`) works, where
-  `export … -o` failed and threw away the file it had written.
-- **Python warnings print as `Warning:` lines**
-  ([#137](https://github.com/cellgeni/adata-cli/issues/137)). A warning
-  from the storage layer or a library printed in Python's own format, with
-  the tool's source file, line number and line of code. Each is now one
-  `Warning:` line on stderr, like the CLI's own.
-- **Only a reviewed release tag on `main` publishes, one release at a time**
-  ([#139](https://github.com/cellgeni/adata-cli/issues/139)). Release tags
-  and the publishing environments are now restricted in the repository's
-  settings, and `publish.yml` checks that the tagged commit is on `main`
-  before anything is published. Releases run one at a time, none is
-  cancelled once started, and every job has a timeout. The release notes
-  show the changelog's paragraphs as paragraphs, where every wrapped line
-  had been a line break since 0.17.7. A release is marked Latest on GitHub
-  only when it is the newest `X.Y.Z`, as the image's `:latest` already
-  was. The benchmark runs once a release is out, rather than for every tag
-  pushed, and its results arrive as a branch for a pull request rather
-  than a commit to `main`. Quay's credentials are used from the `quay`
-  environment. Dependabot proposes updates to the pinned actions, the lock
-  and the image's base, and `SECURITY.md` says how to report a
-  vulnerability privately.
+- **`import` checks its target and its input before it copies the store**
+  ([#137](https://github.com/cellgeni/adata-cli/issues/137),
+  [#140](https://github.com/cellgeni/adata-cli/issues/140)):
+  - `import dataframe`, `dict` and `image` refused a bad target or input
+    only after copying the whole store. Every subcommand now checks first.
+  - An array imported into `obs`, `var` or `raw/var` is listed in
+    `column-order`, so anndata shows it, and is measured against the right
+    axis.
+  - A column named as the frame's index, `_index` or `__categories` is
+    refused; `obs/_index` replaced the obs names.
+  - A scalar or 1-D array where a path needs two dimensions is refused,
+    naming the shape, where it failed or wrote what anndata cannot read.
+  - A top-level name outside the layout is refused (`variance_explained`
+    was taken for `var`), as are `mod`, `obsmap` and `varmap` outside a
+    MuData store.
+  - A named pipe as the source is refused at once, where `import` waited for
+    ever. `Copied in.h5ad → out.h5ad` prints only once the import succeeded.
+  - Zarr links are copied as zarr reads them: one outside any element stays
+    a link, and one to a folder is refused. A link to `/` copied the disk.
+- **Interrupted and concurrent runs clean up after themselves**
+  ([#135](https://github.com/cellgeni/adata-cli/issues/135),
+  [#138](https://github.com/cellgeni/adata-cli/issues/138)):
+  - When one of several outputs fails to move into place, every output is
+    put back, and the error reported is the one that failed the run.
+  - Two runs can no longer both take over a dead run's lock and write the
+    same output.
+  - Scratch is named after its output (`out.h5ad.adata-scratch-*.h5`), so
+    the next run names a killed run's scratch with its other leftovers.
+  - Xenium's `analysis.tar.gz` is unpacked only while writing, and removed
+    after.
+- **Free-space checks cover what they missed**
+  ([#135](https://github.com/cellgeni/adata-cli/issues/135),
+  [#138](https://github.com/cellgeni/adata-cli/issues/138)):
+  - `recast` to CSC counts nonzeros and refuses before writing its scratch,
+    where a 0.8 MB matrix wrote 11 MB. `--no-space-check` skips the count.
+  - `subset` and `split` scale each element by the axes it is aligned to,
+    so the check no longer passes on a disk far too small.
+  - Folder sources (Space Ranger, Xenium, MTX, Parse) are checked, and a
+    Zarr store kept as links (datalad, git-annex, DVC) by the files linked.
+- **`convert` checks every input before it reads one**
+  ([#135](https://github.com/cellgeni/adata-cli/issues/135)):
+  - An output that is any of the inputs is refused. `-o` naming
+    CellBender's `--raw` file replaced it, with exit 0.
+  - A pipe as a source, or an external link to one, is refused rather than
+    hanging the run.
+  - An output inside a Zarr input, directly or through a link, is refused.
+- **Untrusted files are refused before they can do harm**
+  ([#135](https://github.com/cellgeni/adata-cli/issues/135),
+  [#136](https://github.com/cellgeni/adata-cli/issues/136),
+  [#137](https://github.com/cellgeni/adata-cli/issues/137)):
+  - HDF5 references that escaped 0.17.5's checks are caught, and a crafted
+    file can no longer make the check take gigabytes, in `ls` and `view` too.
+  - A Zarr source whose metadata hides a codec that runs code is refused by
+    `import`, naming the array.
+  - Images are read only as the formats the docs name: PNG, JPEG and TIFF
+    for `import image`, PNG for Visium's tissue images.
+  - A crafted pycisTopic pickle is refused rather than crashing `convert`,
+    and cannot make the reader take memory out of proportion to its size.
+  - Detecting a large text table reads 64 KiB at most. A header starting
+    with "B" made it read 1.87 GB as a pickle.
+- **pycisTopic pickles convert more faithfully**
+  ([#136](https://github.com/cellgeni/adata-cli/issues/136)):
+  - Column labels holding `/`, or empty, are renamed with a warning, where
+    `/var` wrote an h5ad anndata could not open. Such a fragments sample is
+    refused.
+  - Names must be text or numbers, and only text, numbers and flat lists of
+    them are written as text.
+  - Integers held as `object` keep their values past int64 (`2**63` became
+    `-2**63`), as uint64 or, with a warning, floats.
+  - A pickle saved by pandas 3, which keeps text in Arrow arrays, converts
+    without pyarrow.
+- **Output reads right in terminals, logs and pipes**
+  ([#137](https://github.com/cellgeni/adata-cli/issues/137),
+  [#91](https://github.com/cellgeni/adata-cli/issues/91)):
+  - Control characters in names print as escapes such as `\x1b`, and `ls
+    -1` keeps such a name on one line.
+  - A reader that stops early (`| head`) ends any command quietly, exit 0.
+    If stderr's reader goes, the exit code says whether the output was
+    written.
+  - A run with stdout closed (`>&-`) works, where `export … -o` failed and
+    threw away its file.
+  - Python's warnings print as one `Warning:` line on stderr.
+- **Only a reviewed release tag on `main` publishes, one release at a
+  time** ([#139](https://github.com/cellgeni/adata-cli/issues/139)). The
+  release notes show paragraphs as paragraphs, Latest moves only to the
+  newest release, and `SECURITY.md` says how to report a vulnerability
+  privately.
 
 ## 0.17.10
 
-numcodecs 0.16.6 or later is now required. numcodecs fixed the root of
-0.17.9's security issue in its own releases in October: its `pickle` codec
-no longer decodes unless the process opts in. `adata` already refused the
-codec whatever numcodecs was installed; the new floor means every
-environment `adata` installs, and its container image, carries numcodecs'
-fix for other readers too.
+numcodecs 0.16.6 or later is now required, so every environment `adata`
+installs, and its container image, carries numcodecs' own fix for 0.17.9's
+security issue.
 
 ### Fixed
 
 - **numcodecs 0.16.6 or later is required**
-  ([#134](https://github.com/cellgeni/adata-cli/issues/134)). numcodecs
-  0.15.2, 0.16.6 and 0.17.1 refuse to decode the `pickle` codec unless
+  ([#134](https://github.com/cellgeni/adata-cli/issues/134)). Its releases
+  from then on decode the `pickle` codec only if
   `NUMCODECS_ALLOW_UNSAFE_PICKLE_DECODE` is set
-  ([GHSA-jqc8-qjfv-5m6r](https://github.com/zarr-developers/numcodecs/security/advisories/GHSA-jqc8-qjfv-5m6r)).
-  The floor was 0.14, so a resolution could keep a numcodecs that runs a
-  crafted store's code in any reader, and the image shipped 0.16.5. The
-  floor is now 0.16.6, skipping 0.17.0, and the image ships 0.17.1. adata's
-  own refusal (0.17.9) holds either way: a test now runs it with numcodecs
-  told to unpickle. numcodecs' advisory has not reached GitHub's advisory
-  database, so Dependabot never flagged the old pin.
+  ([GHSA-jqc8-qjfv-5m6r](https://github.com/zarr-developers/numcodecs/security/advisories/GHSA-jqc8-qjfv-5m6r)),
+  and the image ships 0.17.1. The floor skips 0.17.0, and adata's own
+  refusal from 0.17.9 holds either way.
 
 ## 0.17.9
 
 A security fix: upgrade if you open Zarr stores that someone else wrote. A
-Zarr v2 store can tell zarr to decode any text array with numcodecs'
-`pickle` codec, which unpickles each chunk and so runs whatever code the
-store's author put there. `subset`, `split`, `concat`, `recast`, `convert`
-and `export` read such a store as asked and ran that code, and `subset` to
-Zarr carried the codec into its output. Every release that reads Zarr did.
-A store is now checked when it is opened, and one naming a codec `adata`
-does not decode is refused before any chunk is read.
+Zarr v2 store can name numcodecs' `pickle` codec, which runs whatever code
+the store's author put in it. Every release that reads Zarr ran that code,
+and `subset` to Zarr carried the codec into its output.
 
 ### Fixed
 
 - **A Zarr store naming the `pickle` codec, or any codec adata does not
   decode, is refused** ([#132](https://github.com/cellgeni/adata-cli/pull/132)).
-  zarr decodes a chunk with whatever codecs its array's metadata names, and
-  zarr-python and anndata run a pickled chunk the same way. `adata` now
-  keeps numcodecs and zarr from building any codec outside a list of those
-  that compress or transform bytes, numbers and text, whatever metadata
-  names it and whenever it is read. A store is also checked when it is
-  opened, through the metadata each read uses, and every metadata file in it
-  before it is copied, and one naming such a codec is refused before
-  anything is read or copied, naming the array and the codec. `json2` and
-  `msgpack2`, which build Python objects in a shape the chunk names, are
-  refused too; anndata writes none of them. The
+  It is refused when opened or copied, before any chunk is read, naming
+  the array and the codec; so are `json2` and `msgpack2`. The
   [Zarr specification](https://cellgeni.github.io/adata-cli/reference/spec-zarr/#codecs-read)
   lists the codecs read, and
   [troubleshooting](https://cellgeni.github.io/adata-cli/troubleshooting/)
@@ -787,860 +442,458 @@ does not decode is refused before any chunk is read.
 
 ## 0.17.8
 
-Faster on a cluster's shared filesystem. A sparse matrix is read at least
-32 MiB at a time, so `subset`, `split` and the 10x-style conversions no
-longer read a narrow matrix a few hundred KB at a time: on Lustre, a subset
-of a 4.3M × 480 store took a quarter of the time. `adata` no longer asks
-numpy for huge pages, which on a node with fragmented memory stalled every
-large allocation in the kernel. A new page, Performance on cluster storage,
-sets out what a probe of Lustre, node-local `/tmp` and NFS measured, with the
-probe itself in `benchmarks/lustre/`.
+Faster on a cluster's shared filesystem: sparse matrices are read in larger
+blocks, and `adata` no longer asks numpy for huge pages. A new page,
+Performance on cluster storage, sets out what Lustre, node-local `/tmp` and
+NFS cost.
 
 ### Added
 
 - **Performance on cluster storage**
-  ([#130](https://github.com/cellgeni/adata-cli/pull/130)). A reference page on
-  what each command costs on Lustre, where its time goes, how h5py, zarr,
-  DuckDB and obstore read and write against the filesystem's own speed, how
-  Lustre, node-local `/tmp` and NFS compare, what `--chunk` does, and what
-  could make `adata` faster. The probe that measured it, for LSF clusters, is
-  in `benchmarks/lustre/`, with a cleaned summary of its results and the
-  script that draws the page's charts from it.
+  ([#130](https://github.com/cellgeni/adata-cli/pull/130)). A reference page
+  on what each command costs on Lustre, `/tmp` and NFS, where its time goes,
+  and what `--chunk` does. The probe that measured it, for LSF clusters, is
+  in `benchmarks/lustre/`.
 
 ### Changed
 
 - **A sparse matrix is read at least 32 MiB at a time**
-  ([#129](https://github.com/cellgeni/adata-cli/pull/129)). A block was
-  `--chunk` rows' worth of entries, so a narrow matrix was read in small
-  pieces: 800 KB a read for 1,024 rows of 480 genes, each one a round trip
-  on a network filesystem. A block now holds at least 32 MiB of values and
-  indices, the size a dense array is already copied in. `subset --obs` of
-  half the cells of a 4.3M × 480 store on Lustre took 1.5 to 2.1 minutes,
-  against 6.4 to 6.9, at the same peak memory. This covers `subset`, `split`
-  and the 10x, Visium, Xenium and CellBender conversions; `concat` and
-  `recast` are not changed yet.
+  ([#129](https://github.com/cellgeni/adata-cli/pull/129)), in `subset`,
+  `split` and the 10x, Visium, Xenium and CellBender conversions. On
+  Lustre, `subset --obs` of half of a 4.3M × 480 store took 1.5 to 2.1
+  minutes, against 6.4 to 6.9, at the same peak memory. `concat` and
+  `recast` followed in 0.18.0.
 
 ### Fixed
 
 - **`adata` no longer asks numpy for huge pages**
-  ([#129](https://github.com/cellgeni/adata-cli/pull/129)). numpy asks Linux
-  for transparent huge pages for every array of 4 MiB or more. On a node
-  whose memory is fragmented, the kernel's default makes each such page
-  fault wait on a compaction that fails: a 2 GB write had written nothing
-  after 55 minutes, all of it in the kernel, and took 11 seconds without the
-  request. Each run turns it off; a `NUMPY_MADVISE_HUGEPAGE` you set is
-  kept.
+  ([#129](https://github.com/cellgeni/adata-cli/pull/129)). On a node with
+  fragmented memory, a 2 GB write had written nothing after 55 minutes; it
+  takes 11 seconds without them. A `NUMPY_MADVISE_HUGEPAGE` you set is kept.
 
 ## 0.17.7
 
-`adata import dataframe --categorical` keeps numeric-looking labels such as
-leiden clusters as categoricals of their text, so an `export dataframe` →
-edit → `import dataframe` round trip keeps them. `adata convert
---feature-type` and `--split-feature-types` now work on any 10x input,
-Cell Ranger 2's included, so a pipeline can pass the same flags whatever it
-is given. Every tag now gets its GitHub release, with its changelog section
-as the notes.
+`import dataframe` keeps numeric-looking labels such as leiden clusters as
+categoricals, and `convert` selects and splits feature types on any 10x
+input. Every tag now gets its GitHub release.
 
 ### Changed
 
 - **`--feature-type` and `--split-feature-types` take a 10x input with no
   feature types as gene expression**
-  ([#127](https://github.com/cellgeni/adata-cli/issues/127)). They were
-  refused on a Cell Ranger 2 `.h5` (CellBender 0.2's on Cell Ranger 2
-  input too) and on an MTX folder whose features file has no type column,
-  though both convert without them. Such an input holds gene expression
-  alone: `--feature-type "Gene Expression"` keeps every feature, with a
-  warning saying so, any other type is refused, and `--split-feature-types`
-  writes one `OUT.Gene_Expression` output. A `genes.tsv` with a third
-  column still refuses them, since that column is not read (as in scanpy);
-  naming the file `features.tsv` makes its types count.
+  ([#127](https://github.com/cellgeni/adata-cli/issues/127)). Cell Ranger 2
+  `.h5` files and MTX folders with no type column were refused:
+  - `--feature-type "Gene Expression"` now keeps every feature, with a
+    warning, and any other type is refused.
+  - `--split-feature-types` writes one `OUT.Gene_Expression` output.
+  - A `genes.tsv` with a type column still refuses them, as its types are
+    not read; name it `features.tsv` to have them count.
+- **Every tag gets a GitHub release**
+  ([#114](https://github.com/cellgeni/adata-cli/pull/114)), with its
+  changelog section as the notes and the benchmark summary appended. 0.12.0
+  to 0.17.6 have been backfilled.
 
 ### Fixed
 
 - **`--categorical` keeps numeric-looking labels**
-  ([#124](https://github.com/cellgeni/adata-cli/issues/124)). `adata import
-  dataframe … --categorical leiden` left leiden clusters `0`, `1`, `10` as
-  int64. A column named in `--categorical` is now read as text and stored as
-  a categorical whatever its values look like, so `007` also keeps its
-  zeros; what pandas reads as missing stays a gap. A forced column with more
-  than 65,536 distinct values is written as strings, numbers included (it
-  used to stay numeric).
-- **Every tag gets a GitHub release**
-  ([#114](https://github.com/cellgeni/adata-cli/pull/114)). Releases were
-  cut by hand and stopped at 0.11.1; 0.12.0 to 0.17.6 have been backfilled.
-  `publish.yml` now creates the release once PyPI has the version, with the
-  tag's section of this changelog as its notes and the benchmark summary
-  appended, and refuses a tag with no section before anything is published.
+  ([#124](https://github.com/cellgeni/adata-cli/issues/124)). Leiden
+  clusters `0`, `1`, `10` stayed int64. A column named in `--categorical`
+  is now a categorical of its text, so `007` keeps its zeros; one with more
+  than 65,536 distinct values is written as strings.
 
 ## 0.17.6
 
 The last wave of fixes from the October 2026 audit
-([#87](https://github.com/cellgeni/adata-cli/issues/87)), on streaming, which
-closes it. Reads and writes follow the source's chunks and shards, so
-anndata 0.13's sharded Zarr v3 stores stream at the cost `--chunk` implies
-and each shard is written once; `recast` checks and converts in `--chunk`
-blocks; `split`'s memory no longer grows with its groups. Pickle reading is
-hardened, 16-bit images export as they are, and the CLI's output is plain
-lines in logs and pipes, with names printed as the store spells them.
-h5py 3.16 or later is now required; its Linux wheels need glibc 2.28.
+([#87](https://github.com/cellgeni/adata-cli/issues/87)), on streaming.
+anndata 0.13's sharded Zarr v3 stores now stream at the cost the block
+size implies, `recast` and `split` hold their memory, and logs and pipes get
+plain lines.
+
+**Needs attention:**
+
+- h5py 3.16 or later is required, and its Linux wheels need glibc 2.28.
 
 ### Changed
 
 - **h5py 3.16.0 or later is required**
-  ([#96](https://github.com/cellgeni/adata-cli/issues/96)). h5py 3.15 kept 32
-  to 160 bytes of memory for good on every dataset read and write, so long
-  streaming runs grew with their number of blocks. h5py 3.16's HDF5 2.0 gives
-  each dataset an 8 MiB chunk cache; stores are opened with 1 MiB, as before.
-  Its Linux wheels need glibc 2.28 or later.
+  ([#96](https://github.com/cellgeni/adata-cli/issues/96)). h5py 3.15 kept
+  memory for good on every dataset read and write, so long streaming runs
+  grew with their number of blocks.
 
 ### Fixed
 
-- **Subset, split, concat, recast and convert write each Zarr v3 shard once**
-  ([#97](https://github.com/cellgeni/adata-cli/issues/97)). anndata 0.13 writes
-  Zarr v3 sharded, a whole array in one shard. Commands wrote outputs a
-  `--chunk` block at a time, and zarr rewrites a whole shard for a write of any
-  part of it: subset and concat wrote 15 times the bytes they meant to, split
-  121 times, and a dense subset held 1.7 GB. Outputs are written a whole shard
-  (or chunk) at a time now. A shard is cut along its rows to at most 8 MiB, 128
-  MiB shared across the outputs `split` writes at once, and about four times
-  that is held while zarr encodes it.
-- **Outputs keep a sharded source's shards and inner chunks**
-  ([#97](https://github.com/cellgeni/adata-cli/issues/97)). A sparse matrix's
-  `data` and `indices` dropped the shard and kept the inner chunk, 245 elements
-  a file under anndata 0.13 with zarr 3.1: thousands of files per array. An
-  h5ad output took the inner chunk as its HDF5 chunk, making a file twice
-  anndata's own. Zarr v3 outputs keep the shard. HDF5 outputs let HDF5 choose
-  their chunks, and `--zarr-format 2` takes the shard as the chunk.
-- **Sparse `subset` and `split` follow `--chunk`**
-  ([#97](https://github.com/cellgeni/adata-cli/issues/97)). Blocks were 4,096
-  rows or columns whatever `--chunk` said, so a CSC block (4,096 genes across
-  every cell) grew with the number of cells. A block holds about as many
-  entries as `--chunk` rows do now, and a gene expressed in every cell is read
-  in parts.
-- **Reads follow the source's chunks**
-  ([#97](https://github.com/cellgeni/adata-cli/issues/97)). `subset`, `split`,
-  `concat`, `recast`, `convert` and `export` read a dense matrix in whole
-  chunks of the source, so a chunk taller than `--chunk` is no longer decoded
-  once for every block: 7 to 60 times the matrix for zarr's own chunks or
-  chunks of (n_obs, 8). Past 32 MiB, `subset`, `split` and `convert` read a
-  band of columns, so `convert` no longer reads a column-chunked matrix whole.
-  A Zarr v3 shard's index is read once per command, not once per block.
-- **`split` memory no longer grows with the number of groups**
-  ([#97](https://github.com/cellgeni/adata-cli/issues/97)). An open HDF5 file
-  costs about 0.6 MB whatever is in it, and split held up to 1,024 open at
-  once: 581 MB of RSS at 512 groups, against 143 MB now. It writes at most 128
-  outputs per pass over the matrices, so past 128 groups the matrices are read
-  once per 128. Each output is written a whole chunk at a time, so a chunk 512
-  rows tall is no longer decoded and encoded once for every block.
-- **`recast --dtype` checks a dense matrix a block at a time**
-  ([#96](https://github.com/cellgeni/adata-cli/issues/96)). The round-trip
-  check read the whole matrix at once, and two more copies of it, whatever
-  `--chunk` said. It reads `--chunk` rows now, as the conversion does.
-- **Densifying a CSC matrix, and writing a dense one as CSC, hold `--chunk`
-  rows** ([#96](https://github.com/cellgeni/adata-cli/issues/96)). Each block
-  was `--chunk` columns of every row, so memory followed the number of cells: 8
-  GB a block at 2M cells. Both now go through a CSR in scratch and the
-  streaming transpose.
-- **The streaming transpose reads about a chunk at a time on skewed matrices**
-  ([#96](https://github.com/cellgeni/adata-cli/issues/96)). It stepped by the
-  average row, so a run of genes expressed in every cell was read many chunks
-  at once, and a gene expressed in every cell was sorted whole. It steps by
-  entries now, and streams such a gene from a bucket of its own.
-- **A sparse matrix made from a dense one keeps element-sized chunks**
-  ([#96](https://github.com/cellgeni/adata-cli/issues/96)). `recast --layout
-  csr`/`csc` and the 10x-h5 export gave `data` and `indices` the dense source's
-  chunk height as their chunk, down to 16 elements: hundreds of thousands of
-  chunks and a file three times the size.
-- **`--force` no longer skips the index range check**
-  ([#96](https://github.com/cellgeni/adata-cli/issues/96)). Given to accept a
-  lossy cast, it also let `indptr` overflow `--indices-dtype` and wrap
-  negative, a corrupt matrix with exit 0. A dense matrix made sparse is
-  range-checked too.
-- **float16 is refused for a sparse matrix**
-  ([#96](https://github.com/cellgeni/adata-cli/issues/96)). scipy has no
-  float16 sparse matrix, so the store `recast` wrote could not be read by
-  anndata or scanpy. Use `--dtype float32`, or `--layout dense`.
-- **A dense matrix made sparse by a lossy cast drops the zeros the cast makes**
-  ([#96](https://github.com/cellgeni/adata-cli/issues/96)). Values that became
-  0 were stored as explicit zeros, three times scipy's nnz in one case, which
-  misleads nnz-based QC.
-- **Matrices nested two or more groups deep are converted**
-  ([#96](https://github.com/cellgeni/adata-cli/issues/96)). `recast` of
-  `uns/neighbors/connectivities` reported converting it and copied it
-  unchanged.
-- **Pickle arrays are checked before use**
-  ([#101](https://github.com/cellgeni/adata-cli/issues/101)). Reading a
-  pycisTopic pickle checks each array it rebuilds (dtype, shape, and a sparse
-  matrix's indices) before numpy, scipy or pandas uses it, and refuses a pickle
-  that fails before anything is written, so a crafted pickle can no longer make
-  scipy write out of bounds or have numpy read memory as another type. Dates
-  and times are no longer read from pickles, which also stops a crafted
-  timezone from opening a local file; pycisTopic's objects hold none. Pickles
-  are still trusted input: read them only from a source you would trust with
-  the data. Pickles that pandas 1.5 writes with missing values in a nullable
-  text column now read.
-- **Imputed pycisTopic matrices convert whatever their width**
-  ([#101](https://github.com/cellgeni/adata-cli/issues/101)). `--dense`
-  chunked X as 4096 cells by every feature, which HDF5 refused past 262,144
-  float32 features, and CSR output held 4096 cells' coordinates at once,
-  about 50 GB at 500,000 regions. Both now work about a million entries at
-  a time, and a dense X is chunked the same way.
-- **`--dense` is honoured for gene activity**
-  ([#101](https://github.com/cellgeni/adata-cli/issues/101)). An imputed
-  object holding a sparse matrix was written as CSR although `--dense` was
-  given and the summary said dense.
-- **A Xenium bundle converts into a new folder**
-  ([#101](https://github.com/cellgeni/adata-cli/issues/101)). With only
-  `analysis.tar.gz`, converting to an output whose folder did not exist yet
-  failed with a bare "No such file or directory" naming a temporary path.
+- **Sharded and chunked stores stream at the cost `--chunk` implies**
+  ([#97](https://github.com/cellgeni/adata-cli/issues/97)):
+  - `subset`, `split`, `concat`, `recast` and `convert` write each Zarr v3
+    shard once. `split` wrote 121 times the bytes it meant to.
+  - Outputs keep a sharded source's shards and inner chunks. HDF5 outputs
+    let HDF5 choose their chunks, and `--zarr-format 2` takes the shard as
+    the chunk.
+  - Dense matrices are read in the source's whole chunks, rather than
+    decoded again for every block.
+  - Sparse `subset` and `split` blocks follow `--chunk`, where they were
+    4,096 rows or columns whatever it said.
+  - `split` memory no longer grows with its groups: 143 MB at 512 groups,
+    where it took 581 MB. Past 128 groups, matrices are read once per 128.
+- **`recast` holds memory to `--chunk`, and refuses what it would corrupt**
+  ([#96](https://github.com/cellgeni/adata-cli/issues/96)):
+  - `--dtype` checks a dense matrix a block at a time, not whole.
+  - Densifying a CSC matrix, or writing a dense one as CSC, holds `--chunk`
+    rows. It took 8 GB a block at 2M cells.
+  - The streaming transpose reads about a chunk at a time on skewed
+    matrices.
+  - A sparse matrix made from a dense one, by `recast --layout` or the 10x
+    export, no longer gets hundreds of thousands of tiny chunks.
+  - `--force` no longer skips the index range check, which let `indptr`
+    wrap negative with exit 0. A dense matrix made sparse is checked too.
+  - float16 is refused for a sparse matrix, which anndata cannot read; use
+    `--dtype float32` or `--layout dense`.
+  - Zeros a lossy cast makes are dropped, not stored.
+  - Matrices nested two or more groups deep, such as
+    `uns/neighbors/connectivities`, are converted rather than copied.
+- **pycisTopic pickles and Xenium bundles convert more safely**
+  ([#101](https://github.com/cellgeni/adata-cli/issues/101)):
+  - Each array a pickle rebuilds is checked before numpy, scipy or pandas
+    uses it, and dates and times are no longer read. Pickles are still
+    trusted input.
+  - Pickles that pandas 1.5 writes with missing values in a nullable text
+    column read.
+  - Imputed matrices convert whatever their width, where 500,000 regions
+    took about 50 GB, and `--dense` is honoured for gene activity.
+  - A Xenium bundle with only `analysis.tar.gz` converts into a folder
+    that does not exist yet.
 - **`export image` keeps 16-bit images**
-  ([#101](https://github.com/cellgeni/adata-cli/issues/101)). Every value
-  from 255 up was clipped to 255, silently. One channel of 16 bits is now
-  written as a 16-bit PNG or TIFF, and values an image cannot keep are
-  refused, naming their range; the new `--scale` stretches them onto 0-255.
-- **Names with square brackets print as the store spells them**
-  ([#103](https://github.com/cellgeni/adata-cli/issues/103)). Rich read the
-  `[mt]` of scanpy's `pct_counts[mt]` as a style tag. `view`, `ls`, `split` and
-  messages showed `pct_counts`, a name the next command could not find, and a
-  name, label or attribute holding `[/x]` stopped the command. Every name,
-  label, path and value from a store or the command line is escaped now.
-- **`view FILE ENTRY` on a missing entry fails**
-  ([#103](https://github.com/cellgeni/adata-cli/issues/103)). It printed its
-  `Error:` line on stdout and exited 0, so a script took the message for the
-  entry's description. It goes to stderr with exit code 1 now, as `ls` does.
-- **Logs hold plain lines**
-  ([#103](https://github.com/cellgeni/adata-cli/issues/103)). Written to a file
-  or a pipe, stderr held colour and cursor codes and wrapped messages at 80
-  columns, so `grep '^Error:' adata.log` found nothing. Off a terminal there
-  are no codes now and an error is one line. On a terminal nothing changes.
-- **`convert --help` names the extras to install**
+  ([#101](https://github.com/cellgeni/adata-cli/issues/101)). Values from
+  255 up were clipped, silently. One 16-bit channel is now written as a
+  16-bit PNG or TIFF, other values out of range are refused, and the new
+  `--scale` stretches them onto 0–255.
+- **Output and help read right in terminals, logs and scripts**
   ([#103](https://github.com/cellgeni/adata-cli/issues/103)):
-  `pyadata-cli[spatial]` and `pyadata-cli[pickle]` showed as `pyadata-cli`.
-- **Help says what the commands do**
-  ([#103](https://github.com/cellgeni/adata-cli/issues/103)):
-  - `--to` lists only the formats `convert` can write;
-  - `--inplace` says the source is replaced by a store written beside it, not
-    modified directly;
-  - `convert --help` says which formats are only read.
-- **`adata.cli.main(argv)` runs `argv`**
-  ([#103](https://github.com/cellgeni/adata-cli/issues/103)). It parsed the
-  process's own command line instead.
-- **The documentation matches the code**
-  ([#103](https://github.com/cellgeni/adata-cli/issues/103)):
-  - the command reference has every option;
-  - troubleshooting and the pipelines guide list everything held whole in
-    memory, images among them;
-  - the testing page maps every test file and CI job;
-  - the 0.17.1 entry below no longer says images are not loaded whole.
+  - Names with square brackets, such as `pct_counts[mt]`, print as the
+    store spells them, and a name holding `[/x]` no longer stops a command.
+  - `view FILE ENTRY` on a missing entry exits 1 with its error on stderr,
+    where it printed to stdout and exited 0.
+  - Off a terminal, stderr holds plain lines with no colour codes, and an
+    error is one line.
+  - `convert --help` names the extras `pyadata-cli[spatial]` and
+    `pyadata-cli[pickle]`, and which formats are only read.
+  - `--to` lists only the formats `convert` writes, and `--inplace` says
+    the source is replaced by a store written beside it.
+  - `adata.cli.main(argv)` runs `argv`, not the process's command line.
+  - The command reference has every option, and troubleshooting lists what
+    is held whole in memory.
 
 ## 0.17.5
 
 The second wave of fixes from the October 2026 audit
 ([#87](https://github.com/cellgeni/adata-cli/issues/87)), on fidelity. What
-anndata and scanpy write survives every copy path, scanpy's marker genes and
-anndata 0.7 files included; `subset` and `split` keep exactly the rows named
-and subset every element as anndata does; `concat` takes any number of
-inputs and orders an outer join as anndata does; the 10x, MTX, Parse,
-CellBender, loom, SCope and MuData converters round-trip or refuse clearly;
-and a release publishes only what passed. Two changes need attention: zarr
-3.2 or later is required, and the container image runs as an unprivileged
-user, so a Docker run that writes to a mounted folder needs `--user`.
+anndata and scanpy write survives every copy, `subset` and `split` keep
+exactly the rows named, `concat` takes any number of inputs, and the
+converters round-trip or refuse clearly.
+
+**Needs attention:**
+
+- zarr 3.2 or later is required.
+- The container image runs as an unprivileged user, so a `docker run` that
+  writes to a mounted folder needs `--user "$(id -u):$(id -g)"`.
 
 ### Changed
 
 - **The container image runs as an unprivileged user**
-  ([#102](https://github.com/cellgeni/adata-cli/issues/102)). It runs as uid
-  10001 rather than root, and its base is pinned by digest. duckdb's download
-  is checked against a pinned SHA-256. Singularity, Apptainer and Docker with
-  `-u` still run it as the caller. A plain `docker run` on a bind mount needs
-  `--user "$(id -u):$(id -g)"`.
+  ([#102](https://github.com/cellgeni/adata-cli/issues/102)), uid 10001,
+  with its base pinned by digest and duckdb's download checked against a
+  pinned SHA-256. Singularity, Apptainer and `docker run -u` still run it as
+  the caller.
 - **zarr 3.2 or later is required**
   ([#95](https://github.com/cellgeni/adata-cli/issues/95)). zarr 3.1 cannot
   open a v3 store that newer zarr wrote with a record array, as anndata 0.13
-  does for `rank_genes_groups`.
+  writes `rank_genes_groups`.
 - **An outer join's var and merged categories are in anndata's order**
-  ([#93](https://github.com/cellgeni/adata-cli/issues/93)).
-  `concat --join outer` keeps the inputs' var order when they all share it
-  and sorts the union otherwise, as `anndata.concat` does; it used to be the
-  order of first appearance. Merged categories keep the first input's order
-  when it already holds every category, and are natsorted otherwise
-  (accented letters as natsort orders them, "Müller" after "Muscle"). An
-  ordered categorical whose inputs disagree on the order is written
-  unordered, with a warning, where it used to keep the first input's order.
+  ([#93](https://github.com/cellgeni/adata-cli/issues/93)). `concat --join
+  outer` keeps a var order every input shares and sorts the union otherwise;
+  merged categories are natsorted unless the first input holds them all.
+  Ordered categoricals whose inputs disagree are written unordered, with a
+  warning.
 - **A quoted value in an `in` list is one label**
   ([#94](https://github.com/cellgeni/adata-cli/issues/94)). `cluster in
-  "1,2,3"` used to be split at the commas. A quoted value is now taken as
-  written, so write `cluster in 1,2,3` or `cluster in ("1", "2", "3")` for
-  three labels.
-- **split names a label that is a filename already after itself**
-  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). `CD4`, `CD4_1` and
-  `CD4+` now give `CD4.h5ad`, `CD4_1.h5ad` and `CD4_2.h5ad`; the label that
-  needed sanitising takes the suffix. Missing values, NaN included, claim `NA`
-  first, so a literal `NA` label moves to `NA_1` when the column also has
-  missing values, and NaN in a float column goes to `NA` rather than `nan`.
+  "1,2,3"` was split at the commas; write `cluster in 1,2,3` or `cluster in
+  ("1", "2", "3")` for three labels.
+- **`split` names a label that is already a valid filename after itself**
+  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). `CD4`, `CD4_1`
+  and `CD4+` give `CD4.h5ad`, `CD4_1.h5ad` and `CD4_2.h5ad`. Missing values,
+  NaN included, claim `NA` first, so a literal `NA` label may become
+  `NA_1`.
 - **Removed the `adata.info` and `adata.read` modules**
-  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). They only
-  re-exported `adata.core.info` and `adata.core.read`. `subset_h5ad` lost its
-  unused `quiet` argument, and `indices_from_name_set` now also returns how
-  many names matched more than one row.
-- **10x export takes feature names from `var["gene_symbols"]` when there is
-  one** ([#99](https://github.com/cellgeni/adata-cli/issues/99)). The ids come
-  from `var["gene_ids"]`, and the var names stand in for the ids when var is
-  laid out as `--var-names gene_ids` leaves it, as the loom export already
-  does. A store with both columns used to export its var names as the names.
-- **A probe-level (Flex) matrix exports its probe ids as the feature ids**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). This holds in 10x
-  HDF5, with the gene ids in `features/gene_id`, and in 10x MTX `features.tsv`.
-- **10x HDF5 imports read Cell Ranger's XML character references as characters,
-  and record which feature datasets they read**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). The record is in
-  `uns["cellranger"]["feature_keys"]`, so an export writes the datasets back.
-  `--var-names gene_ids --make-unique` keeps the ids it had to suffix in
-  `var["gene_ids"]`.
+  ([#94](https://github.com/cellgeni/adata-cli/issues/94)), which only
+  re-exported `adata.core.info` and `adata.core.read`; `subset_h5ad` lost
+  its unused `quiet` argument.
+- **10x exports and imports follow Cell Ranger**
+  ([#99](https://github.com/cellgeni/adata-cli/issues/99)):
+  - Export takes feature names from `var["gene_symbols"]` when there is one,
+    and ids from `var["gene_ids"]`.
+  - A probe-level (Flex) matrix exports its probe ids as the feature ids,
+    in 10x HDF5 (gene ids in `features/gene_id`) and MTX.
+  - Import reads Cell Ranger's XML character references as characters, and
+    records the feature datasets it read for export.
+  - `--var-names gene_ids --make-unique` keeps the original ids in
+    `var["gene_ids"]`.
 
 ### Fixed
 
-- **Datasets held outside the file are refused**
-  ([#95](https://github.com/cellgeni/adata-cli/issues/95)). An .h5ad whose
-  datasets keep their data in other files (HDF5 external storage or virtual
-  datasets) is refused when it is opened or copied, so a crafted file can no
-  longer pull other local files into an output.
-- **scanpy's marker genes cross backends**
-  ([#95](https://github.com/cellgeni/adata-cli/issues/95)). `rank_genes_groups`
-  (record arrays in `uns`) failed every conversion and subset between h5ad and
-  Zarr, and `convert --compression` of an h5ad holding them crashed the
-  process. They are now copied field by field, as anndata writes them, `concat
-  --uns-merge same` keeps them (it dropped every text one read from an h5ad),
-  and `export dict` writes them as JSON.
-- **anndata 0.7 files copy whole**
-  ([#95](https://github.com/cellgeni/adata-cli/issues/95)). An h5ad copy nulled
-  the references of 0.7 dataframes nested in `raw`, `obsm` or `uns` (anndata
-  could not open the output), every copy made an ordered categorical unordered,
-  and every command warned that such a file's root attributes were invalid. CI
-  now reads stores written by anndata 0.7.8.
-- **Elements other writers leave behind**
-  ([#95](https://github.com/cellgeni/adata-cli/issues/95)). Variable-length
-  numbers and object references were turned into text on their way to Zarr;
-  they are now refused there by name, and copied between h5ad files. An
-  attribute holding nothing, or a 2-D array of bytes, no longer fails a
-  conversion to Zarr, and an untagged empty dataspace is no longer tagged
-  `null` (which anndata 0.8 to 0.11 refuse).
-- **Zarr v2 keeps its compression**
-  ([#95](https://github.com/cellgeni/adata-cli/issues/95)). An uncompressed v2
-  array came out Blosc-compressed, and so could a compressed one when zarr's
-  deprecated API failed.
-- **recast to bool on h5ad**
-  ([#95](https://github.com/cellgeni/adata-cli/issues/95)). It failed on every
-  float matrix with "no appropriate function for conversion path".
-- **float32 exports as written**
-  ([#95](https://github.com/cellgeni/adata-cli/issues/95)). `export dataframe`
-  printed 0.1 in a float32 column as 0.10000000149011612; it now writes what
-  pandas writes.
-- **pycisTopic tables open in older anndata**
-  ([#95](https://github.com/cellgeni/adata-cli/issues/95)). A model table's
-  text with a missing value is a categorical, which anndata 0.8 to 0.10 read,
-  not a `nullable-string-array`, which they refuse.
-- **Name lists keep every row with a listed name**
-  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). `subset
-  --obs`/`--var` kept only the first row with each name, so after a `concat`
-  without `--index-unique`, a barcode list kept only the first sample's cells.
-  It now keeps what anndata's `obs_names.isin(names)` keeps, raw included, and
-  says how many names matched more than one row.
-- **Quoted labels with commas work in `in` lists**
-  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). `cell_type in
-  ("CD4-positive, alpha-beta T cell", "B cell")` split the first label at its
-  comma, missing the CD4 cells and matching others. A quoted value is now one
-  label; bare words are still separated by commas.
-- **Queries compare numbers and booleans by value**
-  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). Equality compared
-  each value's text, so `total_counts != 0` kept the zeros of a float32 column,
-  `is_doublet == true` matched nothing, and float32 values of 0.1 missed
-  `pct_mt <= 0.1`. Values now compare at the column's dtype, as pandas compares
-  them. A missing number equals no value, and `nan` selects it. A value of the
-  wrong type is refused.
-- **Queries need no spaces around operators**
-  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). `n_counts>1000`
-  failed with "Unexpected end of query."; it now parses. A lone `=` or `!` says
-  which operators there are.
-- **obsm and varm arrays of any rank are subset**
-  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). An obsm or varm
-  array that was not 2-D was copied whole, so anndata could not read the
-  output, and with `--inplace` the source became unreadable. They are now
-  subset on their first axis. An element subset cannot narrow, such as an
-  awkward array, is refused before anything is written.
-- **obsm and varm dataframes drop unused categories, as anndata does**
-  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). `subset` and
-  `split` now narrow their categorical columns as they narrow obs and var. A
-  categorical column stored without encoding attributes is now narrowed with
-  the rest of its frame instead of being copied whole.
-- **split keeps missing labels apart from empty ones**
-  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). Rows with no value
-  and rows labelled `""` went into one `NA` store. Missing values, NaN
-  included, now get their own `NA` store, and the manifest lists their value as
-  empty.
-- **Output names never share a file**
-  ([#94](https://github.com/cellgeni/adata-cli/issues/94)). Names for `split`,
-  `convert --split-feature-types` and `--all-samples` could collide: labels
-  `A+`, `A` and `A_1` gave `A`, `A_1` and `A_1`, and labels differing only in
-  case shared a file on macOS and Windows. The conversion then failed with a
-  false "another adata run is writing" message. Each name is now distinct,
-  case-insensitively.
-- **`concat` reads CSC inputs once, not once per column**
-  ([#93](https://github.com/cellgeni/adata-cli/issues/93)).
-  Each column of each input was a separate read that decompressed a whole
-  chunk: 37 times the inputs' size was read on h5ad and 572 times on Zarr,
-  so atlas-sized CSC inputs never finished. Inputs are now read in blocks
-  and the columns put together in a scratch file beside the output, which
-  the free-space check counts.
-- **`concat` takes any number of inputs**
-  ([#93](https://github.com/cellgeni/adata-cli/issues/93)).
-  Every input was held open, so concat failed with "Too many open files" at
-  about 253 h5ad inputs on macOS (1,020 on Linux), and memory grew with the
-  number of inputs. Inputs are now opened as they are needed, at most 64 at
-  once.
-- **Dense matrices keep their compression in `concat`**
-  ([#93](https://github.com/cellgeni/adata-cli/issues/93)).
-  Dense X, layers and obsm arrays were written uncompressed and unchunked,
-  whatever the inputs were: 34 times larger for a matrix of zeros.
-- **`concat --merge` keeps varp**
-  ([#93](https://github.com/cellgeni/adata-cli/issues/93)).
-  varp was always dropped, with a reason that holds only for obsp. It now
-  follows `--merge` as varm does, sparse entries compared by value as
-  anndata compares them.
-- **`--fill-value` no longer makes integer matrices float64 for nothing**
-  ([#93](https://github.com/cellgeni/adata-cli/issues/93)).
-  An integer X became float64 even on an inner join, where nothing is
-  filled. It now widens only when an outer join fills cells with a value
-  the dtype cannot hold.
-- **Less memory per row in `concat` and `recast --layout csr`**
-  ([#93](https://github.com/cellgeni/adata-cli/issues/93)).
-  Row pointers and per-row counts were Python lists, about 36 bytes a row
-  against 8: 400 MB more at 10M cells.
-- **A probe-level (Flex) matrix exports as Cell Ranger writes one**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). The export used to
-  write gene ids (suffixed ones after `--make-unique`) as `features/id` and
-  drop the probe ids. Now:
-  - boolean fields such as `filtered_probes` stay boolean, where they were
-    written as `'True'`/`'False'` strings that read back as always true;
-  - untagged fields, Cell Ranger's tag keys and `filtered_barcodes` are written
-    back, from scanpy-made stores too.
-- **Naming one column on 10x export keeps var names that are ids**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)).
-  `--gene-names-column` no longer gives a false "no gene ids" refusal on a
-  store named by id, and `--gene-ids-column` no longer writes ids as names.
-- **float16 counts are written to and read from 10x HDF5 as float32**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). scipy has no
-  float16 sparse matrix, so anndata could not read such an import.
-- **Text outside ASCII is written to 10x HDF5 as Cell Ranger writes it, as XML
-  character references, with a warning**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). UTF-8 bytes in
-  ASCII-typed strings made `scanpy.read_10x_h5` fail.
-- **A malformed 10x matrix is refused wherever it is malformed**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). Every feature
-  array, `filtered_barcodes`, the start, end and order of `indptr`, and each
-  entry's feature index are now checked. Only the ids, names, barcodes and the
-  length of `indptr` were before.
-- **`--genome` with `--feature-type` is refused when that genome has no feature
-  of the type** ([#99](https://github.com/cellgeni/adata-cli/issues/99)). It
-  used to write an output with no features.
-- **CellBender: a `--min-cell-probability` that keeps no droplet is refused**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). It crashed an h5ad
-  output part-way and wrote a Zarr store of no cells.
-- **CellBender: `--from cellbender` refuses a file without latents, and a
-  `--raw` that is not a 10x matrix is refused clearly**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). A plain 10x file
-  used to give a fake "CellBender 0.2" result, and a non-HDF5 `--raw` gave
-  h5py's "file signature not found".
-- **CellBender 0.2: global arrays stay in `uns["cellbender"]` whatever their
-  length** ([#99](https://github.com/cellgeni/adata-cli/issues/99)). The loss
-  per epoch went into var whenever it happened to be as long as the features.
-- **CellBender: `layers["cellranger"]` is laid out as `X`**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). It has the same
-  index dtypes, chunks and compression, where it used to get int32 indices and
-  the defaults.
-- **MTX: matrix folders that are not Cell Ranger 2 genomes are no longer taken
-  for genomes** ([#99](https://github.com/cellgeni/adata-cli/issues/99)). A
-  run's `filtered/` and `raw/` (STARsolo's `Gene/`, Cell Ranger's `outs/`) and
-  Cell Ranger multi's `sample_filtered_feature_bc_matrix/` are refused, and the
-  message names the folder to give.
-- **MTX export refuses names pandas, R or scanpy would misread**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). The checks run
-  before the folder exists. Refused are:
-  - a field starting with a double quote;
-  - an empty id, type or barcode;
-  - a barcode containing a comma.
-- **Parse: gzipped `all_genes.csv` and `cell_metadata.csv` are read**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). A gzipped matrix
-  already was.
-- **Docs no longer claim more than holds**
-  ([#99](https://github.com/cellgeni/adata-cli/issues/99)). The 10x imports
-  match scanpy's columns with `--var-names gene_symbols`, and the differences
-  are listed. The Parse page no longer claims split-pipe's older `all-well`
-  layout.
-- **Loom export keeps anndata 0.7 categoricals' labels**
-  ([#100](https://github.com/cellgeni/adata-cli/issues/100)).
-  A categorical stored as anndata 0.7 wrote it (integer codes pointing at
-  `__categories`) was written to the loom as its codes; it is now written
-  as its labels, as a current categorical is, and left out of a SCope
-  table, which holds numbers only.
-- **`--scope` exports from Zarr stores**
-  ([#100](https://github.com/cellgeni/adata-cli/issues/100)).
-  A SCope loom export from any Zarr store, v2 or v3, failed before writing
-  with `object of type 'Array' has no len()`; it now writes the same loom
-  as from an h5ad.
-- **MuData export reads wide dense matrices in bounded blocks**
-  ([#100](https://github.com/cellgeni/adata-cli/issues/100)).
-  Dense X, layers and raw were read 16,384 rows at a time however wide,
-  so a wide matrix was held whole or nearly; each block now holds at most
-  64 MiB.
-- **Loom import never drops the main matrix**
-  ([#100](https://github.com/cellgeni/adata-cli/issues/100)).
-  When X was a layer (`spliced`) and the loom also had a layer named
-  `matrix`, the main matrix was not written. Such a loom was written from
-  an AnnData, whose X the main matrix holds, so X is now that matrix and
-  every layer keeps its name; a loom round trip gives back the same
-  matrices. With `--layer spliced` the main matrix is `layers["matrix_1"]`.
-- **A float16 loom imports as anndata can read it**
-  ([#100](https://github.com/cellgeni/adata-cli/issues/100)).
-  A float16 loom matrix, or one exported from a float16 X, became a
-  float16 sparse matrix, which anndata cannot read; matrices that go
-  sparse are now float32, with a warning, and `--dense` keeps float16.
-- **Loom export from a store without X**
-  ([#100](https://github.com/cellgeni/adata-cli/issues/100)).
-  `--layer` on a store without X failed half way with an HDF5 error; the
-  layer is now written and X left out. Without `--layer` such a store is
-  refused before anything is written, naming the layers there are. A layer
-  named `X` is written from itself, not from X, which goes beside it as
-  `X_1`.
-- **Loom export warns about every name it leaves out**
-  ([#100](https://github.com/cellgeni/adata-cli/issues/100)).
-  An obs column named `CellID`, or var columns named `Gene` or `Accession`
-  beside the columns those come from, were dropped without a word; they
-  are left out with a warning, as the docs say. An obs column and an obsm
-  entry both named `ClusterID` no longer fail mid-write: the column is
-  kept and the entry left out with a warning.
-- **Loom metadata reading is bounded in size**
-  ([#100](https://github.com/cellgeni/adata-cli/issues/100)). A SCope loom's
-  compressed `MetaData` is decompressed only up to a limit, and a larger one is
-  refused as malformed, so a crafted loom cannot exhaust memory.
-- **The loom page matches the code**
-  ([#100](https://github.com/cellgeni/adata-cli/issues/100)).
-  The flag table gives every default, and the page counts four differences
-  from `anndata.read_loom`, as the code does.
-- **The `py3.13` CI leg runs Python 3.13**
-  ([#102](https://github.com/cellgeni/adata-cli/issues/102)). uv took its
-  interpreter from `.python-version` before the one on `PATH`, so the leg ran
-  the suite on 3.12. Each leg now sets `UV_PYTHON` and checks what it got.
-- **The image is pushed only when the release passed**
-  ([#102](https://github.com/cellgeni/adata-cli/issues/102)). It was built and
-  pushed on any tag, moving `:latest` even when tests failed or the tag named
-  the wrong version. It is now built and smoke-tested with the tests, before
-  PyPI, and pushed after PyPI has the release. `:latest` moves only to the
-  newest final version.
-- **A TestPyPI dispatch no longer publishes to PyPI**
-  ([#102](https://github.com/cellgeni/adata-cli/issues/102)). Run from a tag,
-  it published to both. A PyPI dispatch now has to be run from a tag, and each
-  Publish job asks only for the permissions it uses.
-- **The benchmark's "vs previous" is the release before**
-  ([#102](https://github.com/cellgeni/adata-cli/issues/102)). It compared with
-  an arbitrary earlier run (0.17.0 with 0.8.0); it now takes the previous
-  version at the same tier, and the page names it.
-- **Least privilege in the release workflows**
-  ([#102](https://github.com/cellgeni/adata-cli/issues/102)). The benchmark no
-  longer runs unpinned packages with a token that can push to main. Actions and
-  uv are pinned, and tags reach scripts through `env:`.
+- **What anndata and scanpy write survives every copy**
+  ([#95](https://github.com/cellgeni/adata-cli/issues/95)):
+  - An h5ad whose datasets keep their data in other files is refused, so a
+    crafted file cannot pull local files into an output.
+  - scanpy's `rank_genes_groups` crosses between h5ad and Zarr, survives
+    `convert --compression` and `concat --uns-merge same`, and exports as
+    JSON.
+  - anndata 0.7 files copy whole: nested dataframes stay readable and
+    ordered categoricals stay ordered.
+  - Variable-length numbers and object references are refused by name on
+    the way to Zarr, and copied between h5ad files.
+  - An empty attribute or a 2-D bytes array converts to Zarr, and an empty
+    dataspace is no longer tagged `null`.
+  - Zarr v2 keeps its compression, where an uncompressed array came out
+    Blosc-compressed.
+  - `recast` to bool works on an h5ad's float matrices.
+  - `export dataframe` writes a float32 0.1 as `0.1`, as pandas does.
+  - pycisTopic tables with missing text open in anndata 0.8 to 0.10.
+- **`subset` and `split` keep exactly the rows named, and subset every
+  element** ([#94](https://github.com/cellgeni/adata-cli/issues/94)):
+  - A names list keeps every row with a listed name, as anndata's `isin`
+    does, and says how many matched several rows. After `concat`, it kept
+    only the first sample's cells.
+  - Quoted labels with commas, such as `"CD4-positive, alpha-beta T cell"`,
+    work in `in` lists.
+  - Queries compare numbers and booleans at the column's dtype:
+    `is_doublet == true` matched nothing. `nan` selects missing numbers; a
+    value of the wrong type is refused.
+  - Queries need no spaces around operators (`n_counts>1000`).
+  - obsm and varm arrays of any rank are subset; one that cannot be, such as
+    an awkward array, is refused.
+  - obsm and varm dataframes drop unused categories, as anndata does.
+  - `split` puts missing labels in their own `NA` store, apart from empty
+    ones.
+  - Output names of `split`, `convert --split-feature-types` and
+    `--all-samples` never share a file, even case-insensitively.
+- **`concat` handles atlas-sized inputs, and many of them**
+  ([#93](https://github.com/cellgeni/adata-cli/issues/93)):
+  - CSC inputs are read once, in blocks, not once per column, which read 572
+    times the inputs on Zarr.
+  - It takes any number of inputs, at most 64 open at once; it failed at
+    about 253 on macOS.
+  - Dense X, layers and obsm keep their compression, where they were written
+    uncompressed.
+  - `--merge` keeps varp, as it keeps varm.
+  - `--fill-value` widens an integer matrix only when an outer join fills
+    cells with a value its dtype cannot hold.
+  - `concat` and `recast --layout csr` take 8 bytes a row for row pointers,
+    not about 36.
+- **10x, CellBender, MTX and Parse conversions round-trip or refuse
+  clearly** ([#99](https://github.com/cellgeni/adata-cli/issues/99)):
+  - A Flex matrix exports as Cell Ranger writes one: probe ids kept, boolean
+    fields boolean, `filtered_barcodes` and untagged fields written back.
+  - On 10x export, `--gene-names-column` and `--gene-ids-column` no longer
+    refuse, or mix up, a store named by id.
+  - float16 counts go to and from 10x HDF5 as float32.
+  - Text outside ASCII is written to 10x HDF5 as XML character references,
+    with a warning, as Cell Ranger writes it.
+  - A malformed 10x matrix is refused wherever it is malformed, `indptr` and
+    each entry's feature index included.
+  - `--genome` with `--feature-type` is refused when that genome has no
+    feature of the type.
+  - CellBender: a `--min-cell-probability` that keeps no droplet, `--from
+    cellbender` on a file without latents, and a `--raw` that is not 10x
+    are refused clearly.
+  - CellBender 0.2's global arrays stay in `uns["cellbender"]`, and
+    `layers["cellranger"]` is laid out as X.
+  - Run folders such as `filtered/`, `raw/` and Cell Ranger multi's
+    `sample_filtered_feature_bc_matrix/` are no longer taken for MTX genomes.
+  - MTX export refuses a field starting with a double quote, an empty id,
+    type or barcode, and a barcode with a comma.
+  - Parse's gzipped `all_genes.csv` and `cell_metadata.csv` are read.
+  - The 10x and Parse pages no longer claim more than holds.
+- **Loom, SCope and MuData conversions keep what they are given**
+  ([#100](https://github.com/cellgeni/adata-cli/issues/100)):
+  - Loom export writes anndata 0.7 categoricals as their labels, not their
+    codes.
+  - `--scope` exports from Zarr stores, where it failed.
+  - MuData export reads wide dense matrices at most 64 MiB a block.
+  - Loom import keeps the main matrix as X when a layer is named `matrix`;
+    with `--layer spliced` it is `layers["matrix_1"]`.
+  - A float16 loom imports as a float32 sparse matrix, with a warning;
+    `--dense` keeps float16.
+  - Loom export from a store without X writes the `--layer` given, or is
+    refused naming the layers there are.
+  - Loom export warns about every name it leaves out (`CellID`, `Gene`,
+    `Accession`, `ClusterID`).
+  - A SCope loom's `MetaData` is decompressed only up to a limit, and the
+    loom page gives every default.
+- **Releases publish only what passed**
+  ([#102](https://github.com/cellgeni/adata-cli/issues/102)):
+  - The image is built and smoke-tested with the tests, pushed after PyPI
+    has the release, and `:latest` moves only to the newest final version.
+  - A TestPyPI dispatch no longer publishes to PyPI.
+  - The benchmark's "vs previous" is the release before.
+  - The `py3.13` CI leg runs Python 3.13, and the release workflows hold no
+    more privilege than they need.
 
 ## 0.17.4
 
 The first wave of fixes from the October 2026 audit
-([#87](https://github.com/cellgeni/adata-cli/issues/87)), on data safety. No
-command can now lose your data and still exit 0: every writer stages its
-output and checks it first, and a write that fails as the store is closed
-fails the command. Text, MTX and dense imports refuse what they cannot read
-rather than shift values; `concat` refuses repeated var names and keeps
-missing values and column dtypes, as anndata does; `import` and `export` type
-values as pandas does. Pillow moves to 13.0.0 for its decoder advisories.
+([#87](https://github.com/cellgeni/adata-cli/issues/87)), on data safety: no
+command can now lose your data and still exit 0. Every writer stages its
+output, imports refuse what they cannot read rather than shift values, and
+`concat` keeps missing values and column dtypes, as anndata does.
+
+**Needs attention:**
+
+- `import --inplace` now copies the store first, and needs the time and the
+  room for that copy.
+- Pillow 13.0.0 or later is required. The `pickle` extra needs pandas 2.2.3
+  and scipy 1.15, and the `spatial` extra pyarrow 18.
 
 ### Changed
 
 - **Dependencies are declared, capped and tested at their floors**
-  ([#98](https://github.com/cellgeni/adata-cli/issues/98)).
-  numcodecs, which the Zarr v2 compressors import, is declared. h5py,
-  numpy and zarr are capped below their next major, and typer below 1.0.
-  A CI job installs each direct dependency at its floor, on Python 3.12
-  and 3.13, and runs the suite on them. Floors that could not install or
-  work were raised: the `pickle` extra now needs pandas 2.2.3 and scipy
-  1.15, and the `spatial` extra pyarrow 18.
+  ([#98](https://github.com/cellgeni/adata-cli/issues/98)). numcodecs is
+  declared, h5py, numpy and zarr are capped below their next major, and
+  typer below 1.0. Floors that could not install or work were raised.
 
 ### Fixed
 
-- **A failed final write no longer replaces your data with an unreadable
-  store** ([#89](https://github.com/cellgeni/adata-cli/issues/89)). When the
-  last flush to disk failed as a store was closed (a full disk or quota), the
-  error was swallowed, the unreadable store was moved into place with exit code
-  0, and `--inplace` deleted the source. A Zarr v2 store whose index failed to
-  rewrite hid what had just been imported. Both now fail the command and leave
-  the source and any existing output as they were.
-- **`export`, `import` and `create` write as safely as the other commands**
-  ([#89](https://github.com/cellgeni/adata-cli/issues/89)). `export … -o`
-  naming the input store truncated it; a failed export or import left a partial
-  file or store in place of an existing one, or destroyed elements of the
-  source with `--inplace`; `create --force` deleted the old store before
-  writing. All three now write beside the destination and move the result in
-  only once complete. `import --inplace` therefore copies the store first, and
-  needs the time and the room for that copy.
-- **An output that is not a store is never replaced**
-  ([#89](https://github.com/cellgeni/adata-cli/issues/89)). `subset data.h5ad
-  -o results/` deleted the folder and everything in it; so did recast, `create
-  --force` and `convert --overwrite`. A folder that is not a Zarr store, or a
-  file that is not HDF5, is now refused, and so is an output that is the input
-  under a case-only alias or a hard link.
-- **An empty selection is refused**
-  ([#89](https://github.com/cellgeni/adata-cli/issues/89)). A name list that
-  matched nothing (barcodes without their `-1`, say) wrote an empty store, and
-  with `--inplace` replaced the source with it.
-- **`--chunk` must be at least 1**
-  ([#89](https://github.com/cellgeni/adata-cli/issues/89)). A zero or negative
-  value wrote an all-zero dense matrix with exit code 0; it is now a usage
-  error on every command.
-- **`--inplace` with `-o` is refused**
-  ([#89](https://github.com/cellgeni/adata-cli/issues/89)). `-o` was silently
-  ignored and the source rewritten.
-- **`--inplace` keeps symlinks and permissions**
-  ([#89](https://github.com/cellgeni/adata-cli/issues/89)). A symlinked store
-  had its link replaced by a private copy, leaving the real store unchanged,
-  and a `0640` store came back world-readable.
-- **Two runs writing one output can no longer mix their data**
-  ([#89](https://github.com/cellgeni/adata-cli/issues/89)). Each run now claims
-  its output with a lock file (`out.h5ad.adata-lock`); a second run is refused
-  while the first writes.
-- **A scheduler's SIGTERM cleans up**
-  ([#89](https://github.com/cellgeni/adata-cli/issues/89)). A time limit,
-  `scancel` or `bkill` left a partial `*.adata-tmp.*` that blocked the next
-  run; the run now removes it and exits with code 143. When leftovers do remain
-  (after SIGKILL), the refusal names all of them at once.
-- **Free space is checked before writing**
-  ([#89](https://github.com/cellgeni/adata-cli/issues/89)). A disk that fills
-  during an HDF5 write can stop the process inside the HDF5 library, past any
-  cleanup. Commands that write a store now refuse to start when the output's
-  filesystem has less free space than the estimated output; `--no-space-check`
-  skips the check. A replaced output is also synced to disk before the old one
-  is deleted.
-- **`concat` refuses inputs whose var names repeat**
-  ([#92](https://github.com/cellgeni/adata-cli/issues/92)). Two columns with
-  one name were merged into one target column: CSR summed them into the second,
-  dense kept the last, an outer join lost a variable, and the command exited 0.
-  The error names the repeated names; make them unique first, as anndata.concat
-  also requires.
-- **`concat` reads anndata 0.7 categoricals by label**
-  ([#92](https://github.com/cellgeni/adata-cli/issues/92)). They were
-  concatenated as their integer codes, so code 0 could mean a different label
-  in each input.
-- **A text column with missing values opens in anndata 0.8, 0.9 and 0.10**
-  ([#92](https://github.com/cellgeni/adata-cli/issues/92)). An outer join wrote
-  a text column that an input lacked as a nullable-string-array, which those
-  releases cannot read at all. It is now a categorical with the missing rows
-  coded -1, as anndata writes it, unless an input already used a
-  nullable-string-array.
-- **`concat` keeps missing values, and the dtypes of mixed columns**
-  ([#92](https://github.com/cellgeni/adata-cli/issues/92)). Missing values in a
-  column that is categorical or nullable in one input and plain text in another
-  became empty strings. A column plain in one input and nullable in another
-  (int64 and Int64, bool and boolean) was dropped; it is now nullable. A
-  nullable integer with a nullable boolean is a nullable integer, not text. A
-  boolean column an input lacks is nullable-boolean, not float. Integer
-  categories stay integers.
-- **`concat` stacks sparse obsm entries**
-  ([#92](https://github.com/cellgeni/adata-cli/issues/92)). They were dropped.
-  An entry stored differently across inputs is refused before writing, as X is.
-- **`--uns-merge` merges nested mappings as anndata does**
-  ([#92](https://github.com/cellgeni/adata-cli/issues/92)). `first` and `only`
-  now decide key by key inside nested mappings, `same` and `unique` no longer
-  leave empty mappings behind, and text matches across an h5ad and a Zarr input
-  under `--merge`/`--uns-merge same` and `unique`.
-- **CSR output stays sorted, and inputs without variables concatenate**
-  ([#92](https://github.com/cellgeni/adata-cli/issues/92)). An input whose var
-  order differed from the output's left column indices unsorted within rows.
-  Inputs with no variables were refused with "Use --join outer" even under
-  `--join outer`.
-- **Text import refuses an empty field instead of shifting the values after
-  it**
-  ([#90](https://github.com/cellgeni/adata-cli/issues/90)). pandas writes NaN
-  as an
-  empty field, and GEO tables often end every line with a tab. Such a file was
-  read with every later value of its block one column to the left, and the
-  block's last values taken from uninitialised memory, and the command exited
-  0.
-  It is now refused with the field's line and column, as anndata refuses it.
-- **Text import keeps a fraction that ends a block**
-  ([#90](https://github.com/cellgeni/adata-cli/issues/90)). When a block's only
-  non-integer was its last value, the block was read as integers, so 4.5
-  became 4.
-- **Text import drops a UTF-8 byte order mark**
-  ([#90](https://github.com/cellgeni/adata-cli/issues/90)). It stayed in the
-  first name, and before a number it made the first column read as row names.
-- **MTX import checks each line's field count**
-  ([#90](https://github.com/cellgeni/adata-cli/issues/90)). A line a field
-  short
-  and a later one a field long were paired up silently, putting values at the
-  wrong coordinates. The first wrong line is now refused by number, counted
-  past any blank lines in the header. Blank lines among the entries are
-  skipped, as scipy skips them; before, one was refused unless a block
-  happened to end on it.
-- **HDF5 and loom import keep memory bounded whatever the chunking**
-  ([#90](https://github.com/cellgeni/adata-cli/issues/90)). A dataset chunked
-  one
-  gene to a chunk, or with every cell in one chunk, was read whole in one slab.
-  It is now read a few chunks at a time and its entries sorted into cells on
-  disk. Chunks a little wider than a slab are cut into slabs. The on-disk
-  buckets that sort entries (also used by shuffled MTX files and
-  `--transpose` text) no longer hold a chunk cache each, which made their
-  memory grow with the number of buckets.
-- **`import dataframe` typed columns unlike pandas, and held the whole CSV**
-  ([#91](https://github.com/cellgeni/adata-cli/issues/91)). A number column
-  with a gap was stored as strings, True/False as a categorical of strings, and
-  a row with too few fields was taken with NaN in its missing cells. The CSV is
-  now read in two streaming passes and typed as `pandas.read_csv` types it, so
-  a gap makes a number column float64. A short row, a repeated or missing
-  column name, and a `--categorical` name the file does not have are refused
-  before the store is touched.
-- **CSV labels such as `1_1` were read as numbers**
-  ([#91](https://github.com/cellgeni/adata-cli/issues/91)). `1_1`, `1_10` and
-  `11_0` became 11, 110 and 110, in `import dataframe` and in the obs `convert`
-  writes from Parse, Visium and Xenium tables. A value is now a number only
-  when pandas reads it as one. Whole numbers past int64 are uint64 instead of
-  rounded floats, and a column of True/False followed by integers is text
-  instead of crashing the import.
-- **`import array`, `sparse` and `dict` could replace `obs`, `obsm` or `layers`
-  with an array** ([#91](https://github.com/cellgeni/adata-cli/issues/91)). The
-  command exited 0 and anndata could then not read the store; with `--inplace`,
-  that store was the source. An element of the wrong kind for its path is now
-  refused before anything is written. Name an entry inside the group, such as
-  `obsm/X_pca`.
-- **A JSON `null` made a store unreadable to anndata 0.8 to 0.11**
-  ([#91](https://github.com/cellgeni/adata-cli/issues/91)). `import dict`, and
-  `convert` of a Space Ranger scale factors file that holds one, wrote
-  `encoding-type: null`. A key holding null is now left out with a warning, as
-  those releases leave out `None`.
-- **`import dict` turned mixed arrays into strings value by value**
-  ([#91](https://github.com/cellgeni/adata-cli/issues/91)). `[1, null]` became
-  `['1', 'None']`, and an integer past 64 bits made the store unreadable. An
-  array whose values share a type is now typed, with NaN for a null among
-  numbers; any other array is kept as its JSON text. Integers past 64 bits, and
-  keys that are empty, hold `/` or are named like Zarr's metadata files, are
-  refused.
-- **`import array` held the whole `.npy` in memory**
-  ([#91](https://github.com/cellgeni/adata-cli/issues/91)). The file is now
-  mapped and copied a block of rows at a time.
-- **`export array` dropped missing values, could not export text, and held its
-  output in memory** ([#91](https://github.com/cellgeni/adata-cli/issues/91)).
-  A nullable integer or boolean array with gaps is now float64 with NaN in
-  them, and text is written as fixed-width unicode. The output streams to a
-  file or to stdout, instead of going through a memory map or a copy of the
-  whole array.
-- **An export piped into `head` reported an error**
-  ([#91](https://github.com/cellgeni/adata-cli/issues/91)). `adata export ... |
-  head` now ends quietly with exit code 0. `export dataframe` also checks
-  `--columns` before creating its output and ends lines in `\n`, not `\r\n`.
-  `--head 0` there and in `export sparse` writes only the header.
-- **`export dict` wrote `NaN` and `Infinity`, which are not JSON**
-  ([#91](https://github.com/cellgeni/adata-cli/issues/91)). They are now
-  written as `null`, with a note that says how many.
-- **Pillow 13.0.0, for the image decoder advisories**
-  ([#98](https://github.com/cellgeni/adata-cli/issues/98)).
-  `adata import image` and the Visium and Xenium tissue images open
-  user-supplied files with Pillow. 12.1.0, which the lock and the container
-  image pinned, has published heap-overflow and out-of-bounds-write
-  advisories in its decoders. The floor is now `pillow>=13.0.0`, and the
-  lock also takes pygments 2.20.0 and pytest 9.0.3 (dev) for theirs.
+- **No command loses your data and still exits 0**
+  ([#89](https://github.com/cellgeni/adata-cli/issues/89)):
+  - A write that fails as the store is closed (a full disk or quota) fails
+    the command, leaving the source and any existing output as they were.
+  - `export`, `import` and `create` stage their outputs as other commands
+    do. `export -o` naming the input truncated it.
+  - An output that is not a store is refused: `subset data.h5ad -o results/`
+    deleted the folder. So is the input under a case-only alias or hard link.
+  - An empty selection is refused, where it wrote an empty store, and with
+    `--inplace` replaced the source.
+  - `--chunk` must be at least 1; zero wrote an all-zero matrix with exit 0.
+  - `--inplace` with `-o` is refused, and `--inplace` keeps symlinks and
+    permissions.
+  - A lock file (`out.h5ad.adata-lock`) keeps two runs from writing one
+    output.
+  - A scheduler's SIGTERM removes the partial output and exits 143; after a
+    SIGKILL, the next run names every leftover at once.
+  - Free space is checked before a store is written; `--no-space-check`
+    skips the check.
+- **`concat` matches anndata**
+  ([#92](https://github.com/cellgeni/adata-cli/issues/92)):
+  - Inputs whose var names repeat are refused, where their columns were
+    merged into one with exit 0.
+  - anndata 0.7 categoricals are read by label, not by code.
+  - Missing values survive, a column plain in one input and nullable in
+    another becomes nullable rather than dropped, and integer categories stay
+    integers.
+  - A text column an input lacks is a categorical, as anndata writes it, so
+    anndata 0.8 to 0.10 open it.
+  - Sparse obsm entries are stacked, where they were dropped.
+  - `--uns-merge` merges nested mappings key by key, as anndata does, and
+    text matches across h5ad and Zarr inputs under `same` and `unique`.
+  - CSR output stays sorted, and inputs without variables concatenate under
+    `--join outer`.
+- **Text, MTX and HDF5 imports refuse what they cannot read**
+  ([#90](https://github.com/cellgeni/adata-cli/issues/90)):
+  - An empty field in a text matrix is refused with its line and column,
+    where the values after it shifted left, with exit 0.
+  - A fraction that ends a block stays a fraction (4.5 became 4), and a UTF-8
+    byte order mark is dropped.
+  - MTX import refuses the first line with the wrong field count, by number,
+    and skips blank lines among the entries as scipy does.
+  - HDF5 and loom imports keep memory bounded whatever the source's chunking.
+- **`import` and `export` type values as pandas does**
+  ([#91](https://github.com/cellgeni/adata-cli/issues/91)):
+  - `import dataframe` streams the CSV and types it as `pandas.read_csv`
+    does. Short rows, repeated or missing column names and a `--categorical`
+    the file lacks are refused.
+  - Whole numbers past int64 are uint64, not rounded floats, and True/False
+    followed by integers is text rather than a crash.
+  - Labels such as `1_1` stay text, in `import dataframe` and in the obs of
+    Parse, Visium and Xenium, where they became 11.
+  - `import array`, `sparse` and `dict` refuse an element of the wrong kind
+    for its path; name an entry such as `obsm/X_pca`.
+  - A JSON `null` is left out with a warning, where it made a store anndata
+    0.8 to 0.11 could not read.
+  - `import dict` types an array whose values share a type and keeps others
+    as JSON text. Integers past 64 bits and unsafe keys are refused.
+  - `import array` copies a `.npy` a block at a time, and `export array`
+    keeps missing values as NaN, exports text and streams.
+  - `export … | head` ends quietly with exit 0, and `export dataframe` checks
+    `--columns` first and ends lines in `\n`.
+  - `--head 0` writes only the header, and `export dict` writes `NaN` and
+    `Infinity` as `null`.
+- **Pillow 13.0.0 or later is required**
+  ([#98](https://github.com/cellgeni/adata-cli/issues/98)). 12.1.0, which
+  the lock and the image pinned, has heap-overflow and out-of-bounds-write
+  advisories in the decoders that `import image` and tissue images use.
 
 ## 0.17.3
 
 Standard Visium spots and Visium HD's 8 and 16 µm bins now bring in Space
 Ranger's own clusters, UMAP and PCA, as the segmented cells and Xenium
-already did, from today's `analysis/` layout and Space Ranger 1's. `adata
-convert` now works on a fresh install, which it did not from 0.7.0 to 0.17.2.
+already did. `adata convert` now works on a fresh install, which it did not
+from 0.7.0 to 0.17.2.
 
 ### Added
 
-- **Space Ranger's analysis for spots and bins** ([#85](https://github.com/cellgeni/adata-cli/pull/85)).
-  `adata convert outs -o section.h5ad` reads `analysis/` beside the matrix
-  when it is there:
-  - `obs["graphclust"]`, a categorical;
-  - `obsm["X_umap"]` and `obsm["X_pca"]`.
-
-  Space Ranger 1's folder names (`graphclust/`, `2_components/`,
-  `10_components/`) are read too. The 2 µm bins have no `analysis/`.
-  - Space Ranger leaves bins with no counts out of its analysis (half the
-    8 µm bins of 10x's tiny sample) and analyses only the filtered spots
-    and bins, so with `--unfiltered` the rest have none. Those rows are
-    left empty, with one warning for tables that lack the same rows.
+- **Space Ranger's analysis for spots and bins**
+  ([#85](https://github.com/cellgeni/adata-cli/pull/85)). `adata convert
+  outs -o section.h5ad` reads `analysis/` beside the matrix, in today's
+  layout or Space Ranger 1's, into `obs["graphclust"]`, `obsm["X_umap"]`
+  and `obsm["X_pca"]`. The 2 µm bins have no `analysis/`.
+  - Rows Space Ranger did not analyse (bins with no counts, and the rest
+    with `--unfiltered`) are left empty, with a warning.
   - A table from another run, with a barcode twice, or with a projection
     that is not all numbers is refused before anything is written.
   - Checked in CI against squidpy and scanpy with pandas reading the
-    tables. On 10x's tiny HD sample and SR 1.1 Adult Mouse Brain, the
-    values equal pandas' exact parse; the 8 µm import peaks 13 MB higher
-    than in 0.17.2.
+    tables.
 
 ### Changed
 
-- **Analysis projections are scanned without keeping their values.** The
-  scan that types a table's columns kept each column's distinct values for
-  categories, up to 65,536 strings a column: some 60 MB for a PCA's ten
-  columns, which can never be categories. Xenium and the segmented cells
+- **Analysis projections are scanned without keeping their values**, which
+  took some 60 MB for a PCA's ten columns. Xenium and the segmented cells
   gain this too.
-- **CellBender's embeddings go through the shared row scatter**
-  (`core/scatter.py`) rather than a copy of it; the output is unchanged.
 
 ### Fixed
 
-- **`adata convert` works on a fresh install** ([#88](https://github.com/cellgeni/adata-cli/issues/88)).
-  typer 0.26 and later carry their own copy of click and no longer install
-  it, so the click import that told typed flags from defaults crashed every
-  convert on a new install of any release from 0.7.0 to 0.17.2. Where click
-  was installed anyway, its enum never matched typer's, and every convert
-  was refused for mixing format and matrix flags nobody had typed. Flags are
-  now told apart by name, whichever click typer brings. The container image
-  installs from the lock, which has click, so it was not affected.
-  - A new CI job installs the package from a fresh resolution rather than
-    the lock, imports every module on the base dependencies alone, and runs
-    `convert` with and without click.
+- **`adata convert` works on a fresh install**
+  ([#88](https://github.com/cellgeni/adata-cli/issues/88)). typer 0.26 and
+  later no longer install click, so `convert` crashed on a fresh install of
+  any release from 0.7.0 to 0.17.2, and was refused where click was
+  installed anyway. The container image was not affected. A new CI job
+  installs from a fresh resolution and runs `convert` with and without
+  click.
 
 ## 0.17.2
 
 Space Ranger 4's segmented cells join Visium HD's bins: `convert --cells`
 reads the cell matrix with each cell's centroid, its area and its nucleus's,
-and Space Ranger's clusters, UMAP and PCA, reading the cells' GeoJSON
-outlines a feature at a time.
+and Space Ranger's clusters, UMAP and PCA.
 
 ### Added
 
-- **Visium HD segmented cells** ([#83](https://github.com/cellgeni/adata-cli/pull/83)).
-  `adata convert outs -o cells.h5ad --cells`, or the `segmented_outputs/`
-  folder given itself, reads `filtered_feature_cell_matrix.h5` (`raw_` with
-  `--unfiltered`) with:
+- **Visium HD segmented cells**
+  ([#83](https://github.com/cellgeni/adata-cli/pull/83)). `adata convert
+  outs -o cells.h5ad --cells`, or the `segmented_outputs/` folder itself,
+  reads `filtered_feature_cell_matrix.h5` (`raw_` with `--unfiltered`) with:
   - `obsm["spatial"]`: each outline's area-weighted centroid in
-    full-resolution pixels, as shapely computes it, so scanpy and squidpy
-    plot the cells over the images;
+    full-resolution pixels, as shapely computes it;
   - `obs["cell_area"]` and `obs["nucleus_area"]`, in µm², as Xenium names
     them;
   - `obs["graphclust"]`, `obsm["X_umap"]` and `obsm["X_pca"]` from the
     cells' `analysis/`;
   - the images, scale factors and metadata in `uns["spatial"]`.
 
-  Without `--cells` an HD output is still read as 8 µm bins, and the
-  summary says the cells are there. Checked in CI against 10x's scanpy and
-  geopandas recipe, and on 10x's SR 4.0.1 tiny sample against shapely.
-  - The GeoJSON, one line of a few hundred MB on a full slide, is read a
-    feature at a time; about 50 bytes a cell are kept, so that a cell with
-    no outline is refused before anything is written. At 50,000 cells the
+  Without `--cells` an HD output is still read as 8 µm bins. Checked in CI
+  against 10x's scanpy and geopandas recipe.
+  - The GeoJSON outlines are read a feature at a time: at 50,000 cells the
     import peaks at 190 MB, against 771 MB for the recipe.
+  - A cell with no outline is refused before anything is written.
 - **An `import-visium-cells` benchmark case**, against that recipe.
-
-### Changed
-
-- **Xenium's `analysis/` reading is shared** with the segmented cells,
-  which lay theirs out the same way; Xenium's output is unchanged.
 
 ## 0.17.1
 
@@ -1652,25 +905,20 @@ Parquet positions.
 ### Added
 
 - **Visium HD** ([#81](https://github.com/cellgeni/adata-cli/pull/81)).
-  `adata convert outs -o bins.h5ad` reads the 8 µm bins, as 10x recommends
-  for analysis; `--bin-size 2` or `16` picks another size, and a bin folder
-  given directly reads as it is. The layout is standard Visium's: obs
-  `in_tissue`, `array_row`, `array_col`; `obsm["spatial"]` in
-  full-resolution pixels; the bin folder's images and scale factors in
-  `uns["spatial"]`. Checked in CI against scanpy with pandas reading the
-  positions, and on 10x's SR 4.0.1 tiny sample at every bin size.
-  - The positions are read as a buffered stream, the barcodes and the
-    numbers in separate passes. On that sample the 2 µm bins (11.2 million
-    positions, 330,035 in the matrix) convert in 3.5 s with a 470 MB peak
-    without images, where pandas alone takes about 1 GB to read them.
+  `adata convert outs -o bins.h5ad` reads the 8 µm bins, as 10x recommends;
+  `--bin-size 2` or `16` picks another size, and a bin folder given directly
+  reads as it is. The layout is standard Visium's, checked in CI against
+  scanpy and on 10x's SR 4.0.1 tiny sample at every bin size.
+  - The 2 µm bins (11.2 million positions) convert in 3.5 s with a 470 MB
+    peak without images, where pandas alone takes about 1 GB to read them.
 - **The `spatial` extra**: `pip install 'pyadata-cli[spatial]'` adds
   pyarrow, which only Visium HD needs; the container image has it.
 
 ### Changed
 
 - **Images are copied into the store a strip of rows at a time**, rather
-  than as a second whole copy: Visium HD's hires image is 6,000 pixels, some
-  100 MB. The image itself is still decoded whole, as a PNG can only be.
+  than as a second whole copy, some 100 MB for Visium HD's hires image. The
+  image itself is still decoded whole, as a PNG can only be.
 - **Barcodes are matched as bytes**, a quarter of the memory of numpy's
   unicode, for Visium, Visium HD and Xenium alike.
 
@@ -1704,10 +952,8 @@ dependency; Visium HD, whose positions are Parquet only, comes later.
   UMAP and PCA in `obs["graphclust"]`, `obsm["X_umap"]` and `obsm["X_pca"]`,
   read from `analysis.tar.gz` as Xenium ships it. Checked against 10x's
   scanpy recipe in CI.
-  - The cell table is matched to the matrix while it is scanned and
-    written straight through, as Xenium writes both in one order; a table
-    in another order goes through scratch buckets (`core/scatter.py`), so
-    memory stays at a block either way.
+  - The cell table is matched to the matrix as it is read, in Xenium's
+    order or any other, so memory stays at a block either way.
 - **An `import-xenium` benchmark case**, against 10x's scanpy recipe.
 
 ### Fixed

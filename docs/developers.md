@@ -400,9 +400,26 @@ larger work ahead of a release (0.17.8's reached `main` through
 1. Branch `release/X.Y.Z`.
 2. Set the version in `pyproject.toml` and in the `pyadata-cli` entry of
    `uv.lock`.
-3. Add a `## X.Y.Z` section at the top of `docs/changelog.md`: a summary
-   paragraph, then whichever of `### Added`, `### Changed` and `### Fixed`
-   apply, each entry led by a bold line and an issue link.
+3. Add a `## X.Y.Z` section at the top of `docs/changelog.md`, written for
+   someone deciding whether to upgrade.
+   - Start with a summary of at most three sentences: what the release is
+     for and what a user will notice. It names no flags and lists no fixes;
+     those belong in the entries.
+   - If a change can break someone's command, script or output, follow the
+     summary with a `**Needs attention:**` list, one item for each such
+     change.
+   - Then add whichever of `### Added`, `### Changed` and `### Fixed` apply.
+   - Each entry is a bold lead and an issue link, then one or two sentences:
+     what the user saw before, and what happens now. Give a number only when
+     the number is the point (a speedup, a memory peak).
+   - Leave internals (module and class names, scratch layouts, HDF5 or Zarr
+     mechanics) to the issue or pull request.
+   - Many small fixes in one area become one entry: a lead naming the
+     outcome and every link, then one-line sub-bullets, grouped by what a
+     user touches (a command, a format), not by module.
+   - `test_release_pipeline.py` caps the words in each part: 70 for the
+     summary, 35 for a Needs attention item, 60 for an entry and 30 for a
+     sub-bullet.
 4. Merge, then tag the merge with no `v` prefix. The tag runs
    `publish.yml`, which checks that the tag is on `main` and agrees with
    `pyproject.toml` and `docs/changelog.md`, tests (`tests.yml`, including
