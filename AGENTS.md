@@ -346,7 +346,8 @@ These are easy to break without any test noticing straight away:
   arrays allocated and freed on several threads at once made `import
   sparse` 4 to 7 times slower on a busy farm node. A block's spans are
   gathered into one triple, since the bucket scatter writes once per
-  bucket a triple reaches. Formatters
+  bucket a triple reaches. Only a gzip export formats on the workers:
+  plain text gains little there and is formatted on the caller. Formatters
   preserve the containing block's float format when splitting tasks. A
   gzip text worker returns a complete member; only the caller writes it.
 
