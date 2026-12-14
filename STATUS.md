@@ -47,8 +47,12 @@ the audit releases' small fixes grouped by area.
   part's words in `test_release_pipeline.py` (from 0.17.0 on).
 - [x] Rewrite the 17 sections, keeping every issue and PR link. Two reviews
   compared old and new for lost or wrong facts.
-- [ ] Merge, then rebuild the 17 GitHub release pages from the new sections
-  with publish.yml's notes step, each benchmark block kept as it is.
+- [ ] Held until 0.18.1 is out (#203): its entry is 100 words, over the
+  60 the test allows, so merging first would fail the release branch.
+  Then merge `main` into this branch and shorten 0.18.1's entry here.
+- [ ] Merge, then rebuild the 18 GitHub release pages (0.17.0 to 0.18.1)
+  from the new sections with publish.yml's notes step, each benchmark block
+  kept as it is.
 
 ### December 2026 audit
 
