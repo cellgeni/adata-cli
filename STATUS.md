@@ -37,7 +37,7 @@ The conversion epic's sub-issues (#21–#30) are all done and ticked in #20.
 
 ## In progress
 
-### Readable release notes for 0.17.0 to 0.18.1 (`docs/changelog-0.17-tidy`, #202)
+### Readable release notes for 0.17.0 to 0.18.1 (#202, done)
 
 The changelog sections from 0.17.0 to 0.18.0 had grown to over 15,000 words
 and were hard to read; they are now under 7,000. Each is a short summary, a
@@ -51,9 +51,10 @@ the audit releases' small fixes grouped by area.
 - [x] Held until 0.18.1 was out (#203), whose entry was 100 words, over
   the 60 the test allows; then `main` merged in and 0.18.1's entry
   shortened here.
-- [ ] Merge, then rebuild the 18 GitHub release pages (0.17.0 to 0.18.1)
-  from the new sections with publish.yml's notes step, each benchmark block
-  kept as it is.
+- [x] Merged on 2026-12-14 (a34a5a9). The 18 GitHub release pages
+  (0.17.0 to 0.18.1) are rebuilt from the new sections with publish.yml's
+  notes step, and each page's benchmark block is unchanged. 0.18.1's
+  benchmark had not run yet, so its block is added below the new notes.
 
 ### Python 3.14 for the image, local work and the benchmarks (`chore/python-3.14`)
 
@@ -93,11 +94,12 @@ Researched on 2026-12-14:
 - [x] The integration jobs run on `.python-version`'s Python too: the
   pandas 2.2.3 and squidpy oracles, which have no 3.14 wheels (pandas
   2.2.3, centrosome), run on 3.13 rather than build from source.
-- [ ] Merge on green CI. The release that carries it says in its changelog
-  that the container runs Python 3.14, and that its benchmark's "vs
-  previous" spans the move from 3.12. The baselines move too: their
-  unpinned anndata and scanpy resolve to 0.14 and 1.13 on 3.14, which
-  need 3.13.
+- [x] Merged on green CI
+  ([#206](https://github.com/cellgeni/adata-cli/pull/206)).
+- [ ] The release that carries it says in its changelog that the container
+  runs Python 3.14, and that its benchmark's "vs previous" spans the move
+  from 3.12. The baselines move too: their unpinned anndata and scanpy
+  resolve to 0.14 and 1.13 on 3.14, which need 3.13.
 
 ### December 2026 audit
 
