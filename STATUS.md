@@ -94,11 +94,12 @@ Researched on 2026-12-14:
 - [x] The integration jobs run on `.python-version`'s Python too: the
   pandas 2.2.3 and squidpy oracles, which have no 3.14 wheels (pandas
   2.2.3, centrosome), run on 3.13 rather than build from source.
-- [ ] Merge on green CI. The release that carries it says in its changelog
-  that the container runs Python 3.14, and that its benchmark's "vs
-  previous" spans the move from 3.12. The baselines move too: their
-  unpinned anndata and scanpy resolve to 0.14 and 1.13 on 3.14, which
-  need 3.13.
+- [x] Merged on green CI
+  ([#206](https://github.com/cellgeni/adata-cli/pull/206)).
+- [ ] The release that carries it says in its changelog that the container
+  runs Python 3.14, and that its benchmark's "vs previous" spans the move
+  from 3.12. The baselines move too: their unpinned anndata and scanpy
+  resolve to 0.14 and 1.13 on 3.14, which need 3.13.
 
 ### December 2026 audit
 
