@@ -197,6 +197,22 @@ def test_every_uv_that_builds_the_package_uses_its_own_backend():
     assert Version(_image_uv()) in specifier, (_image_uv(), specifier)
 
 
+def test_the_image_runs_the_python_that_python_version_names():
+    """The image's `uv sync` takes its interpreter from .python-version, so
+    a base whose Python differed from the file's would have uv fetch a
+    second interpreter into the image at build time, one the base's digest
+    does not pin. Local work and the benchmarks run the file's Python too,
+    so it is one the unit suite runs on."""
+    (base,) = re.findall(r"^FROM\s+(\S+)", (ROOT / "Dockerfile").read_text(), re.M)
+    found = re.fullmatch(
+        r"ghcr\.io/astral-sh/uv:\d+\.\d+\.\d+-python(\d+\.\d+)-\S+@sha256:[0-9a-f]{64}", base
+    )
+    assert found, f"{base} names no Python: say here which Python the image runs"
+    pinned = (ROOT / ".python-version").read_text().strip()
+    assert found[1] == pinned, (base, pinned)
+    assert pinned in _ci_pythons(), (pinned, _ci_pythons())
+
+
 DEBIAN_PACKAGE = re.compile(r"[a-z0-9][a-z0-9.+-]*")
 #: Debian's version syntax: [epoch:]upstream[-revision], no wildcard.
 DEBIAN_VERSION = re.compile(r"(\d+:)?[0-9][A-Za-z0-9.+~:-]*")
