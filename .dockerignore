@@ -7,7 +7,7 @@
 #
 # pyproject.toml names README.md (`readme`) and LICENSE (`license-files`),
 # so the build fails without them. .python-version keeps the venv on the
-# Python the lock was made for.
+# base image's Python, which it names.
 *
 !pyproject.toml
 !uv.lock

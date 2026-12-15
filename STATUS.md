@@ -56,6 +56,50 @@ the audit releases' small fixes grouped by area.
   notes step, and each page's benchmark block is unchanged. 0.18.1's
   benchmark had not run yet, so its block is added below the new notes.
 
+### Python 3.14 for the image, local work and the benchmarks (`chore/python-3.14`)
+
+What runs moves from 3.12 to 3.14; what is supported stays 3.12 to 3.14.
+Researched on 2026-12-14:
+
+- 3.12 has had security fixes only since April 2025, and 3.13 since
+  October 2026. 3.14 is the oldest Python still getting bug fixes (to
+  October 2027), and the unit suite and cost guards run on it for every
+  pull request. The image's Python is fixed at its base's 3.14.2 until the
+  base moves to trixie (B9, below), since 0.9.30 is the last uv with a
+  bookworm image.
+- The floor stays at 3.12. Nothing in `src/` needs 3.13, and adata is
+  installed with pip into environments people already have. anndata 0.14
+  and scanpy 1.13 need 3.13 (SPEC 0 dropped 3.12 in October), so the next
+  lock upgrade gives the 3.12 legs anndata 0.13 as their oracle and the
+  others 0.14. Drop 3.12 at the first minor release where a floor we need
+  requires 3.13.
+- 3.15 waits for wheels (the follow-up below, #189). Free-threaded builds
+  gain nothing yet: h5py calls them largely untested and serialises HDF5
+  calls, and zlib already releases the GIL for the gzip workers.
+- It is for support, not speed. At the benchmark's ci tier (50,000 x
+  20,000), median of three runs alternating the two: in the image (Linux,
+  gcc builds of 3.12.12 and 3.14.2) each of eight commands took the same
+  time within 3%, peak memory was about 5 MiB higher (the interpreter's
+  own), and h5ad to zarr 25 MiB lower. On macOS, with uv's clang build of
+  3.14 and its tail-calling interpreter, the 10x MTX import took 10% less
+  (24.1 to 21.5 s) and the rest the same. Timed without bytecode, as a
+  shell with PYTHONDONTWRITEBYTECODE runs it, 3.14 started 0.3 s slower,
+  compiling; the image bakes its bytecode, and pip compiles on install.
+
+- [x] `.python-version` and the Dockerfile's base to 3.14, by index
+  digest; a test that the base's Python is the file's and one the unit
+  suite runs on.
+- [x] getting-started and the index say 3.12 to 3.14, and why 3.15 does
+  not install yet.
+- [x] The integration jobs run on `.python-version`'s Python too: the
+  pandas 2.2.3 and squidpy oracles, which have no 3.14 wheels (pandas
+  2.2.3, centrosome), run on 3.13 rather than build from source.
+- [ ] Merge on green CI. The release that carries it says in its changelog
+  that the container runs Python 3.14, and that its benchmark's "vs
+  previous" spans the move from 3.12. The baselines move too: their
+  unpinned anndata and scanpy resolve to 0.14 and 1.13 on 3.14, which
+  need 3.13.
+
 ### December 2026 audit
 
 The fixes from the December 2026 audit of 0.17.8: epic #149, 86 findings
@@ -203,7 +247,13 @@ below are October's.
   - A Python 3.15 leg once h5py, numcodecs and the four other locked
     packages with no cp315 wheel have one. The floors job stays on 3.12
     and 3.13 while scipy 1.15, pyarrow 18 and shapely 2.0.6 are floors,
-    since they have no 3.14 wheels (#189).
+    since they have no 3.14 wheels (#189). Until then a pip install on 3.15
+    builds h5py and numcodecs from source; getting-started says so.
+  - On 3.15, a `__lazy_modules__` list (PEP 810) in `cli.py` and
+    `conversion/__init__.py` would defer imports a command does not use:
+    `import adata.cli` takes about 0.36 s, zarr about 90 ms of it and
+    `adata.conversion` about 240 ms. Older Pythons ignore the list, so it
+    needs no new floor.
   - `export dataframe` writes a float NaN as `nan`, where pandas writes an
     empty field, and heads an unnamed index `_index`. Both are documented
     and pinned by tests; changing either is a change to `src/` (#189).

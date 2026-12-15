@@ -48,8 +48,10 @@ install.
 
 Each leg of the unit suite checks that it runs the Python it is named after
 before testing anything. uv takes its interpreter from `.python-version`
-(3.12) ahead of the one on `PATH`, so up to 0.17.4 the 3.13 leg ran the
-suite on 3.12; the workflow now sets `UV_PYTHON` for each leg.
+ahead of the one on `PATH`, so up to 0.17.4 the 3.13 leg ran the suite on
+the file's 3.12; the workflow now sets `UV_PYTHON` for each leg. The file
+names 3.14, the Python the image, the benchmarks and the integration jobs
+run.
 
 The workflows are tested too. Publishing, the image and the benchmark run
 only for a release, so a pull request never runs them.

@@ -1117,7 +1117,11 @@ def test_a_pandas_15_cistopic_pickle_converts_under_pandas_2_too(tmp_path):
     path, out = tmp_path / "cistopic_obj.pkl", tmp_path / "out.h5ad"
     _run(_PYCISTOPIC_ENV, _WRITE_CISTOPIC, str(path), python="3.11")
     root = str(Path(__file__).resolve().parent.parent)
-    version = _run([root, "pandas==2.2.3", "scipy"], _CONVERT_HERE, str(path), str(out))
+    # 3.13: pandas 2.2.3, the extra's floor, has no wheels for 3.14, and on
+    # the running Python (.python-version's) uv built it from source.
+    version = _run(
+        [root, "pandas==2.2.3", "scipy"], _CONVERT_HERE, str(path), str(out), python="3.13"
+    )
     assert version.startswith("2.2")
     problems = _run(_PYCISTOPIC_ENV, _COMPARE_CISTOPIC, str(path), str(out), python="3.11")
     assert problems == [], problems
@@ -1322,7 +1326,8 @@ def test_visium_imports_as_squidpy_reads_it(tmp_path, version):
         str(truth.outs), "-o", str(out),
         "--feature-type", "Gene Expression", "--var-names", "gene_symbols",
     )
-    assert _run(["squidpy"], _COMPARE_VISIUM, str(truth.outs), str(out)) == []
+    # 3.13: squidpy needs centrosome, which has no wheels for 3.14.
+    assert _run(["squidpy"], _COMPARE_VISIUM, str(truth.outs), str(out), python="3.13") == []
 
 
 # 10x's documented recipe for Xenium in scanpy: the matrix, the cell table
